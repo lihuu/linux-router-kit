@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/lrk-mitm
+
+      - name: Validate release version from tag
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          dpkg --validate-version "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if echo "$version" | grep -qE '~|-'; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Go tests and vet
+        run: |
+          go test -race -count=1 ./...
+          go vet ./...
+
+      - name: Build web console
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web run build
+
+      - name: Test optional lrk-mitm
+        run: cargo test --manifest-path tools/lrk-mitm/Cargo.toml
+
+      - name: Build .deb package and checksums
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          ROUTER_KIT_SKIP_WEB_BUILD=1 sh packaging/build-deb.sh "$VERSION" output
+          cd output
+          sha256sum "linux-router-kit_${VERSION}_amd64.deb" > SHA256SUMS
+          ls -lh "linux-router-kit_${VERSION}_amd64.deb" SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          args=(
+            "$TAG"
+            "output/linux-router-kit_${VERSION}_amd64.deb"
+            "output/SHA256SUMS"
+            --title "Linux Router Kit ${TAG}"
+            --generate-notes
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"
