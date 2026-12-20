@@ -8,3 +8,4 @@
 *.pem
 *.key
 .env
+.cache_ggshield
