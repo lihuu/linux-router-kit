@@ -1,0 +1,10 @@
+{
+  "interfaces": [
+    {"name": "eth0", "kind": "ether", "mac": "02:00:00:00:00:01", "ownership": "idle", "up": true},
+    {"name": "eth1", "kind": "ether", "mac": "02:00:00:00:00:02", "ownership": "unknown", "up": true}
+  ],
+  "listeners": [{"protocol": "udp", "port": 53, "address": "0.0.0.0"}],
+  "listeners_verified": true,
+  "l2_isolation_confirmed": false,
+  "warnings": ["Synthetic negative case."]
+}

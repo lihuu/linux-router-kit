@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+case "$1" in
+ remove|deconfigure)
+  if [ -e /etc/netplan/90-linux-router-kit.yaml ] || { [ -e /var/lib/linux-router-kit/journal.json ] && ! /usr/bin/router-kit removable; }; then
+   echo 'Restore and confirm the original configuration before removal.' >&2
+   exit 1
+  fi
+  if [ -d /run/systemd/system ]; then
+    /usr/bin/router-kit mitm unsync-dae >/dev/null 2>&1 || true
+    for unit in xray node-dns home-dns pppoe dae dns mitm; do
+      if [ -f "/usr/lib/systemd/system/linux-router-kit-$unit.service" ]; then systemctl disable --now "linux-router-kit-$unit.service" >/dev/null 2>&1 || true; fi
+    done
+    for t in dae-sub dae-geo dae-rules; do
+      if [ -f "/usr/lib/systemd/system/linux-router-kit-$t.timer" ]; then systemctl disable --now "linux-router-kit-$t.timer" >/dev/null 2>&1 || true; fi
+    done
+    for core in linux-router-kit.service linux-router-kit-guard.service linux-router-kit-web.service linux-router-kit-lease.path linux-router-kit-lease.timer linux-router-kit-online.service; do
+      systemctl disable --now "$core" >/dev/null 2>&1 || true
+    done
+  fi
+ ;;
+esac

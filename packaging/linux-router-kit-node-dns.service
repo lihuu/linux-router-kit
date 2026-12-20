@@ -1,0 +1,22 @@
+[Unit]
+Description=Router Kit optional node-dns
+After=network.target linux-router-kit-xray.service
+Wants=linux-router-kit-xray.service
+[Service]
+DynamicUser=yes
+User=lrk-node-dns
+LoadCredential=config.json:/etc/linux-router-kit/addons/node-dns.json
+Environment=XRAY_LOCATION_ASSET=/usr/share/linux-router-kit/xray
+ExecStartPre=/usr/lib/linux-router-kit/xray run -test -c %d/config.json
+ExecStart=/usr/lib/linux-router-kit/xray run -c %d/config.json
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=5s
+[Install]
+WantedBy=multi-user.target

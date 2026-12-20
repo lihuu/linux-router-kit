@@ -1,0 +1,10 @@
+[Unit]
+Description=Update DAE remote routing rules daily
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=Router Kit recovery and early filtering
+DefaultDependencies=no
+After=local-fs.target systemd-sysctl.service
+Before=network-pre.target systemd-networkd.service ssh.socket
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/router-kit guard
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

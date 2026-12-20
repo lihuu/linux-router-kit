@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+ if [ -f /usr/lib/systemd/system/linux-router-kit-dae.service ] || [ -x /usr/lib/linux-router-kit/dae ]; then
+  if ! getent group dae >/dev/null 2>&1; then
+   groupadd --system dae
+  fi
+  if ! getent passwd dae >/dev/null 2>&1; then
+   useradd --system --gid dae --no-create-home --shell /usr/sbin/nologin dae
+  fi
+ fi
+ if [ -f /usr/lib/systemd/system/linux-router-kit-mitm.service ] || [ -x /usr/lib/linux-router-kit/lrk-mitm ]; then
+  if ! getent group lrk-mitm >/dev/null 2>&1; then
+   groupadd --system lrk-mitm
+  fi
+  if ! getent passwd lrk-mitm >/dev/null 2>&1; then
+   useradd --system --gid lrk-mitm --no-create-home --shell /usr/sbin/nologin lrk-mitm
+  fi
+  install -d -m0755 -o root -g lrk-mitm /etc/lrk-mitm /etc/lrk-mitm/modules /etc/lrk-mitm/modules/scripts
+  chgrp -R lrk-mitm /etc/lrk-mitm 2>/dev/null || true
+  chmod -R g+rX /etc/lrk-mitm 2>/dev/null || true
+  install -d -m0700 -o lrk-mitm -g lrk-mitm /var/lib/lrk-mitm /var/lib/lrk-mitm/ca
+ fi
+ if [ -d /run/systemd/system ]; then
+  for legacy in linux-router-kit-web.service linux-router-kit-online.service linux-router-kit-lease.service linux-router-kit-lease.path linux-router-kit-lease.timer; do
+   systemctl disable --now "$legacy" >/dev/null 2>&1 || true
+   systemctl reset-failed "$legacy" >/dev/null 2>&1 || true
+  done
+  systemctl daemon-reload
+  if [ -e /etc/netplan/90-linux-router-kit.yaml ]; then
+   systemctl enable linux-router-kit-guard.service linux-router-kit.service >/dev/null 2>&1 || true
+   systemctl restart linux-router-kit.service >/dev/null 2>&1 || true
+  fi
+ fi
+fi

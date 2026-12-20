@@ -1,0 +1,1760 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"linux-router-kit/internal/netstate"
+	"linux-router-kit/internal/router"
+	"math/big"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+//go:embed all:webdist
+var webDist embed.FS
+
+const webCSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+var webAssetMIME = map[string]string{
+	".html":  "text/html; charset=utf-8",
+	".js":    "application/javascript; charset=utf-8",
+	".mjs":   "application/javascript; charset=utf-8",
+	".css":   "text/css; charset=utf-8",
+	".svg":   "image/svg+xml",
+	".png":   "image/png",
+	".ico":   "image/x-icon",
+	".json":  "application/json; charset=utf-8",
+	".woff":  "font/woff",
+	".woff2": "font/woff2",
+}
+
+var spaRoutes = map[string]bool{
+	"/":           true,
+	"/index.html": true,
+	"/login":      true,
+	"/password":   true,
+	"/overview":   true,
+	"/traffic":    true,
+	"/wan":        true,
+	"/dhcp":       true,
+	"/routes":     true,
+	"/forwards":   true,
+	"/security":   true,
+	"/dae":        true,
+	"/mitm":       true,
+	"/diag":       true,
+}
+
+func serveWebAsset(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != "GET" && r.Method != "HEAD" {
+		return false
+	}
+	rawPath := r.URL.Path
+	if strings.Contains(rawPath, "..") || strings.Contains(rawPath, "\\") {
+		return false
+	}
+	var rel string
+	cacheControl := "no-store"
+	switch {
+	case spaRoutes[rawPath]:
+		rel = "index.html"
+	case rawPath == "/favicon.svg":
+		rel = "favicon.svg"
+	case strings.HasPrefix(rawPath, "/assets/"):
+		cleaned := strings.TrimPrefix(path.Clean(rawPath), "/")
+		if !strings.HasPrefix(cleaned, "assets/") {
+			return false
+		}
+		for _, seg := range strings.Split(cleaned, "/") {
+			if seg == "" || strings.HasPrefix(seg, ".") {
+				return false
+			}
+		}
+		rel = cleaned
+		cacheControl = "public, max-age=31536000, immutable"
+	default:
+		return false
+	}
+	sub, err := fs.Sub(webDist, "webdist")
+	if err != nil {
+		return false
+	}
+	f, err := sub.Open(rel)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return false
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(rel))
+	ct := webAssetMIME[ext]
+	if ct == "" {
+		ct = mime.TypeByExtension(ext)
+	}
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", cacheControl)
+	w.WriteHeader(http.StatusOK)
+	if r.Method != "HEAD" {
+		_, _ = w.Write(data)
+	}
+	return true
+}
+
+const webdir = "/etc/linux-router-kit/web"
+const (
+	webPort      = 8443
+	webHTTPSPort = 443
+	webHTTPPort  = 80
+)
+const webCredFile = webdir + "/credentials.json"
+const pbkdf2Rounds = 100000
+const (
+	webMinPasswordLen    = 8
+	webLoginMaxFailures  = 5
+	webLoginFailWindow   = 5 * time.Minute
+	webLoginLockDuration = 60 * time.Second
+	webMaxFailClients    = 1024
+)
+
+type rateLimitError struct {
+	retryAfter time.Duration
+}
+
+func (e rateLimitError) Error() string {
+	secs := int(e.retryAfter.Round(time.Second).Seconds())
+	if secs < 1 {
+		secs = 1
+	}
+	return fmt.Sprintf("too many failed login attempts, retry in %ds", secs)
+}
+
+func clientHost(remoteAddr string) string {
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr)); err == nil && host != "" {
+		return host
+	}
+	if h := strings.TrimSpace(remoteAddr); h != "" {
+		return h
+	}
+	return "unknown"
+}
+
+type webCreds struct {
+	Username   string `json:"username"`
+	Hash       string `json:"hash"`
+	MustChange bool   `json:"must_change"`
+}
+
+func pbkdf2SHA256(password, salt []byte) []byte {
+	prf := func(key, data []byte) []byte {
+		m := hmac.New(sha256.New, key)
+		m.Write(data)
+		return m.Sum(nil)
+	}
+	u := prf(password, append(append([]byte(nil), salt...), 0, 0, 0, 1))
+	out := append([]byte(nil), u...)
+	for i := 1; i < pbkdf2Rounds; i++ {
+		u = prf(password, u)
+		for j := range out {
+			out[j] ^= u[j]
+		}
+	}
+	return out
+}
+
+func hashPassword(pw string) (string, error) {
+	if len(pw) < webMinPasswordLen || len(pw) > 128 {
+		return "", fmt.Errorf("password must be %d-128 characters", webMinPasswordLen)
+	}
+	var salt [16]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return "", err
+	}
+	dk := pbkdf2SHA256([]byte(pw), salt[:])
+	return "pbkdf2$" + hex.EncodeToString(salt[:]) + "$" + hex.EncodeToString(dk), nil
+}
+
+func verifyPasswordHash(stored, pw string) bool {
+	parts := strings.Split(strings.TrimSpace(stored), "$")
+	if len(parts) != 3 || parts[0] != "pbkdf2" {
+		return false
+	}
+	salt, err1 := hex.DecodeString(parts[1])
+	want, err2 := hex.DecodeString(parts[2])
+	if err1 != nil || err2 != nil || len(salt) != 16 || len(want) != 32 {
+		return false
+	}
+	got := pbkdf2SHA256([]byte(pw), salt)
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+type webSession struct {
+	mustChange bool
+	expires    time.Time
+}
+
+type loginFailState struct {
+	count       int
+	firstFail   time.Time
+	lockedUntil time.Time
+}
+
+type webAuth struct {
+	mu       sync.RWMutex
+	credFile string
+	tokFile  string
+	static   string
+	now      func() time.Time
+	sessions map[string]webSession
+	failures map[string]loginFailState
+}
+
+func (a *webAuth) currentTime() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+func (a *webAuth) pruneFailuresLocked(now time.Time) {
+	for k, f := range a.failures {
+		lockActive := !f.lockedUntil.IsZero() && now.Before(f.lockedUntil)
+		windowActive := now.Sub(f.firstFail) <= webLoginFailWindow
+		if !lockActive && (!windowActive || !f.lockedUntil.IsZero()) {
+			delete(a.failures, k)
+		}
+	}
+	for len(a.failures) > webMaxFailClients {
+		for k := range a.failures {
+			delete(a.failures, k)
+			break
+		}
+	}
+}
+
+func (a *webAuth) recordFailureLocked(clientKey string, now time.Time) error {
+	if a.failures == nil {
+		a.failures = map[string]loginFailState{}
+	}
+	a.pruneFailuresLocked(now)
+	f := a.failures[clientKey]
+	if f.firstFail.IsZero() || now.Sub(f.firstFail) > webLoginFailWindow {
+		f = loginFailState{firstFail: now}
+	}
+	f.count++
+	if f.count >= webLoginMaxFailures {
+		f.lockedUntil = now.Add(webLoginLockDuration)
+		a.failures[clientKey] = f
+		return rateLimitError{retryAfter: webLoginLockDuration}
+	}
+	a.failures[clientKey] = f
+	return nil
+}
+
+func (a *webAuth) loadCreds() (webCreds, bool) {
+	if data, err := os.ReadFile(a.credFile); err == nil {
+		var c webCreds
+		if json.Unmarshal(data, &c) == nil && c.Username != "" && c.Hash != "" {
+			return c, true
+		}
+	}
+	return webCreds{}, false
+}
+
+func (a *webAuth) isDefault() bool {
+	if a.static != "" {
+		return false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if c, ok := a.loadCreds(); ok {
+		return c.MustChange
+	}
+	return len(strings.TrimSpace(textFile(a.tokFile))) < 40
+}
+
+func (a *webAuth) login(user, pw string) (string, bool, error) {
+	return a.loginFrom(user, pw, "")
+}
+
+func (a *webAuth) loginFrom(user, pw, remoteAddr string) (string, bool, error) {
+	if a.static != "" {
+		return "", false, errors.New("invalid credentials")
+	}
+	clientKey := clientHost(remoteAddr)
+	now := a.currentTime()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.pruneFailuresLocked(now)
+	if f, ok := a.failures[clientKey]; ok && now.Before(f.lockedUntil) {
+		return "", false, rateLimitError{retryAfter: f.lockedUntil.Sub(now)}
+	}
+	mustChange := false
+	if c, ok := a.loadCreds(); ok {
+		if subtle.ConstantTimeCompare([]byte(user), []byte(c.Username)) != 1 || !verifyPasswordHash(c.Hash, pw) {
+			if rl := a.recordFailureLocked(clientKey, now); rl != nil {
+				return "", false, rl
+			}
+			return "", false, errors.New("invalid username or password")
+		}
+		mustChange = c.MustChange
+	} else if tok := strings.TrimSpace(textFile(a.tokFile)); len(tok) >= 40 {
+		if subtle.ConstantTimeCompare([]byte(pw), []byte(tok)) != 1 {
+			if rl := a.recordFailureLocked(clientKey, now); rl != nil {
+				return "", false, rl
+			}
+			return "", false, errors.New("invalid username or password")
+		}
+	} else {
+		if user != "admin" || pw != "admin" {
+			if rl := a.recordFailureLocked(clientKey, now); rl != nil {
+				return "", false, rl
+			}
+			return "", false, errors.New("invalid username or password")
+		}
+		mustChange = true
+	}
+	delete(a.failures, clientKey)
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", false, err
+	}
+	sid := base64.RawURLEncoding.EncodeToString(raw[:])
+	if a.sessions == nil {
+		a.sessions = map[string]webSession{}
+	}
+	for k, s := range a.sessions {
+		if now.After(s.expires) {
+			delete(a.sessions, k)
+		}
+	}
+	a.sessions[sid] = webSession{mustChange: mustChange, expires: now.Add(12 * time.Hour)}
+	return sid, mustChange, nil
+}
+
+func (a *webAuth) check(bearer string) (ok bool, mustChange bool) {
+	secret, has := strings.CutPrefix(bearer, "Bearer ")
+	if !has || secret == "" {
+		return false, false
+	}
+	if a.static != "" {
+		return len(a.static) >= 40 && subtle.ConstantTimeCompare([]byte(secret), []byte(a.static)) == 1, false
+	}
+	a.mu.RLock()
+	now := a.currentTime()
+	if s, found := a.sessions[secret]; found && now.Before(s.expires) {
+		a.mu.RUnlock()
+		return true, s.mustChange
+	}
+	a.mu.RUnlock()
+	if tok := strings.TrimSpace(textFile(a.tokFile)); len(tok) >= 40 && subtle.ConstantTimeCompare([]byte(secret), []byte(tok)) == 1 {
+		return true, false
+	}
+	return false, false
+}
+
+func (a *webAuth) logout(bearer string) {
+	secret, has := strings.CutPrefix(bearer, "Bearer ")
+	if !has || secret == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.sessions, secret)
+}
+
+func (a *webAuth) changePassword(bearer, currentPW, newPW string) error {
+	secret, has := strings.CutPrefix(bearer, "Bearer ")
+	if !has || secret == "" {
+		return errors.New("unauthorized")
+	}
+	newPW = strings.TrimSpace(newPW)
+	if newPW == "admin" {
+		return errors.New("cannot keep default password admin")
+	}
+	h, err := hashPassword(newPW)
+	if err != nil {
+		return err
+	}
+	now := a.currentTime()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s, found := a.sessions[secret]
+	if !found || now.After(s.expires) {
+		return errors.New("unauthorized")
+	}
+	user := "admin"
+	c, hasCreds := a.loadCreds()
+	if hasCreds {
+		user = c.Username
+	}
+	if !s.mustChange {
+		if currentPW == "" {
+			return errors.New("current password is required")
+		}
+		if hasCreds {
+			if !verifyPasswordHash(c.Hash, currentPW) {
+				return errors.New("invalid current password")
+			}
+		} else if tok := strings.TrimSpace(textFile(a.tokFile)); len(tok) >= 40 {
+			if subtle.ConstantTimeCompare([]byte(currentPW), []byte(tok)) != 1 {
+				return errors.New("invalid current password")
+			}
+		} else if currentPW != "admin" {
+			return errors.New("invalid current password")
+		}
+	}
+	data, err := json.Marshal(webCreds{Username: user, Hash: h, MustChange: false})
+	if err != nil {
+		return err
+	}
+	if err := private(a.credFile, append(data, '\n')); err != nil {
+		return err
+	}
+	if a.tokFile != "" {
+		if _, err := os.Stat(a.tokFile); err == nil {
+			_ = os.Rename(a.tokFile, a.tokFile+".inactive")
+		}
+	}
+	s.mustChange = false
+	// Revoke every other active session so stale logins cannot survive a password change.
+	a.sessions = map[string]webSession{secret: s}
+	return nil
+}
+
+func webPlan() (Plan, string, error) {
+	p, ok, e := live()
+	if e != nil || !ok {
+		return p, "", errors.New("configure router first")
+	}
+	for _, s := range p.Config.LAN.Management {
+		if s.Protocol == "tcp" && (s.Port == webPort || s.Port == webHTTPSPort) {
+			return p, netip.MustParsePrefix(p.Config.LAN.AddressCIDR).Addr().String(), nil
+		}
+	}
+	return p, "", errors.New("explicitly allow LAN tcp/8443 or tcp/443 in the management list first")
+}
+func webInit(w io.Writer) error {
+	_, ip, e := webPlan()
+	if e != nil {
+		return e
+	}
+	if e = os.MkdirAll("/etc/linux-router-kit", 0700); e != nil {
+		return e
+	}
+	if e = os.MkdirAll(webdir, 0700); e != nil {
+		return e
+	}
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if e != nil {
+		return e
+	}
+	serial, e := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if e != nil {
+		return e
+	}
+	cert := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "Router Kit LAN"}, IPAddresses: []net.IP{net.ParseIP(ip)}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(1, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if e != nil {
+		return e
+	}
+	pk, e := x509.MarshalECPrivateKey(key)
+	if e != nil {
+		return e
+	}
+	for name, data := range map[string][]byte{"lan.crt": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), "lan.key": pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: pk})} {
+		if e = private(webdir+"/"+name, data); e != nil {
+			return e
+		}
+	}
+	fmt.Fprintf(w, "https://%s/ (or https://%s:%d/) SHA256 %x\n", ip, ip, webPort, sha256.Sum256(der))
+	return nil
+}
+
+func webPassword(pw string) error {
+	pw = strings.TrimSpace(pw)
+	if pw == "admin" {
+		return errors.New("cannot use default password admin")
+	}
+	h, err := hashPassword(pw)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(webdir, 0700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(webCreds{Username: "admin", Hash: h, MustChange: false})
+	if err != nil {
+		return err
+	}
+	if err := private(webCredFile, append(data, '\n')); err != nil {
+		return err
+	}
+	if _, err := os.Stat(webdir + "/token"); err == nil {
+		_ = os.Rename(webdir+"/token", webdir+"/token.inactive")
+	}
+	return nil
+}
+
+type request struct {
+	Action            string      `json:"action"`
+	Plan              Plan        `json:"plan"`
+	Digest            string      `json:"digest"`
+	Token             string      `json:"token"`
+	Username          string      `json:"username"`
+	Password          string      `json:"password"`
+	CurrentPassword   string      `json:"current_password"`
+	NewPassword       string      `json:"new_password"`
+	Disable           bool        `json:"disable_proxy"`
+	DiagMode          string      `json:"diag_mode"`
+	DiagHost          string      `json:"diag_host"`
+	DAEAction         string      `json:"dae_action"`
+	TSAction          string      `json:"ts_action"`
+	AddonAction       string      `json:"addon_action"`
+	PPPoEAction       string      `json:"pppoe_action"`
+	PPPoEPassword     string      `json:"pppoe_password"`
+	PPPoEUsername     string      `json:"pppoe_username"`
+	PPPoEMTU          uint16      `json:"pppoe_mtu"`
+	SSHAction         string      `json:"ssh_action"`
+	MITMAction        string      `json:"mitm_action"`
+	MITMConfig        *mitmConfig `json:"mitm_config"`
+	MITMModuleName    string      `json:"mitm_module_name"`
+	MITMModuleContent string      `json:"mitm_module_content"`
+	MITMClientIP      string      `json:"mitm_client_ip"`
+	MITMURL           string      `json:"mitm_url"`
+	MITMFlowID        uint64      `json:"mitm_flow_id"`
+	MITMCapture       bool        `json:"mitm_capture"`
+}
+
+type portInfo struct {
+	Name      string   `json:"name"`
+	Role      string   `json:"role"`
+	Up        bool     `json:"up"`
+	OperState string   `json:"oper_state"`
+	SpeedMbps int      `json:"speed_mbps,omitempty"`
+	Duplex    string   `json:"duplex,omitempty"`
+	Addresses []string `json:"addresses,omitempty"`
+	MAC       string   `json:"mac,omitempty"`
+}
+
+type systemInfo struct {
+	UptimeSeconds int64  `json:"uptime_seconds"`
+	LoadAvg       string `json:"loadavg"`
+	MemTotalKB    int64  `json:"mem_total_kb"`
+	MemAvailKB    int64  `json:"mem_avail_kb"`
+}
+
+type unitStatus struct {
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	Active  bool   `json:"active"`
+}
+
+type leaseEntry struct {
+	Expiry   int64  `json:"expiry"`
+	MAC      string `json:"mac"`
+	IP       string `json:"ip"`
+	Hostname string `json:"hostname"`
+	Static   bool   `json:"static"`
+}
+
+type ifaceTraffic struct {
+	Name      string  `json:"name"`
+	RxBytes   uint64  `json:"rx_bytes"`
+	TxBytes   uint64  `json:"tx_bytes"`
+	RxPackets uint64  `json:"rx_packets"`
+	TxPackets uint64  `json:"tx_packets"`
+	RxBps     float64 `json:"rx_bps,omitempty"`
+	TxBps     float64 `json:"tx_bps,omitempty"`
+}
+
+type neighEntry struct {
+	IP    string
+	MAC   string
+	State string
+}
+
+type clientTraffic struct {
+	IP         string  `json:"ip"`
+	MAC        string  `json:"mac"`
+	Name       string  `json:"name"`
+	Source     string  `json:"source"`
+	NeighState string  `json:"neigh_state,omitempty"`
+	RxBytes    uint64  `json:"rx_bytes"`
+	TxBytes    uint64  `json:"tx_bytes"`
+	RxPackets  uint64  `json:"rx_packets"`
+	TxPackets  uint64  `json:"tx_packets"`
+	RxBps      float64 `json:"rx_bps,omitempty"`
+	TxBps      float64 `json:"tx_bps,omitempty"`
+	Conns      int     `json:"conns,omitempty"`
+	TCPConns   int     `json:"tcp_conns,omitempty"`
+	UDPConns   int     `json:"udp_conns,omitempty"`
+	Expiry     int64   `json:"expiry"`
+}
+
+type daeDailyStat struct {
+	Date       string `json:"date"`
+	UploadGB   string `json:"upload_gb"`
+	DownloadGB string `json:"download_gb"`
+	TotalGB    string `json:"total_gb"`
+}
+
+type daeStatsReport struct {
+	LastSaved string         `json:"last_saved,omitempty"`
+	Rows      []daeDailyStat `json:"rows"`
+}
+
+type daeTimerStatus struct {
+	Name         string `json:"name"`
+	Service      string `json:"service"`
+	ScriptReady  bool   `json:"script_ready"`
+	Enabled      string `json:"enabled"`
+	Active       string `json:"active"`
+	NextTrigger  string `json:"next_trigger"`
+	LastTrigger  string `json:"last_trigger"`
+	LastResult   string `json:"last_result"`
+	LastExitCode string `json:"last_exit_code"`
+	ConditionMet string `json:"condition_met"`
+}
+
+const leaseFile = state + "/dnsmasq.leases"
+
+var secretURIPattern = regexp.MustCompile(`(?i)\b(?:vless|vmess|trojan|ss|ssr|socks5h?|https?)://\S+`)
+var bearerPattern = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
+
+func runTimeout(timeout time.Duration, input, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = strings.NewReader(input)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, e := cmd.Output()
+	if e != nil {
+		detail := strings.TrimSpace(string(out) + "\n" + stderr.String())
+		if detail != "" {
+			return "", fmt.Errorf("%s: %w: %s", name, e, detail)
+		}
+		return "", fmt.Errorf("%s %v: %w", name, args, e)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func redactSecrets(s string) string {
+	s = secretURIPattern.ReplaceAllString(s, "<redacted-uri>")
+	return bearerPattern.ReplaceAllString(s, "Bearer <redacted>")
+}
+
+func parseUptime(raw string) int64 {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return 0
+	}
+	f, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || f < 0 {
+		return 0
+	}
+	return int64(f)
+}
+
+func parseLoadavg(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) < 3 {
+		return ""
+	}
+	return strings.Join(fields[:3], " ")
+}
+
+func parseMeminfo(raw string) (totalKB, availKB int64) {
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		v, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			totalKB = v
+		case "MemAvailable:":
+			availKB = v
+		}
+	}
+	return totalKB, availKB
+}
+
+func readSystemInfo() systemInfo {
+	totalKB, availKB := parseMeminfo(textFile("/proc/meminfo"))
+	return systemInfo{
+		UptimeSeconds: parseUptime(textFile("/proc/uptime")),
+		LoadAvg:       parseLoadavg(textFile("/proc/loadavg")),
+		MemTotalKB:    totalKB,
+		MemAvailKB:    availKB,
+	}
+}
+
+func addonStatuses() []unitStatus {
+	out := make([]unitStatus, 0, len(addons))
+	for _, u := range addons {
+		if !unitInstalled(u) {
+			continue
+		}
+		out = append(out, unitStatus{
+			Name:    u,
+			Enabled: unitEnabled(u),
+			Active:  active(u),
+		})
+	}
+	return out
+}
+
+func parseLeases(raw string, static []router.StaticLease) []leaseEntry {
+	staticMAC := map[string]bool{}
+	staticIP := map[string]bool{}
+	for _, s := range static {
+		if m, err := net.ParseMAC(strings.TrimSpace(s.MAC)); err == nil {
+			staticMAC[strings.ToLower(m.String())] = true
+		}
+		if a, err := netip.ParseAddr(strings.TrimSpace(s.IP)); err == nil {
+			staticIP[a.String()] = true
+		}
+	}
+	out := []leaseEntry{}
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		exp, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		mac := strings.ToLower(fields[1])
+		if m, err := net.ParseMAC(mac); err == nil {
+			mac = strings.ToLower(m.String())
+		}
+		ip := fields[2]
+		host := fields[3]
+		if host == "*" {
+			host = ""
+		}
+		out = append(out, leaseEntry{
+			Expiry:   exp,
+			MAC:      mac,
+			IP:       ip,
+			Hostname: host,
+			Static:   staticMAC[mac] || staticIP[ip],
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ai, ei := netip.ParseAddr(out[i].IP)
+		aj, ej := netip.ParseAddr(out[j].IP)
+		if ei == nil && ej == nil {
+			return ai.Compare(aj) < 0
+		}
+		return out[i].IP < out[j].IP
+	})
+	return out
+}
+
+func parseSystemctlProps(raw string) map[string]string {
+	m := map[string]string{}
+	for _, line := range strings.Split(raw, "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			m[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	return m
+}
+
+func filesExist(paths ...string) bool {
+	for _, p := range paths {
+		if _, err := os.Stat(p); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func daeTimers() []daeTimerStatus {
+	specs := []struct {
+		timer, service string
+		deps           []string
+	}{
+		{"linux-router-kit-dae-sub.timer", "linux-router-kit-dae-sub.service", []string{"/etc/dae/update-subscriptions.sh", "/etc/dae/subscription-sources.env"}},
+		{"linux-router-kit-dae-rules.timer", "linux-router-kit-dae-rules.service", []string{"/etc/dae/tools/apply-routing-rules.sh", "/etc/dae/rules-src/remote-rule-sources.conf"}},
+		{"linux-router-kit-dae-geo.timer", "linux-router-kit-dae-geo.service", []string{"/etc/dae/update-geoip.sh"}},
+	}
+	out := make([]daeTimerStatus, 0, len(specs))
+	for _, s := range specs {
+		tp, _ := run("", "systemctl", "show", "--property=UnitFileState,ActiveState,NextElapseUSecRealtime,LastTriggerUSec", "--", s.timer)
+		sp, _ := run("", "systemctl", "show", "--property=ActiveState,Result,ExecMainStatus,ConditionResult", "--", s.service)
+		tm := parseSystemctlProps(tp)
+		sm := parseSystemctlProps(sp)
+		out = append(out, daeTimerStatus{
+			Name:         s.timer,
+			Service:      s.service,
+			ScriptReady:  filesExist(s.deps...),
+			Enabled:      tm["UnitFileState"],
+			Active:       tm["ActiveState"],
+			NextTrigger:  tm["NextElapseUSecRealtime"],
+			LastTrigger:  tm["LastTriggerUSec"],
+			LastResult:   sm["Result"],
+			LastExitCode: sm["ExecMainStatus"],
+			ConditionMet: sm["ConditionResult"],
+		})
+	}
+	return out
+}
+
+func daeStatusPayload() (any, error) {
+	p, _, e := webPlan()
+	if e != nil {
+		return nil, e
+	}
+	logs, err := run("", "journalctl", "--no-pager", "-o", "short-iso", "-n", "60",
+		"-u", daeService,
+		"-u", "linux-router-kit-dae-sub.service",
+		"-u", "linux-router-kit-dae-rules.service",
+		"-u", "linux-router-kit-dae-geo.service",
+	)
+	if err != nil && logs == "" {
+		logs = err.Error()
+	}
+	return map[string]any{
+		"custom_dae": p.CustomDAE,
+		"active":     active(daeService),
+		"timers":     daeTimers(),
+		"logs":       redactSecrets(logs),
+	}, nil
+}
+
+func handleDAEOp(q request) (any, error) {
+	p, _, e := webPlan()
+	if e != nil {
+		return nil, e
+	}
+	if p.CustomDAE == "" {
+		return nil, errors.New("custom DAE is not active")
+	}
+	switch q.DAEAction {
+	case "validate":
+		bin := resolveDAEExecutable()
+		if bin == "" {
+			return nil, errors.New("optional component 'dae' is not installed")
+		}
+		out, err := runTimeout(25*time.Second, "", bin, "validate", "-c", customDAEFile)
+		if err != nil {
+			return nil, errors.New(redactSecrets(err.Error()))
+		}
+		if out == "" {
+			out = "配置校验通过（OK）"
+		}
+		return redactSecrets(out), nil
+	case "reload":
+		bin := resolveDAEExecutable()
+		if bin == "" {
+			return nil, errors.New("optional component 'dae' is not installed")
+		}
+		if _, err := runTimeout(25*time.Second, "", bin, "validate", "-c", customDAEFile); err != nil {
+			return nil, errors.New(redactSecrets(err.Error()))
+		}
+		if _, err := runTimeout(25*time.Second, "", "systemctl", "reload", daeService); err != nil {
+			return nil, errors.New(redactSecrets(err.Error()))
+		}
+		return "DAE 配置校验通过并已完成热重载", nil
+	case "sub_refresh":
+		if !active(daeService) {
+			return nil, errors.New("DAE service is not active")
+		}
+		if !filesExist("/etc/dae/update-subscriptions.sh", "/etc/dae/subscription-sources.env") {
+			return nil, errors.New("subscription script or sources file not found")
+		}
+		_, err := runTimeout(60*time.Second, "", "systemctl", "start", "linux-router-kit-dae-sub.service")
+		j, _ := run("", "journalctl", "--no-pager", "-o", "cat", "-n", "25", "-u", "linux-router-kit-dae-sub.service")
+		if err != nil {
+			return nil, fmt.Errorf("%s\n%s", redactSecrets(err.Error()), redactSecrets(j))
+		}
+		return redactSecrets(j), nil
+	case "rules_rebuild":
+		if !active(daeService) {
+			return nil, errors.New("DAE service is not active")
+		}
+		if !filesExist("/etc/dae/tools/apply-routing-rules.sh", "/etc/dae/rules-src/remote-rule-sources.conf") {
+			return nil, errors.New("routing rules script or sources file not found")
+		}
+		_, err := runTimeout(60*time.Second, "", "systemctl", "start", "linux-router-kit-dae-rules.service")
+		j, _ := run("", "journalctl", "--no-pager", "-o", "cat", "-n", "25", "-u", "linux-router-kit-dae-rules.service")
+		if err != nil {
+			return nil, fmt.Errorf("%s\n%s", redactSecrets(err.Error()), redactSecrets(j))
+		}
+		if unitInstalled(mitmService) && active(mitmService) {
+			if st, syncErr := syncDAEMITM(true); syncErr != nil {
+				return nil, fmt.Errorf("rules rebuilt, but MITM sync failed: %v", syncErr)
+			} else if st.Message != "" {
+				j += "\n" + st.Message
+			}
+		}
+		return redactSecrets(j), nil
+	case "geo_update":
+		if !active(daeService) {
+			return nil, errors.New("DAE service is not active")
+		}
+		if !filesExist("/etc/dae/update-geoip.sh") {
+			return nil, errors.New("geoip update script not found")
+		}
+		if _, err := runTimeout(10*time.Second, "", "systemctl", "start", "--no-block", "linux-router-kit-dae-geo.service"); err != nil {
+			return nil, errors.New(redactSecrets(err.Error()))
+		}
+		return "已异步触发 GeoIP/GeoSite 更新，请稍后刷新查看进度", nil
+	default:
+		return nil, errors.New("unsupported DAE operation")
+	}
+}
+
+func handleTailscaleOp(q request) (any, error) {
+	switch q.TSAction {
+	case "", "status":
+		p, _, err := webPlan()
+		if err != nil {
+			return nil, err
+		}
+		return readTailscaleStatus(p), nil
+	case "enable":
+		return setTailscaleComponentState(true)
+	case "disable":
+		return setTailscaleComponentState(false)
+	case "sync":
+		p, _, err := webPlan()
+		if err != nil {
+			return nil, err
+		}
+		if err := syncTailscalePrefs(p.Config); err != nil {
+			return nil, err
+		}
+		return readTailscaleStatus(p), nil
+	default:
+		return nil, errors.New("unsupported Tailscale operation")
+	}
+}
+
+func handleAddonOp(q request) (any, error) {
+	switch q.AddonAction {
+	case "enable":
+		if err := setAddonsEnabled(true); err != nil {
+			return nil, err
+		}
+		return addonStatuses(), nil
+	case "disable":
+		if err := setAddonsEnabled(false); err != nil {
+			return nil, err
+		}
+		return addonStatuses(), nil
+	default:
+		return nil, errors.New("unsupported addon operation")
+	}
+}
+
+func handlePPPoEOp(q request) (any, error) {
+	switch q.PPPoEAction {
+	case "", "status":
+		p, _, err := webPlan()
+		if err != nil {
+			return nil, err
+		}
+		return readPPPoEStatus(p), nil
+	case "set_secret":
+		if _, _, err := webPlan(); err != nil {
+			return nil, err
+		}
+		if err := savePPPoESecret(q.PPPoEPassword); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"secret_configured": true}, nil
+	case "save_profile":
+		if _, _, err := webPlan(); err != nil {
+			return nil, err
+		}
+		if err := savePPPoEDraft(q.PPPoEUsername, q.PPPoEMTU); err != nil {
+			return nil, err
+		}
+		if q.PPPoEPassword != "" {
+			if err := savePPPoESecret(q.PPPoEPassword); err != nil {
+				return nil, err
+			}
+		} else if !hasPPPoESecret() {
+			return nil, errors.New("PPPoE password not configured (enter password first)")
+		}
+		draft := readPPPoEDraft()
+		return map[string]any{"secret_configured": true, "username": draft.Username, "mtu": draft.MTU}, nil
+	case "redial":
+		return redialPPPoE()
+	default:
+		return nil, errors.New("unsupported PPPoE operation")
+	}
+}
+
+func parsePreroutingCounters(raw string) map[string][2]uint64 {
+	res := map[string][2]uint64{}
+	for _, line := range strings.Split(raw, "\n") {
+		f := strings.Fields(line)
+		var proto, port string
+		var pkts, bytes uint64
+		var havePkts, haveBytes bool
+		for i := 0; i+1 < len(f); i++ {
+			switch f[i] {
+			case "tcp", "udp":
+				if i+2 < len(f) && f[i+1] == "dport" {
+					proto = f[i]
+					port = f[i+2]
+				}
+			case "packets":
+				if v, err := strconv.ParseUint(f[i+1], 10, 64); err == nil {
+					pkts = v
+					havePkts = true
+				}
+			case "bytes":
+				if v, err := strconv.ParseUint(f[i+1], 10, 64); err == nil {
+					bytes = v
+					haveBytes = true
+				}
+			}
+		}
+		if proto != "" && port != "" && havePkts && haveBytes {
+			res[proto+":"+port] = [2]uint64{pkts, bytes}
+		}
+	}
+	return res
+}
+
+func readSysfsLinkAttrs(name string) (int, string) {
+	rawSpeed := strings.TrimSpace(textFile("/sys/class/net/" + name + "/speed"))
+	speed := 0
+	if v, err := strconv.Atoi(rawSpeed); err == nil && v > 0 {
+		speed = v
+	}
+	duplex := strings.TrimSpace(textFile("/sys/class/net/" + name + "/duplex"))
+	return speed, duplex
+}
+
+func collectPortInfos(p Plan) []portInfo {
+	inv, err := router.Discover(context.Background())
+	if err != nil {
+		return nil
+	}
+	byName := map[string]router.Interface{}
+	for _, it := range inv.Interfaces {
+		byName[it.Name] = it
+	}
+	var order []struct{ name, role string }
+	order = append(order, struct{ name, role string }{p.Config.WAN.Interface, "wan"})
+	for _, n := range p.Config.LAN.Interfaces {
+		order = append(order, struct{ name, role string }{n, "lan"})
+	}
+	out := make([]portInfo, 0, len(order))
+	for _, item := range order {
+		it := byName[item.name]
+		speed, duplex := readSysfsLinkAttrs(item.name)
+		state := it.OperState
+		if state == "" {
+			if it.Up {
+				state = "UP"
+			} else {
+				state = "DOWN"
+			}
+		}
+		out = append(out, portInfo{
+			Name:      item.name,
+			Role:      item.role,
+			Up:        it.Up && strings.EqualFold(state, "UP"),
+			OperState: strings.ToUpper(state),
+			SpeedMbps: speed,
+			Duplex:    duplex,
+			Addresses: it.Addresses,
+			MAC:       it.MAC,
+		})
+	}
+	return out
+}
+
+func validateDiagHost(raw string) (string, error) {
+	h := strings.TrimSpace(raw)
+	h = strings.TrimSuffix(h, ".")
+	if h == "" || len(h) > 253 || strings.HasPrefix(h, "-") {
+		return "", errors.New("invalid host or IP")
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return "", errors.New("host contains invalid characters")
+		}
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		if !addr.Is4() || addr.IsUnspecified() || addr.IsMulticast() {
+			return "", errors.New("only usable IPv4 addresses are allowed")
+		}
+		return addr.String(), nil
+	}
+	labels := strings.Split(h, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", errors.New("invalid hostname label")
+		}
+	}
+	return h, nil
+}
+
+func parseProcNetDev(raw string) []ifaceTraffic {
+	out := []ifaceTraffic{}
+	for _, line := range strings.Split(raw, "\n") {
+		name, rest, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		if name == "" || name == "lo" {
+			continue
+		}
+		f := strings.Fields(rest)
+		if len(f) < 10 {
+			continue
+		}
+		rxb, e1 := strconv.ParseUint(f[0], 10, 64)
+		rxp, e2 := strconv.ParseUint(f[1], 10, 64)
+		txb, e3 := strconv.ParseUint(f[8], 10, 64)
+		txp, e4 := strconv.ParseUint(f[9], 10, 64)
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
+			continue
+		}
+		out = append(out, ifaceTraffic{
+			Name:      name,
+			RxBytes:   rxb,
+			TxBytes:   txb,
+			RxPackets: rxp,
+			TxPackets: txp,
+		})
+	}
+	return out
+}
+
+func parseIPNeigh(raw string) []neighEntry {
+	var items []struct {
+		Dst    string   `json:"dst"`
+		LLAddr string   `json:"lladdr"`
+		State  []string `json:"state"`
+	}
+	if json.Unmarshal([]byte(raw), &items) != nil {
+		return nil
+	}
+	out := make([]neighEntry, 0, len(items))
+	for _, it := range items {
+		a, err := netip.ParseAddr(strings.TrimSpace(it.Dst))
+		if err != nil || !a.Is4() {
+			continue
+		}
+		mac := strings.ToLower(strings.TrimSpace(it.LLAddr))
+		if m, err := net.ParseMAC(mac); err == nil {
+			mac = strings.ToLower(m.String())
+		}
+		out = append(out, neighEntry{
+			IP:    a.String(),
+			MAC:   mac,
+			State: strings.Join(it.State, ","),
+		})
+	}
+	return out
+}
+
+func parseNFTSetCounters(raw string) map[string][2]uint64 {
+	res := map[string][2]uint64{}
+	var doc struct {
+		NFTables []struct {
+			Set *struct {
+				Elem []struct {
+					Elem *struct {
+						Val     string `json:"val"`
+						Counter *struct {
+							Packets uint64 `json:"packets"`
+							Bytes   uint64 `json:"bytes"`
+						} `json:"counter"`
+					} `json:"elem"`
+				} `json:"elem"`
+			} `json:"set"`
+		} `json:"nftables"`
+	}
+	if json.Unmarshal([]byte(raw), &doc) != nil {
+		return res
+	}
+	for _, entry := range doc.NFTables {
+		if entry.Set == nil {
+			continue
+		}
+		for _, el := range entry.Set.Elem {
+			if el.Elem == nil || el.Elem.Counter == nil {
+				continue
+			}
+			if a, err := netip.ParseAddr(el.Elem.Val); err == nil && a.Is4() {
+				res[a.String()] = [2]uint64{el.Elem.Counter.Packets, el.Elem.Counter.Bytes}
+			}
+		}
+	}
+	return res
+}
+
+func parseDAEStats(raw string) daeStatsReport {
+	rep := daeStatsReport{Rows: []daeDailyStat{}}
+	for _, line := range strings.Split(raw, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(s, "Last saved "); ok {
+			rep.LastSaved = strings.TrimSpace(rest)
+			continue
+		}
+		f := strings.Fields(s)
+		if len(f) == 4 && len(f[0]) == 10 && f[0][4] == '-' && f[0][7] == '-' {
+			rep.Rows = append(rep.Rows, daeDailyStat{
+				Date:       f[0],
+				UploadGB:   f[1],
+				DownloadGB: f[2],
+				TotalGB:    f[3],
+			})
+		}
+	}
+	for i, j := 0, len(rep.Rows)-1; i < j; i, j = i+1, j-1 {
+		rep.Rows[i], rep.Rows[j] = rep.Rows[j], rep.Rows[i]
+	}
+	return rep
+}
+
+func mergeClients(static []router.StaticLease, leases []leaseEntry, neigh []neighEntry, upMap, downMap map[string][2]uint64) []clientTraffic {
+	byIP := map[string]*clientTraffic{}
+	ensure := func(ip, source string) *clientTraffic {
+		if c, ok := byIP[ip]; ok {
+			return c
+		}
+		c := &clientTraffic{IP: ip, Source: source}
+		byIP[ip] = c
+		return c
+	}
+	for _, s := range static {
+		ip := strings.TrimSpace(s.IP)
+		if ip == "" {
+			continue
+		}
+		c := ensure(ip, "static")
+		if m, err := net.ParseMAC(strings.TrimSpace(s.MAC)); err == nil {
+			c.MAC = strings.ToLower(m.String())
+		}
+		if s.Name != "" {
+			c.Name = s.Name
+		}
+	}
+	for _, l := range leases {
+		c := ensure(l.IP, "dhcp")
+		if c.MAC == "" && l.MAC != "" {
+			c.MAC = l.MAC
+		}
+		if c.Name == "" && l.Hostname != "" {
+			c.Name = l.Hostname
+		}
+		if l.Expiry > c.Expiry {
+			c.Expiry = l.Expiry
+		}
+	}
+	for _, n := range neigh {
+		c := ensure(n.IP, "arp")
+		if c.MAC == "" && n.MAC != "" {
+			c.MAC = n.MAC
+		}
+		c.NeighState = n.State
+	}
+	for ip, v := range upMap {
+		c := ensure(ip, "traffic")
+		c.TxPackets = v[0]
+		c.TxBytes = v[1]
+	}
+	for ip, v := range downMap {
+		c := ensure(ip, "traffic")
+		c.RxPackets = v[0]
+		c.RxBytes = v[1]
+	}
+	out := make([]clientTraffic, 0, len(byIP))
+	for _, c := range byIP {
+		out = append(out, *c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ti := out[i].RxBytes + out[i].TxBytes
+		tj := out[j].RxBytes + out[j].TxBytes
+		if ti != tj {
+			return ti > tj
+		}
+		ai, ei := netip.ParseAddr(out[i].IP)
+		aj, ej := netip.ParseAddr(out[j].IP)
+		if ei == nil && ej == nil {
+			return ai.Compare(aj) < 0
+		}
+		return out[i].IP < out[j].IP
+	})
+	return out
+}
+
+func trafficPayload() (any, error) {
+	p, _, e := webPlan()
+	if e != nil {
+		return nil, e
+	}
+	leases := parseLeases(textFile(leaseFile), p.Config.LAN.StaticLeases)
+	var daily daeStatsReport
+	if p.CustomDAE != "" || p.Proxy != nil {
+		if bin := resolveDAEExecutable(); bin != "" {
+			if raw, err := runTimeout(5*time.Second, "", bin, "stats"); err == nil {
+				daily = parseDAEStats(raw)
+			}
+		}
+	}
+	if tel, ok := readLiveTelemetry(p); ok {
+		return buildTrafficPayloadFromTelemetry(p, tel, leases, daily), nil
+	}
+	// Fallback for non-Linux or when Netlink reader is unavailable.
+	ifaces := parseProcNetDev(textFile("/proc/net/dev"))
+	neighRaw, _ := runTimeout(5*time.Second, "", "ip", "-j", "neigh", "show", "dev", p.lan())
+	upRaw, _ := runTimeout(5*time.Second, "", "nft", "-j", "list", "set", "inet", "lrk", "client_up")
+	downRaw, _ := runTimeout(5*time.Second, "", "nft", "-j", "list", "set", "inet", "lrk", "client_down")
+	clients := mergeClients(p.Config.LAN.StaticLeases, leases, parseIPNeigh(neighRaw), parseNFTSetCounters(upRaw), parseNFTSetCounters(downRaw))
+	return map[string]any{
+		"ts_ms":      time.Now().UnixMilli(),
+		"wan_iface":  p.wanL3(),
+		"lan_iface":  p.lan(),
+		"interfaces": ifaces,
+		"clients":    clients,
+		"conntrack":  map[string]any{"available": false, "count": 0, "max": 0},
+		"history_2s": []netstate.RatePoint{},
+		"history_1m": []netstate.MinuteRatePoint{},
+		"dae_daily":  daily,
+	}, nil
+}
+
+func handleDiag(q request) (any, error) {
+	host, err := validateDiagHost(q.DiagHost)
+	if err != nil {
+		return nil, err
+	}
+	switch q.DiagMode {
+	case "ping":
+		return runTimeout(15*time.Second, "", "ping", "-4", "-n", "-c", "4", "-W", "2", "--", host)
+	case "dig":
+		_, lanIP, e := webPlan()
+		if e != nil {
+			return nil, e
+		}
+		return runTimeout(10*time.Second, "", "dig", "+time=3", "+tries=1", "@"+lanIP, "-p", "53", host, "A")
+	default:
+		return nil, errors.New("unsupported diagnostic mode")
+	}
+}
+
+func webChange(q request) (any, error) {
+	current, _, e := webPlan()
+	if e != nil {
+		return nil, e
+	}
+	c := q.Plan.Config
+	if c.LAN.AddressCIDR != current.Config.LAN.AddressCIDR || c.WAN.Interface != current.Config.WAN.Interface || q.Plan.LinkOnly {
+		return nil, errors.New("management address and roles require the console")
+	}
+	allowed := false
+	for _, s := range c.LAN.Management {
+		if s.Port == webPort && s.Protocol == "tcp" {
+			allowed = true
+		}
+	}
+	if !allowed {
+		return nil, errors.New("cannot remove current management listener")
+	}
+	if current.CustomDAE != "" && q.Plan.Proxy != nil {
+		return nil, errors.New("cannot replace custom DAE from web UI")
+	}
+	v, e := Prepare(q.Plan)
+	if e != nil {
+		return nil, e
+	}
+	r := runtime{preview: &v}
+	disable := (current.Proxy != nil || current.CustomDAE != "") && q.Plan.Proxy == nil && q.Plan.CustomDAE == ""
+	if q.Action == "preview" {
+		if e = r.Check(v.After); e != nil {
+			return nil, e
+		}
+		return map[string]any{"digest": v.Digest, "before": current, "after": q.Plan, "disable_proxy": disable}, nil
+	}
+	if q.Digest != v.Digest || q.Disable != disable {
+		return nil, errors.New("preview expired or missing confirmation")
+	}
+	if err := writeManagedState(c.WAN.Interface, c.WAN.Mode); err != nil {
+		return nil, err
+	}
+	id, e := store.Begin(v.Before, v.After, v.Source, time.Now().Add(120*time.Second), r)
+	if e != nil {
+		syncManagedMarkerAfterTxn()
+	}
+	return map[string]string{"token": id}, e
+}
+func api(q request) (any, error) {
+	switch q.Action {
+	case "status":
+		p, _, e := webPlan()
+		if e != nil {
+			return nil, e
+		}
+		var (
+			links      string
+			ports      []portInfo
+			routesLive string
+			pfCounters map[string][2]uint64
+			liveRate   netstate.LiveRate
+			ctSummary  map[string]any
+		)
+		if tel, ok := readLiveTelemetry(p); ok {
+			snap := tel.Snapshot
+			links = netstate.FormatBriefLinks(snap.Links)
+			ports = portInfosFromLinks(p, snap.Links)
+			routesLive = netstate.FormatIPv4Routes(snap.Routes)
+			pfCounters = snap.PortForwardCounters
+			if pfCounters == nil {
+				pfCounters = map[string][2]uint64{}
+			}
+			liveRate = tel.LiveRate
+			ctSummary = map[string]any{
+				"available": snap.Conntrack.Available,
+				"count":     snap.Conntrack.Count,
+				"max":       snap.Conntrack.Max,
+			}
+		} else {
+			links, e = run("", "ip", "-br", "address")
+			if e != nil {
+				return nil, e
+			}
+			ports = collectPortInfos(p)
+			routesLive, _ = run("", "ip", "-4", "route", "show")
+			pfRaw, _ := run("", "nft", "list", "chain", "inet", "lrk", "prerouting_nat")
+			pfCounters = parsePreroutingCounters(pfRaw)
+			liveRate = netstate.LiveRate{WanIf: p.wanL3(), LanIf: p.lan()}
+			ctSummary = map[string]any{"available": false, "count": 0, "max": 0}
+		}
+		var fault string
+		if err := (runtime{}).Verify(); err != nil {
+			fault = err.Error()
+		}
+		return map[string]any{
+			"plan":        p,
+			"links":       links,
+			"ports":       ports,
+			"routes_live": routesLive,
+			"pf_counters": pfCounters,
+			"live_rate":   liveRate,
+			"conntrack":   ctSummary,
+			"daemon":      currentDaemonStatus(),
+			"forwarding":  textFile("/proc/sys/net/ipv4/ip_forward") == "1",
+			"dns":         active(dnsService),
+			"dae":         active(daeService),
+			"error":       fault,
+			"system":      readSystemInfo(),
+			"addons":      addonStatuses(),
+			"components":  collectComponentStatuses(p),
+			"tailscale":   readTailscaleStatus(p),
+			"pppoe":       readPPPoEStatus(p),
+			"ssh_audit":   auditSSH(),
+			"web_auth":    map[string]bool{"legacy_token_active": len(strings.TrimSpace(textFile(webdir+"/token"))) >= 40},
+			"leases":      parseLeases(textFile(leaseFile), p.Config.LAN.StaticLeases),
+		}, nil
+	case "tailscale_op":
+		return handleTailscaleOp(q)
+	case "addon_op":
+		return handleAddonOp(q)
+	case "pppoe_op":
+		return handlePPPoEOp(q)
+	case "ssh_op":
+		return handleSSHOp(q)
+	case "dae_status":
+		return daeStatusPayload()
+	case "traffic":
+		return trafficPayload()
+	case "dae_op":
+		return handleDAEOp(q)
+	case "mitm_status":
+		return mitmStatusPayload()
+	case "mitm_op":
+		return handleMITMOp(q)
+	case "diag":
+		return handleDiag(q)
+	case "preview", "apply":
+		return webChange(q)
+	case "confirm":
+		err := store.Confirm(q.Token, runtime{})
+		syncManagedMarkerAfterTxn()
+		return "ok", err
+	case "logs":
+		return run("", "journalctl", "--no-pager", "-o", "cat", "-n", "35", "-u", "linux-router-kit-guard", "-u", "linux-router-kit", "-u", "linux-router-kit-lease", "-u", "linux-router-kit-online")
+	case "rules":
+		return run("", "nft", "list", "table", "inet", "lrk")
+	case "capture":
+		p, _, e := webPlan()
+		if e != nil {
+			return nil, e
+		}
+		// Only packet headers for LAN ICMP. No user-controlled capture expression.
+		return run("", "timeout", "--preserve-status", "-s", "INT", "4", "tcpdump", "-p", "-n", "-q", "-s", "64", "-i", p.lan(), "-c", "12", "icmp")
+	}
+	return nil, errors.New("unsupported operation")
+}
+func handleSSHOp(q request) (any, error) {
+	switch q.SSHAction {
+	case "", "status":
+		return auditSSH(), nil
+	case "pubkey_only":
+		if err := hardenSSH(true); err != nil {
+			return nil, err
+		}
+		return auditSSH(), nil
+	case "allow_password":
+		if err := allowSSHPassword(); err != nil {
+			return nil, err
+		}
+		return auditSSH(), nil
+	default:
+		return nil, errors.New("unsupported SSH operation")
+	}
+}
+
+func handler(token, addr string) http.Handler {
+	return handlerWithAuth(&webAuth{static: token}, addr)
+}
+
+func httpRedirectHandler(ip string) http.Handler {
+	allowed := map[string]bool{
+		ip:                         true,
+		net.JoinHostPort(ip, "80"): true,
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if !allowed[r.Host] {
+			http.Error(w, "invalid host", 403)
+			return
+		}
+		http.Redirect(w, r, "https://"+ip+"/", http.StatusFound)
+	})
+}
+
+func handlerWithAuth(auth *webAuth, addrs ...string) http.Handler {
+	allowed := make(map[string]bool, len(addrs))
+	for _, a := range addrs {
+		if a != "" {
+			allowed[a] = true
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", webCSP)
+		if !allowed[r.Host] {
+			http.Error(w, "invalid host", 403)
+			return
+		}
+		if serveWebAsset(w, r) {
+			return
+		}
+		if r.URL.Path != "/api" || r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" {
+			http.NotFound(w, r)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host {
+			http.Error(w, "invalid origin", 403)
+			return
+		}
+		data, e := router.Decode[request](http.MaxBytesReader(w, r.Body, 262144))
+		if e != nil {
+			http.Error(w, "invalid request", 400)
+			return
+		}
+		if data.Action == "auth_mode" {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]bool{"default_login": auth.isDefault()})
+			return
+		}
+		if data.Action == "login" {
+			sid, mustChange, err := auth.loginFrom(data.Username, data.Password, r.RemoteAddr)
+			if err != nil {
+				var rl rateLimitError
+				if errors.As(err, &rl) {
+					secs := int(rl.retryAfter.Round(time.Second).Seconds())
+					if secs < 1 {
+						secs = 1
+					}
+					w.Header().Set("Retry-After", strconv.Itoa(secs))
+					http.Error(w, err.Error(), http.StatusTooManyRequests)
+					return
+				}
+				http.Error(w, err.Error(), 401)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"session": sid, "must_change": mustChange})
+			return
+		}
+		ok, mustChange := auth.check(r.Header.Get("Authorization"))
+		if !ok {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		if data.Action == "logout" {
+			auth.logout(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode("ok")
+			return
+		}
+		if data.Action == "change_password" {
+			if err := auth.changePassword(r.Header.Get("Authorization"), data.CurrentPassword, data.NewPassword); err != nil {
+				code := 400
+				if err.Error() == "unauthorized" {
+					code = 401
+				}
+				http.Error(w, err.Error(), code)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode("ok")
+			return
+		}
+		if mustChange {
+			http.Error(w, "must change default password first", 403)
+			return
+		}
+		if data.Action == "apply" {
+			w.Header().Set("Connection", "close")
+		}
+		result, e := api(data)
+		if e != nil {
+			http.Error(w, e.Error(), 409)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(result)
+	})
+}
+func loadWebTLSConfig() (*tls.Config, error) {
+	cert, e := tls.LoadX509KeyPair(webdir+"/lan.crt", webdir+"/lan.key")
+	if e != nil {
+		return nil, e
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}, nil
+}
+
+func webAllowedHosts(ip string) []string {
+	return []string{
+		net.JoinHostPort(ip, strconv.Itoa(webPort)),
+		ip,
+		net.JoinHostPort(ip, strconv.Itoa(webHTTPSPort)),
+	}
+}
+
+func startAuxWebServer(addr string, tlsCfg *tls.Config, h http.Handler) *http.Server {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "router-kit web: optional listener %s skipped: %v\n", addr, err)
+		return nil
+	}
+	srv := &http.Server{Addr: addr, Handler: h, ReadTimeout: 8 * time.Second, WriteTimeout: 100 * time.Second, IdleTimeout: 20 * time.Second, MaxHeaderBytes: 8192, TLSConfig: tlsCfg}
+	go func() {
+		var serveErr error
+		if tlsCfg != nil {
+			serveErr = srv.Serve(tls.NewListener(ln, tlsCfg))
+		} else {
+			serveErr = srv.Serve(ln)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "router-kit web: listener %s stopped: %v\n", addr, serveErr)
+		}
+	}()
+	return srv
+}
+
+func serve() error {
+	p, ip, e := webPlan()
+	if e != nil {
+		return e
+	}
+	if e = checkGuard(p); e != nil {
+		return e
+	}
+	samplerCtx, cancelSampler := context.WithCancel(context.Background())
+	defer func() {
+		cancelSampler()
+		setWebSampler(nil)
+	}()
+	startWebSampler(samplerCtx)
+
+	tlsCfg, e := loadWebTLSConfig()
+	if e != nil {
+		return e
+	}
+	addr8443 := net.JoinHostPort(ip, strconv.Itoa(webPort))
+	addr443 := net.JoinHostPort(ip, strconv.Itoa(webHTTPSPort))
+	addr80 := net.JoinHostPort(ip, strconv.Itoa(webHTTPPort))
+	auth := &webAuth{credFile: webCredFile, tokFile: webdir + "/token"}
+	h := handlerWithAuth(auth, webAllowedHosts(ip)...)
+	for _, aux := range []*http.Server{
+		startAuxWebServer(addr80, nil, httpRedirectHandler(ip)),
+		startAuxWebServer(addr443, tlsCfg, h),
+	} {
+		if aux != nil {
+			defer func(s *http.Server) {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = s.Shutdown(ctx)
+				cancel()
+			}(aux)
+		}
+	}
+	srv := &http.Server{Addr: addr8443, Handler: h, ReadTimeout: 8 * time.Second, WriteTimeout: 100 * time.Second, IdleTimeout: 20 * time.Second, MaxHeaderBytes: 8192, TLSConfig: tlsCfg}
+	return srv.ListenAndServeTLS("", "")
+}

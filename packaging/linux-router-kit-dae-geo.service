@@ -1,0 +1,10 @@
+[Unit]
+Description=Router Kit DAE GeoIP and Geosite update
+After=network-online.target linux-router-kit-dae.service linux-router-kit-xray.service
+Wants=network-online.target
+ConditionPathExists=/etc/dae/update-geoip.sh
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/systemctl is-active --quiet linux-router-kit-dae.service
+ExecStart=/bin/bash /etc/dae/update-geoip.sh

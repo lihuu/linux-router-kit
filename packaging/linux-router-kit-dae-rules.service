@@ -1,0 +1,12 @@
+[Unit]
+Description=Router Kit DAE routing rules update
+After=network-online.target linux-router-kit-dae.service linux-router-kit-xray.service
+Wants=network-online.target
+ConditionPathExists=/etc/dae/tools/apply-routing-rules.sh
+ConditionPathExists=/etc/dae/rules-src/remote-rule-sources.conf
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/systemctl is-active --quiet linux-router-kit-dae.service
+ExecStart=/bin/bash /etc/dae/tools/apply-routing-rules.sh
+ExecStartPost=-/usr/bin/router-kit mitm sync-dae

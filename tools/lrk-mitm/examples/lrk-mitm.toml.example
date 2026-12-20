@@ -1,0 +1,18 @@
+# Example configuration for lrk-mitm
+listen = "127.0.0.1:8888"
+ca_dir = "/var/lib/lrk-mitm/ca"
+
+# Dual allowlist: only listed client IPs/CIDRs and exact target domains are MITM-intercepted.
+allowed_clients = ["127.0.0.1/32", "192.168.2.10/32"]
+allowed_domains = []
+allow_wildcard_mitm = false
+
+# Streaming passthrough threshold for response bodies (2 MiB)
+max_body_bytes = 2097152
+
+# Hard ceiling for QuickJS execution (100 ms) and memory (16 MiB)
+js_timeout_ms = 100
+js_memory_limit_bytes = 16777216
+
+modules = ["/etc/lrk-mitm/modules"]
+store_path = "/var/lib/lrk-mitm/persistent_store.json"

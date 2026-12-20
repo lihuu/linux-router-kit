@@ -1,0 +1,11 @@
+{
+  "interfaces": [
+    {"name": "eth0", "kind": "ether", "mac": "02:00:00:00:00:01", "up": true, "ownership": "idle"},
+    {"name": "eth1", "kind": "ether", "mac": "02:00:00:00:00:02", "up": true, "ownership": "idle"},
+    {"name": "eth2", "kind": "ether", "mac": "02:00:00:00:00:03", "up": true, "ownership": "idle"}
+  ],
+  "listeners": [{"protocol": "udp", "port": 53, "address": "127.0.0.53"}],
+  "listeners_verified": true,
+  "l2_isolation_confirmed": true,
+  "warnings": ["Synthetic only; not evidence of a real host or lab."]
+}

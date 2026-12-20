@@ -1,0 +1,386 @@
+export type TabKey =
+  | "overview"
+  | "traffic"
+  | "wan"
+  | "dhcp"
+  | "routes"
+  | "forwards"
+  | "security"
+  | "dae"
+  | "mitm"
+  | "diag";
+
+export interface ServicePort {
+  protocol: "tcp" | "udp";
+  port: number;
+}
+
+export interface StaticLease {
+  mac: string;
+  ip: string;
+  name?: string;
+}
+
+export interface StaticRoute {
+  to: string;
+  via: string;
+  scope?: "lan" | "wan";
+  name?: string;
+}
+
+export interface PortForward {
+  name?: string;
+  protocol: "tcp" | "udp" | "both";
+  external_port: number;
+  internal_ip: string;
+  internal_port?: number;
+  disabled?: boolean;
+}
+
+export interface TailscaleConfig {
+  enabled?: boolean;
+  allow_wan_direct?: boolean;
+  advertise_lan?: boolean;
+  advertise_routes?: string[];
+  exit_node?: boolean;
+}
+
+export interface PPPoEConfig {
+  username: string;
+  mtu?: number;
+}
+
+export interface WANConfig {
+  interface: string;
+  mode: "dhcp" | "static" | "pppoe";
+  address_cidr?: string;
+  gateway?: string;
+  dns?: string[];
+  pppoe?: PPPoEConfig;
+}
+
+export interface LANConfig {
+  interfaces?: string[];
+  address_cidr: string;
+  dhcp_start?: string;
+  dhcp_end?: string;
+  static_leases?: StaticLease[];
+  management?: ServicePort[];
+  tailscale_management?: boolean;
+}
+
+export interface RouterConfig {
+  wan: WANConfig;
+  lan: LANConfig;
+  routes?: StaticRoute[];
+  port_forwards?: PortForward[];
+  tailscale?: TailscaleConfig;
+}
+
+export interface Plan {
+  Config: RouterConfig;
+  Proxy?: Record<string, unknown> | null;
+  custom_dae?: string;
+  link_only?: boolean;
+}
+
+export interface PortInfo {
+  name: string;
+  role: string;
+  up: boolean;
+  oper_state: string;
+  speed_mbps?: number;
+  duplex?: string;
+  addresses?: string[];
+  mac?: string;
+}
+
+export interface SystemInfo {
+  uptime_seconds: number;
+  loadavg: string;
+  mem_total_kb: number;
+  mem_avail_kb: number;
+}
+
+export interface UnitStatus {
+  name: string;
+  enabled: boolean;
+  active: boolean;
+}
+
+export interface LeaseEntry {
+  expiry: number;
+  mac: string;
+  ip: string;
+  hostname: string;
+  static: boolean;
+}
+
+export interface LiveRate {
+  wan_if?: string;
+  lan_if?: string;
+  wan_rx_bps?: number;
+  wan_tx_bps?: number;
+  lan_rx_bps?: number;
+  lan_tx_bps?: number;
+}
+
+export interface ConntrackSummary {
+  available: boolean;
+  count: number;
+  max: number;
+}
+
+export interface RatePoint {
+  ts_ms: number;
+  wan_rx_bps: number;
+  wan_tx_bps: number;
+  lan_rx_bps: number;
+  lan_tx_bps: number;
+}
+
+export interface TailscaleStatus {
+  installed?: boolean;
+  unit_installed?: boolean;
+  unit_enabled?: boolean;
+  unit_active?: boolean;
+  config_enabled?: boolean;
+  backend_state?: string;
+  tailscale_ips?: string[];
+  dns_name?: string;
+  relay?: string;
+  auth_url?: string;
+  udp_41641_open?: boolean;
+  advertise_routes?: string[];
+  exit_node?: boolean;
+  config_exit_node?: boolean;
+}
+
+export interface PPPoEStatus {
+  enabled?: boolean;
+  unit_active?: boolean;
+  interface?: string;
+  username?: string;
+  mtu?: number;
+  local_ip?: string;
+  peer_ip?: string;
+  dns?: string[];
+  secret_configured?: boolean;
+  diagnosis_code?: string;
+  diagnosis_text?: string;
+  logs?: string;
+}
+
+export interface SSHAudit {
+  wan_firewall_protected?: boolean;
+  permit_root_login?: string;
+  password_authentication?: string;
+  kbd_interactive_authentication?: string;
+  non_root_key_users?: string[];
+  socket_active?: boolean;
+  hardened?: boolean;
+}
+
+export interface WebAuthInfo {
+  legacy_token_active?: boolean;
+}
+
+export interface StatusPayload {
+  plan: Plan;
+  links: string;
+  ports: PortInfo[];
+  routes_live: string;
+  pf_counters: Record<string, [number, number]>;
+  live_rate: LiveRate;
+  conntrack: ConntrackSummary;
+  forwarding: boolean;
+  dns: boolean;
+  dae: boolean;
+  error: string;
+  system: SystemInfo;
+  addons: UnitStatus[];
+  tailscale: TailscaleStatus;
+  pppoe: PPPoEStatus;
+  ssh_audit: SSHAudit;
+  web_auth: WebAuthInfo;
+  leases: LeaseEntry[];
+}
+
+export interface IfaceTraffic {
+  name: string;
+  rx_bytes: number;
+  tx_bytes: number;
+  rx_packets: number;
+  tx_packets: number;
+  rx_bps?: number;
+  tx_bps?: number;
+}
+
+export interface ClientTraffic {
+  ip: string;
+  mac: string;
+  name: string;
+  source: string;
+  neigh_state?: string;
+  rx_bytes: number;
+  tx_bytes: number;
+  rx_packets: number;
+  tx_packets: number;
+  rx_bps?: number;
+  tx_bps?: number;
+  conns?: number;
+  tcp_conns?: number;
+  udp_conns?: number;
+  expiry: number;
+}
+
+export interface DAEDailyStat {
+  date: string;
+  upload_gb: string;
+  download_gb: string;
+  total_gb: string;
+}
+
+export interface DAEStatsReport {
+  last_saved?: string;
+  rows: DAEDailyStat[];
+}
+
+export interface TrafficPayload {
+  ts_ms: number;
+  wan_iface: string;
+  lan_iface: string;
+  interfaces: IfaceTraffic[];
+  clients: ClientTraffic[];
+  live_rate?: LiveRate;
+  conntrack: ConntrackSummary;
+  history_2s: RatePoint[];
+  history_1m: RatePoint[];
+  dae_daily: DAEStatsReport;
+}
+
+export interface DAETimerStatus {
+  name: string;
+  service: string;
+  script_ready: boolean;
+  enabled: string;
+  active: string;
+  next_trigger: string;
+  last_trigger: string;
+  last_result: string;
+  last_exit_code: string;
+  condition_met: string;
+}
+
+export interface DAEStatusPayload {
+  custom_dae: string;
+  active: boolean;
+  timers: DAETimerStatus[];
+  logs: string;
+}
+
+export interface MITMConfig {
+  listen: string;
+  inspect_listen: string;
+  capture_enabled: boolean;
+  ca_dir?: string;
+  allowed_clients: string[];
+  allowed_domains: string[];
+  allow_wildcard_mitm: boolean;
+  max_body_bytes: number;
+  js_timeout_ms: number;
+  modules?: string[];
+  store_path?: string;
+}
+
+export interface MITMModuleEntry {
+  name: string;
+  size: number;
+}
+
+export interface MITMLANDevice {
+  ip: string;
+  cidr: string;
+  mac?: string;
+  hostname: string;
+  static: boolean;
+  trusted: boolean;
+  source: string;
+}
+
+export interface MITMDAESync {
+  mode?: string;
+  synced?: boolean;
+  message?: string;
+}
+
+export interface MITMCAInfo {
+  key_mode?: string;
+  sha256_fingerprint?: string;
+  not_after?: string;
+}
+
+export interface MITMCaptureState {
+  enabled?: boolean;
+  count?: number;
+  capacity?: number;
+}
+
+export interface MITMFlow {
+  id: number;
+  timestamp_ms?: number;
+  method?: string;
+  status?: number;
+  outcome?: string;
+  matched_rule?: string;
+  url?: string;
+  resp_body_size?: number;
+  duration_ms?: number;
+}
+
+export interface MITMFlowDetail extends MITMFlow {
+  client_ip?: string;
+  req_headers?: [string, string][];
+  req_body_size?: number;
+  req_body_truncated?: boolean;
+  req_body_preview?: string;
+  resp_headers?: [string, string][];
+  resp_body_truncated?: boolean;
+  resp_body_preview?: string;
+}
+
+export interface MITMStatusPayload {
+  installed?: boolean;
+  binary?: string;
+  enabled?: boolean;
+  active?: boolean;
+  ca_ready?: boolean;
+  ca_info?: MITMCAInfo;
+  dae_sync?: MITMDAESync;
+  config?: MITMConfig;
+  lan_devices?: MITMLANDevice[];
+  capture_state?: MITMCaptureState;
+  modules?: MITMModuleEntry[];
+  dae_snippet?: string;
+  logs?: string;
+  imported_module?: string;
+  imported_scripts?: number;
+}
+
+export interface MITMFlowsPayload {
+  active?: boolean;
+  capture_state?: MITMCaptureState;
+  flows?: MITMFlow[];
+}
+
+export interface PreviewResponse {
+  digest: string;
+  before: Plan;
+  after: Plan;
+  disable_proxy: boolean;
+}
+
+export interface DiffItem {
+  kind: "add" | "mod" | "del";
+  text: string;
+}

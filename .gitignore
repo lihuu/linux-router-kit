@@ -1,0 +1,10 @@
+/output/
+/examples/site-home.json
+/tools/lrk-mitm/target/
+/web/node_modules/
+/web/.vite/
+/.worktrees/
+*.deb
+*.pem
+*.key
+.env

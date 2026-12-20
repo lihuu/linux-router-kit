@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+[ "${PPP_IPPARAM:-${6:-}}" = "linux-router-kit" ] || exit 0
+iface="${PPP_IFACE:-${1:-ppp-wan}}"
+dns_list=""
+[ -n "${DNS1:-}" ] && dns_list="$DNS1"
+[ -n "${DNS2:-}" ] && dns_list="$dns_list $DNS2"
+if [ -n "$dns_list" ]; then
+  # shellcheck disable=SC2086
+  resolvectl dns "$iface" $dns_list || true
+  resolvectl domain "$iface" "~." || true
+fi
+if [ -d /run/systemd/system ]; then
+  systemctl kill -s HUP linux-router-kit.service >/dev/null 2>&1 || true
+fi

@@ -1,0 +1,15 @@
+[Unit]
+Description=Linux Router Kit unified control daemon and LAN console
+Requires=linux-router-kit-guard.service
+After=linux-router-kit-guard.service systemd-networkd.service systemd-resolved.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/router-kit daemon
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2s
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

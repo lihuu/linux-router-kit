@@ -1,0 +1,26 @@
+[Unit]
+Description=Router Kit optional MITM rewrite engine (lrk-mitm)
+After=network.target
+
+[Service]
+Type=simple
+User=lrk-mitm
+Group=lrk-mitm
+Environment=RUST_LOG=info
+StateDirectory=lrk-mitm
+StateDirectoryMode=0700
+ConfigurationDirectory=lrk-mitm
+ExecStartPre=/usr/lib/linux-router-kit/lrk-mitm validate --config /etc/lrk-mitm/config.toml
+ExecStart=/usr/lib/linux-router-kit/lrk-mitm serve --config /etc/lrk-mitm/config.toml --auto-init-ca
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/lrk-mitm
+ReadOnlyPaths=/etc/lrk-mitm
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

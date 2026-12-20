@@ -1,0 +1,20 @@
+[Unit]
+Description=Router Kit optional home-dns
+After=network.target
+[Service]
+DynamicUser=yes
+User=lrk-home-dns
+LoadCredential=config:/etc/linux-router-kit/addons/etc/dnsmasq.d/home-arpa.conf
+ExecStartPre=/usr/sbin/dnsmasq --test --conf-file=%d/config
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --pid-file= --no-hosts --conf-file=%d/config
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=5s
+[Install]
+WantedBy=multi-user.target

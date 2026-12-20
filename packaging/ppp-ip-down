@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+[ "${PPP_IPPARAM:-${6:-}}" = "linux-router-kit" ] || exit 0
+iface="${PPP_IFACE:-${1:-ppp-wan}}"
+resolvectl revert "$iface" >/dev/null 2>&1 || true
+if [ -d /run/systemd/system ]; then
+  systemctl kill -s HUP linux-router-kit.service >/dev/null 2>&1 || true
+fi

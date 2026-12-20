@@ -1,0 +1,42 @@
+[package]
+name = "lrk-mitm"
+version = "0.1.0"
+edition = "2024"
+description = "Optional high-performance Rust MITM rewrite and ad-blocking proxy for linux-router-kit"
+license = "MIT"
+
+[dependencies]
+hudsucker = { version = "0.25.0", default-features = false, features = ["decoder", "http2", "rcgen-ca", "rustls-client"] }
+rquickjs = { version = "0.15.0", features = ["std"] }
+fancy-regex = "0.21.0"
+rcgen = "0.14.12"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+rustls = "0.23"
+rustls-pemfile = "2"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures = "0.3"
+flate2 = "1.1"
+brotli = "9.1"
+zstd = "0.14"
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ipnet = "2"
+base64 = "0.22"
+anyhow = "1"
+thiserror = "2"
+time = "0.3"
+x509-parser = "0.18"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "zstd"] }

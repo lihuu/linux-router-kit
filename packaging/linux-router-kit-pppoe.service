@@ -1,0 +1,15 @@
+[Unit]
+Description=Router Kit PPPoE WAN dialer
+Requires=linux-router-kit-guard.service
+After=linux-router-kit-guard.service systemd-networkd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/router-kit pppoe preflight
+ExecStart=/usr/sbin/pppd call linux-router-kit
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

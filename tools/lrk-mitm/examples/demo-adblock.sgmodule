@@ -1,0 +1,21 @@
+#!name=LRK Demo Adblock Module
+#!desc=Sample Surge/QX compatible module for lrk-mitm validation and DAE rule export
+
+[Rule]
+DOMAIN,ads.example.com,REJECT
+DOMAIN-SUFFIX,tracker.example.net,REJECT
+DOMAIN-KEYWORD,adstat,REJECT
+
+[MITM]
+hostname = %APPEND% api.example.com, -pay.example.com
+
+[URL Rewrite]
+^https://api\.example\.com/v1/splash$ - reject-dict
+^https://api\.example\.com/v1/pixel\.gif$ - reject-tinygif
+^https://api\.example\.com/old/(.*)$ https://api.example.com/new/$1 302
+
+[Body Rewrite]
+http-response ^https://api\.example\.com/page$ "<div class=\"ad-banner\">.*?</div>" ""
+
+[Script]
+clean_feed = type=http-response,pattern=^https://api\.example\.com/v1/feed$,requires-body=1,timeout=100,script-path=scripts/clean-feed.js,argument="mode=strict"
