@@ -97,6 +97,8 @@ func (p Plan) tailscaleAdvertiseTargets() []tailscaleForwardTarget {
 func (p Plan) rules() string {
 	c := p.Config
 	w, l := p.wanL3(), p.lan()
+	ipv6Enabled := c.IPv6Enabled()
+	lanIPv6Active := c.LANIPv6Active()
 	prefix := netip.MustParsePrefix(c.LAN.AddressCIDR)
 	subnet, ip := prefix.Masked(), prefix.Addr()
 	var b strings.Builder
@@ -104,7 +106,29 @@ func (p Plan) rules() string {
 	if !p.LinkOnly {
 		b.WriteString(" set client_up {\n  type ipv4_addr\n  size 1024\n  flags dynamic,timeout\n  timeout 7d\n }\n set client_down {\n  type ipv4_addr\n  size 1024\n  flags dynamic,timeout\n  timeout 7d\n }\n")
 	}
-	b.WriteString(" chain input {\n type filter hook input priority filter; policy drop;\n iifname \"lo\" accept\n meta nfproto ipv6 counter drop\n ct state invalid drop\n ct state established,related counter accept\n")
+	b.WriteString(" chain input {\n type filter hook input priority filter; policy drop;\n iifname \"lo\" accept\n")
+	if !ipv6Enabled {
+		b.WriteString(" meta nfproto ipv6 counter drop\n")
+	}
+	b.WriteString(" ct state invalid drop\n ct state established,related counter accept\n")
+	if ipv6Enabled {
+		b.WriteString(" icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } counter accept\n")
+		if lanIPv6Active {
+			fmt.Fprintf(&b, " iifname %q ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query, mld-listener-report, mld2-listener-report } accept\n", l)
+			fmt.Fprintf(&b, " iifname %q icmpv6 type echo-request accept\n", l)
+		}
+		wanV6Mode := c.IPv6.WAN.EffectiveMode(c.WAN.Mode)
+		if wanV6Mode != "disabled" {
+			fmt.Fprintf(&b, " iifname %q ip6 hoplimit 255 icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n", w)
+		}
+		if !p.LinkOnly && wanV6Mode == "auto" {
+			fmt.Fprintf(&b, " iifname %q ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept\n", w)
+		}
+		if !p.LinkOnly && lanIPv6Active {
+			fmt.Fprintf(&b, " iifname %q ip6 saddr fe80::/10 udp sport 546 udp dport 547 accept\n", l)
+			fmt.Fprintf(&b, " iifname %q meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 accept\n", l)
+		}
+	}
 	if c.WAN.Mode == "dhcp" {
 		fmt.Fprintf(&b, " iifname %q udp sport 67 udp dport 68 accept\n", p.wanPhysical())
 	}
@@ -125,11 +149,25 @@ func (p Plan) rules() string {
 	if !p.LinkOnly && tsEnabled && c.Tailscale.AllowWANDirect {
 		fmt.Fprintf(&b, " iifname %q udp dport 41641 counter accept\n", w)
 	}
-	b.WriteString(" counter drop\n }\n chain forward {\n type filter hook forward priority filter; policy drop;\n meta nfproto ipv6 counter drop\n ct state invalid drop\n")
+	b.WriteString(" counter drop\n }\n chain forward {\n type filter hook forward priority filter; policy drop;\n")
+	if !lanIPv6Active {
+		b.WriteString(" meta nfproto ipv6 counter drop\n")
+	}
+	b.WriteString(" ct state invalid drop\n")
 	if !p.LinkOnly && c.WAN.Mode == "pppoe" {
 		mss := int(c.WAN.EffectiveMTU()) - 40
-		fmt.Fprintf(&b, " oifname %q tcp flags & (syn | rst) == syn tcp option maxseg size > %d tcp option maxseg size set %d counter\n", w, mss, mss)
-		fmt.Fprintf(&b, " iifname %q tcp flags & (syn | rst) == syn tcp option maxseg size > %d tcp option maxseg size set %d counter\n", w, mss, mss)
+		if !ipv6Enabled {
+			fmt.Fprintf(&b, " oifname %q tcp flags & (syn | rst) == syn tcp option maxseg size > %d tcp option maxseg size set %d counter\n", w, mss, mss)
+			fmt.Fprintf(&b, " iifname %q tcp flags & (syn | rst) == syn tcp option maxseg size > %d tcp option maxseg size set %d counter\n", w, mss, mss)
+		} else {
+			fmt.Fprintf(&b, " oifname %q meta nfproto ipv4 tcp flags & (syn | rst) == syn tcp option maxseg size > %d tcp option maxseg size set %d counter\n", w, mss, mss)
+			fmt.Fprintf(&b, " iifname %q meta nfproto ipv4 tcp flags & (syn | rst) == syn tcp option maxseg size > %d tcp option maxseg size set %d counter\n", w, mss, mss)
+			if lanIPv6Active {
+				mss6 := int(c.WAN.EffectiveMTU()) - 60
+				fmt.Fprintf(&b, " oifname %q meta nfproto ipv6 tcp flags & (syn | rst) == syn tcp option maxseg size > %d tcp option maxseg size set %d counter\n", w, mss6, mss6)
+				fmt.Fprintf(&b, " iifname %q meta nfproto ipv6 tcp flags & (syn | rst) == syn tcp option maxseg size > %d tcp option maxseg size set %d counter\n", w, mss6, mss6)
+			}
+		}
 	}
 	if p.Proxy != nil {
 		fmt.Fprintf(&b, " iifname %q oifname %q ip daddr != { %s } counter drop\n iifname %q meta l4proto {tcp, udp} th dport 53 counter drop\n", l, w, p.Proxy.allowed(), l)
@@ -157,6 +195,29 @@ func (p Plan) rules() string {
 			}
 			if c.Tailscale.ExitNode {
 				fmt.Fprintf(&b, " iifname \"tailscale0\" oifname %q ip saddr 100.64.0.0/10 ip daddr != %s counter accept\n iifname %q oifname \"tailscale0\" ip daddr 100.64.0.0/10 ct state established,related counter accept\n", w, subnet, w)
+			}
+		}
+		if lanIPv6Active {
+			fmt.Fprintf(&b, " iifname %q oifname %q ip6 saddr { fe80::/10, fc00::/7, ::1/128, ff00::/8 } counter drop\n", l, w)
+			fmt.Fprintf(&b, " iifname %q oifname %q meta nfproto ipv6 counter accept\n", l, w)
+			fmt.Fprintf(&b, " iifname %q oifname %q meta nfproto ipv6 ct state established,related counter accept\n", w, l)
+			fmt.Fprintf(&b, " iifname %q oifname %q icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } ct state established,related counter accept\n", w, l)
+			for _, rule := range c.IPv6Rules {
+				if rule.Disabled {
+					continue
+				}
+				target := netip.MustParseAddr(rule.Target).String()
+				portExpr := fmt.Sprintf("%d", rule.Port)
+				if rule.PortEnd != 0 && rule.PortEnd != rule.Port {
+					portExpr = fmt.Sprintf("%d-%d", rule.Port, rule.PortEnd)
+				}
+				for _, proto := range forwardProtos(rule.Protocol) {
+					if rule.EffectiveMatchMode() == "address" {
+						fmt.Fprintf(&b, " iifname %q oifname %q ip6 daddr %s %s dport %s ct state new counter accept\n", w, l, target, proto, portExpr)
+					} else {
+						fmt.Fprintf(&b, " iifname %q oifname %q ip6 daddr != { fe80::/10, fc00::/7, ff00::/8 } ip6 daddr & ::ffff:ffff:ffff:ffff == %s %s dport %s ct state new counter accept\n", w, l, target, proto, portExpr)
+					}
+				}
 			}
 		}
 	}
@@ -217,6 +278,10 @@ dhcp-leasefile=/var/lib/linux-router-kit/dnsmasq.leases
 		conf = strings.Replace(conf, "resolv-file=/run/systemd/resolve/resolv.conf\n", p.Proxy.dns(), 1)
 	} else if p.CustomDAE != "" {
 		conf = strings.Replace(conf, "resolv-file=/run/systemd/resolve/resolv.conf\n", "no-resolv\ncache-size=0\nserver=127.0.0.1#15353\n", 1)
+	}
+	if !p.LinkOnly && p.Config.LANIPv6Active() {
+		lan := p.lan()
+		conf += fmt.Sprintf("enable-ra\ndhcp-range=::,constructor:%s,ra-stateless,ra-names,12h\ndhcp-option=option6:dns-server,[::]\nra-param=%s,10,600\n", lan, lan)
 	}
 	return conf
 }

@@ -48,11 +48,36 @@ func checkLockdownRules(nftOut string) error {
 			return fmt.Errorf("lockdown missing %q", want)
 		}
 	}
+	chain := ""
+	hasInputV6Drop := false
+	hasForwardV6Drop := false
 	for _, line := range strings.Split(nftOut, "\n") {
 		s := strings.TrimSpace(line)
+		if strings.HasPrefix(s, "chain ") && strings.HasSuffix(s, "{") {
+			chain = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "chain "), "{"))
+			continue
+		}
+		if s == "}" {
+			chain = ""
+			continue
+		}
 		if strings.HasSuffix(s, " accept") && s != `iifname "lo" accept` {
 			return fmt.Errorf("unexpected accept rule in lockdown: %s", s)
 		}
+		if strings.HasPrefix(s, "meta nfproto ipv6 counter ") && strings.HasSuffix(s, "drop") {
+			switch chain {
+			case "input":
+				hasInputV6Drop = true
+			case "forward":
+				hasForwardV6Drop = true
+			}
+		}
+	}
+	if !hasInputV6Drop {
+		return errors.New(`lockdown missing "meta nfproto ipv6 counter drop" in input chain`)
+	}
+	if !hasForwardV6Drop {
+		return errors.New(`lockdown missing "meta nfproto ipv6 counter drop" in forward chain`)
 	}
 	return nil
 }
@@ -132,30 +157,60 @@ func shouldSkipUplinkWait(explicit bool) bool {
 	return explicit || readManagedModeHint() == "pppoe"
 }
 
+const (
+	lockdownDHCP6CService   = "linux-router-kit-dhcp6c.service"
+	lockdownDHCP6CConfPath  = "/run/linux-router-kit-dhcp6c.conf"
+	lockdownIPv6StatePath   = "/run/linux-router-kit-ipv6-state.json"
+	lockdownIPv6ForwardPath = "/proc/sys/net/ipv6/conf/all/forwarding"
+)
+
+var (
+	lockdownStopPPPoE       = stopPPPoE
+	lockdownQuiet           = quiet
+	lockdownActive          = active
+	lockdownDo              = do
+	lockdownRun             = run
+	lockdownTextFile        = textFile
+	lockdownRemoveFile      = os.Remove
+	lockdownDHCP6CConf      = lockdownDHCP6CConfPath
+	lockdownIPv6State       = lockdownIPv6StatePath
+	lockdownIPv6ForwardFile = lockdownIPv6ForwardPath
+)
+
 func applyFailClosedLockdown(reason, wanHint string) error {
 	var errs []error
-	if err := stopPPPoE(); err != nil {
+	if lockdownActive(lockdownDHCP6CService) {
+		if err := lockdownDo("systemctl", "stop", lockdownDHCP6CService); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	_ = lockdownRemoveFile(lockdownDHCP6CConf)
+	_ = lockdownRemoveFile(lockdownIPv6State)
+	if err := lockdownStopPPPoE(); err != nil {
 		errs = append(errs, err)
 	}
-	if err := quiet(); err != nil {
+	if err := lockdownQuiet(); err != nil {
 		errs = append(errs, err)
+	}
+	if lockdownTextFile(lockdownIPv6ForwardFile) != "0" {
+		_ = lockdownDo("sysctl", "-q", "-w", "net.ipv6.conf.all.forwarding=0")
 	}
 	if daemonRunning.Load() {
 		// Stop embedded Web listener directly without self-terminating the daemon via systemctl.
 		stopEmbeddedWebIfRunning()
 	} else {
 		for _, unit := range []string{"linux-router-kit-web.service", daemonService} {
-			if active(unit) {
-				if err := do("systemctl", "stop", unit); err != nil {
+			if lockdownActive(unit) {
+				if err := lockdownDo("systemctl", "stop", unit); err != nil {
 					errs = append(errs, err)
 				}
 			}
 		}
 	}
-	if _, err := run(lockdownRules(), "nft", "-f", "-"); err != nil {
+	if _, err := lockdownRun(lockdownRules(), "nft", "-f", "-"); err != nil {
 		errs = append(errs, err)
 	} else {
-		out, err := run("", "nft", "list", "table", "inet", "lrk")
+		out, err := lockdownRun("", "nft", "list", "table", "inet", "lrk")
 		if err != nil {
 			errs = append(errs, err)
 		} else if err := checkLockdownRules(out); err != nil {
@@ -166,7 +221,7 @@ func applyFailClosedLockdown(reason, wanHint string) error {
 		wanHint = readManagedWANHint()
 	}
 	if wanHint != "" {
-		_ = do("ip", "link", "set", "dev", wanHint, "down")
+		_ = lockdownDo("ip", "link", "set", "dev", wanHint, "down")
 	}
 	base := fmt.Errorf("fail-closed lockdown active (%s); inspect configuration from local console", reason)
 	if len(errs) > 0 {

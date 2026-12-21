@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,8 +16,14 @@ func TestLockdownRulesAndCheck(t *testing.T) {
 	if !strings.Contains(rules, `iifname "lo" accept`) {
 		t.Fatal("lockdown must preserve loopback")
 	}
+	if strings.Count(rules, "meta nfproto ipv6 counter drop") != 2 {
+		t.Fatalf("lockdown must drop IPv6 in both input and forward chains:\n%s", rules)
+	}
 	if strings.Contains(rules, "22") || strings.Contains(rules, "8443") || strings.Contains(rules, "established") {
 		t.Fatalf("unexpected permissive rule in lockdown:\n%s", rules)
+	}
+	if err := checkLockdownRules(rules); err != nil {
+		t.Fatalf("generated lockdownRules() must pass checkLockdownRules: %v", err)
 	}
 	validNFT := `table inet lrk {
 	chain input {
@@ -41,6 +48,15 @@ func TestLockdownRulesAndCheck(t *testing.T) {
 	missingForward := strings.Replace(validNFT, "hook forward priority filter; policy drop", "hook forward priority filter; policy accept", 1)
 	if err := checkLockdownRules(missingForward); err == nil {
 		t.Fatal("expected non-drop forward chain to fail checkLockdownRules")
+	}
+	missingInputV6Drop := strings.Replace(validNFT, "meta nfproto ipv6 counter packets 0 bytes 0 drop", "", 1)
+	if err := checkLockdownRules(missingInputV6Drop); err == nil {
+		t.Fatal("expected missing input IPv6 drop rule to fail checkLockdownRules")
+	}
+	idxSecond := strings.LastIndex(validNFT, "meta nfproto ipv6 counter packets 0 bytes 0 drop")
+	missingForwardV6Drop := validNFT[:idxSecond] + validNFT[idxSecond+len("meta nfproto ipv6 counter packets 0 bytes 0 drop"):]
+	if err := checkLockdownRules(missingForwardV6Drop); err == nil {
+		t.Fatal("expected missing forward IPv6 drop rule to fail checkLockdownRules")
 	}
 }
 
@@ -213,5 +229,134 @@ func TestPPPoEPreflightFailsWithoutJournalOrUnconfigured(t *testing.T) {
 	}
 	if err := runPPPoEPreflight(); err == nil || !locked {
 		t.Fatalf("expected preflight fail-closed lockdown on tampered managed netplan (err=%v, locked=%v)", err, locked)
+	}
+}
+
+func TestApplyFailClosedLockdownStopsDHCP6CAndDisablesIPv6Forwarding(t *testing.T) {
+	origStopPPPoE := lockdownStopPPPoE
+	origQuiet := lockdownQuiet
+	origActive := lockdownActive
+	origDo := lockdownDo
+	origRun := lockdownRun
+	origTextFile := lockdownTextFile
+	origRemoveFile := lockdownRemoveFile
+	origConf := lockdownDHCP6CConf
+	origState := lockdownIPv6State
+	origFwd := lockdownIPv6ForwardFile
+	t.Cleanup(func() {
+		lockdownStopPPPoE = origStopPPPoE
+		lockdownQuiet = origQuiet
+		lockdownActive = origActive
+		lockdownDo = origDo
+		lockdownRun = origRun
+		lockdownTextFile = origTextFile
+		lockdownRemoveFile = origRemoveFile
+		lockdownDHCP6CConf = origConf
+		lockdownIPv6State = origState
+		lockdownIPv6ForwardFile = origFwd
+	})
+
+	tmp := t.TempDir()
+	lockdownDHCP6CConf = filepath.Join(tmp, "linux-router-kit-dhcp6c.conf")
+	lockdownIPv6State = filepath.Join(tmp, "linux-router-kit-ipv6-state.json")
+	lockdownIPv6ForwardFile = filepath.Join(tmp, "ipv6_forwarding")
+
+	if err := os.WriteFile(lockdownDHCP6CConf, []byte("ipv6only\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockdownIPv6State, []byte(`{"pd_prefix":"2001:db8::/60"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockdownIPv6ForwardFile, []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var cmds []string
+	var appliedNFT string
+	lockdownStopPPPoE = func() error {
+		cmds = append(cmds, "stopPPPoE")
+		return nil
+	}
+	lockdownQuiet = func() error {
+		cmds = append(cmds, "quiet")
+		return nil
+	}
+	lockdownActive = func(unit string) bool {
+		return unit == lockdownDHCP6CService || unit == "linux-router-kit-web.service"
+	}
+	lockdownDo = func(name string, args ...string) error {
+		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		return nil
+	}
+	lockdownRun = func(input, name string, args ...string) (string, error) {
+		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		if name == "nft" && len(args) >= 1 && args[0] == "-f" {
+			appliedNFT = input
+			return "", nil
+		}
+		if name == "nft" && strings.Join(args, " ") == "list table inet lrk" {
+			return `table inet lrk {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname "lo" accept
+		meta nfproto ipv6 counter packets 0 bytes 0 drop
+		counter packets 0 bytes 0 drop
+	}
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		meta nfproto ipv6 counter packets 0 bytes 0 drop
+		counter packets 0 bytes 0 drop
+	}
+}`, nil
+		}
+		return "", nil
+	}
+	lockdownTextFile = textFile
+	lockdownRemoveFile = os.Remove
+
+	err := applyFailClosedLockdown("corrupt state", "enp1s0")
+	if err == nil || !strings.Contains(err.Error(), "fail-closed lockdown active (corrupt state)") {
+		t.Fatalf("unexpected lockdown error: %v", err)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("unexpected secondary errors during clean lockdown: %v", err)
+	}
+
+	for _, want := range []string{
+		"systemctl stop linux-router-kit-dhcp6c.service",
+		"stopPPPoE",
+		"quiet",
+		"sysctl -q -w net.ipv6.conf.all.forwarding=0",
+		"systemctl stop linux-router-kit-web.service",
+		"nft -f -",
+		"nft list table inet lrk",
+		"ip link set dev enp1s0 down",
+	} {
+		if !slices.Contains(cmds, want) {
+			t.Fatalf("missing lockdown action %q in %v", want, cmds)
+		}
+	}
+	if _, err := os.Stat(lockdownDHCP6CConf); !os.IsNotExist(err) {
+		t.Fatalf("expected dhcp6c conf removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(lockdownIPv6State); !os.IsNotExist(err) {
+		t.Fatalf("expected ipv6 state removed, stat err=%v", err)
+	}
+	if strings.Count(appliedNFT, "meta nfproto ipv6 counter drop") != 2 {
+		t.Fatalf("lockdown nft payload missing IPv6 drops:\n%s", appliedNFT)
+	}
+
+	// When dhcp6c is inactive and IPv6 forwarding is already 0, skip unnecessary stop/sysctl calls.
+	cmds = nil
+	if err := os.WriteFile(lockdownIPv6ForwardFile, []byte("0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lockdownActive = func(string) bool { return false }
+	_ = applyFailClosedLockdown("already off", "enp1s0")
+	if slices.Contains(cmds, "systemctl stop linux-router-kit-dhcp6c.service") {
+		t.Fatalf("should not stop inactive dhcp6c service: %v", cmds)
+	}
+	if slices.Contains(cmds, "sysctl -q -w net.ipv6.conf.all.forwarding=0") {
+		t.Fatalf("should not rewrite already-0 ipv6 forwarding: %v", cmds)
 	}
 }

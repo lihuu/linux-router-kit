@@ -166,8 +166,38 @@ func (p Plan) daeConfig() (string, error) {
 	exp, _ := activeMITMExportForDAE(defaultMITMPaths())
 	return p.Proxy.configWithMITM(p.lan(), netip.MustParsePrefix(p.Config.LAN.AddressCIDR).Addr().String(), s, exp), nil
 }
+
+type daeSysctl struct {
+	key   string
+	value string
+}
+
+var (
+	daeResolveExecutable = resolveDAEExecutable
+	daeMkdirAll          = os.MkdirAll
+	daeWritePrivate      = private
+	daeRun               = run
+	daeDo                = do
+	daeEnvFile           = daeEnvPath
+	daeKernelFile        = kernelFile
+)
+
+func (p Plan) daeSysctls() []daeSysctl {
+	dev := p.lan()
+	disableIPv6 := "1"
+	if p.Config.LANIPv6Active() {
+		disableIPv6 = "0"
+	}
+	return []daeSysctl{
+		{key: "net.ipv6.conf." + dev + ".disable_ipv6", value: disableIPv6},
+		{key: "net.ipv6.conf." + dev + ".forwarding", value: "1"},
+		{key: "net.ipv4.conf." + dev + ".send_redirects", value: "0"},
+		{key: "net.ipv4.conf.all.send_redirects", value: "0"},
+	}
+}
+
 func (p Plan) configureDAE() error {
-	bin := resolveDAEExecutable()
+	bin := daeResolveExecutable()
 	if bin == "" {
 		return errors.New("optional component 'dae' is not installed")
 	}
@@ -176,10 +206,10 @@ func (p Plan) configureDAE() error {
 		if p.CustomDAE != customDAEFile {
 			return errors.New("unsupported custom dae path")
 		}
-		if err := os.MkdirAll("/var/lib/dae", 0700); err != nil {
+		if err := daeMkdirAll("/var/lib/dae", 0700); err != nil {
 			return err
 		}
-		if do(bin, "validate", "-c", customDAEFile) != nil {
+		if daeDo(bin, "validate", "-c", customDAEFile) != nil {
 			return errors.New("dae rejected custom configuration")
 		}
 		target = customDAEFile
@@ -188,38 +218,37 @@ func (p Plan) configureDAE() error {
 		if e != nil {
 			return e
 		}
-		if e = private(daePath, []byte(text)); e != nil {
+		if e = daeWritePrivate(daePath, []byte(text)); e != nil {
 			return e
 		}
 	}
-	if e := private(daeEnvPath, []byte("DAE_CONFIG="+target+"\n")); e != nil {
+	if e := daeWritePrivate(daeEnvFile, []byte("DAE_CONFIG="+target+"\n")); e != nil {
 		return e
 	}
-	dev := p.lan()
 	// The kernel interface flag is required by dae even with IPv6 disabled.
-	keys := []string{"net.ipv6.conf." + dev + ".disable_ipv6", "net.ipv6.conf." + dev + ".forwarding", "net.ipv4.conf." + dev + ".send_redirects", "net.ipv4.conf.all.send_redirects"}
-	if _, err := os.Stat(kernelFile); os.IsNotExist(err) {
+	sysctls := p.daeSysctls()
+	if _, err := os.Stat(daeKernelFile); os.IsNotExist(err) {
 		var old []string
-		for _, key := range keys {
-			value, err := run("", "sysctl", "-n", key)
+		for _, kv := range sysctls {
+			value, err := daeRun("", "sysctl", "-n", kv.key)
 			if err != nil {
 				return err
 			}
-			old = append(old, key+"="+value)
+			old = append(old, kv.key+"="+value)
 		}
 		data, _ := json.Marshal(old)
-		if err := private(kernelFile, data); err != nil {
+		if err := daeWritePrivate(daeKernelFile, data); err != nil {
 			return err
 		}
 	} else if err != nil {
 		return err
 	}
-	for i, key := range keys {
-		if err := do("sysctl", "-q", "-w", key+"="+[]string{"1", "1", "0", "0"}[i]); err != nil {
+	for _, kv := range sysctls {
+		if err := daeDo("sysctl", "-q", "-w", kv.key+"="+kv.value); err != nil {
 			return err
 		}
 	}
-	return do("systemctl", "restart", daeService)
+	return daeDo("systemctl", "restart", daeService)
 }
 func (p Plan) fallback() error {
 	if p.Proxy == nil || !p.Proxy.AllowFallback || len(p.Proxy.Ordinary) == 0 {
