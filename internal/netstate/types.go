@@ -36,23 +36,26 @@ type LinkState struct {
 	TxBps     float64  `json:"tx_bps,omitempty"`
 }
 
-// RouteState represents an IPv4 kernel routing table entry.
+// RouteState represents a kernel routing table entry (IPv4 or IPv6).
 type RouteState struct {
+	Family    int    `json:"family,omitempty"`
 	Dst       string `json:"dst"`
 	Gateway   string `json:"gateway,omitempty"`
 	Dev       string `json:"dev,omitempty"`
 	Src       string `json:"src,omitempty"`
 	Protocol  string `json:"protocol,omitempty"`
+	Scope     string `json:"scope,omitempty"`
 	Metric    int    `json:"metric,omitempty"`
 	IsDefault bool   `json:"is_default,omitempty"`
 }
 
-// NeighborState represents an IPv4 ARP neighbor entry.
+// NeighborState represents a kernel neighbor entry (IPv4 ARP or IPv6 NDP).
 type NeighborState struct {
-	IP    string `json:"ip"`
-	MAC   string `json:"mac,omitempty"`
-	Dev   string `json:"dev,omitempty"`
-	State string `json:"state,omitempty"`
+	Family int    `json:"family,omitempty"`
+	IP     string `json:"ip"`
+	MAC    string `json:"mac,omitempty"`
+	Dev    string `json:"dev,omitempty"`
+	State  string `json:"state,omitempty"`
 }
 
 // ClientConnCount holds active NAT/conntrack session counts for one LAN IPv4 client.
@@ -62,10 +65,11 @@ type ClientConnCount struct {
 	UDP   int `json:"udp"`
 }
 
-// ConntrackSummary summarizes kernel IPv4 conntrack utilization and per-client counts.
+// ConntrackSummary summarizes kernel conntrack utilization and per-client IPv4 counts.
 type ConntrackSummary struct {
 	Available bool                       `json:"available"`
 	Count     int                        `json:"count"`
+	CountV6   int                        `json:"count_v6,omitempty"`
 	Max       int                        `json:"max"`
 	ByIP      map[string]ClientConnCount `json:"by_ip,omitempty"`
 }
@@ -206,20 +210,44 @@ func FormatBriefLinks(links []LinkState) string {
 	return strings.Join(lines, "\n")
 }
 
-// FormatIPv4Routes renders IPv4 routes in a compact text format compatible with `ip -4 route show`.
+// FormatIPv4Routes renders IPv4 routes (Family == 0 or 4) in a compact text format compatible with `ip -4 route show`.
 func FormatIPv4Routes(routes []RouteState) string {
+	return formatRoutes(routes, func(r RouteState) bool {
+		return r.Family == 0 || r.Family == 4
+	})
+}
+
+// FormatIPv6Routes renders IPv6 routes (Family == 6) in a compact text format compatible with `ip -6 route show`.
+func FormatIPv6Routes(routes []RouteState) string {
+	return formatRoutes(routes, func(r RouteState) bool {
+		return r.Family == 6
+	})
+}
+
+func formatRoutes(routes []RouteState, match func(RouteState) bool) string {
 	if len(routes) == 0 {
 		return ""
 	}
-	sorted := append([]RouteState(nil), routes...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		if sorted[i].IsDefault != sorted[j].IsDefault {
-			return sorted[i].IsDefault
+	filtered := make([]RouteState, 0, len(routes))
+	for _, r := range routes {
+		if match(r) {
+			filtered = append(filtered, r)
 		}
-		return sorted[i].Dst < sorted[j].Dst
+	}
+	if len(filtered) == 0 {
+		return ""
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		if filtered[i].IsDefault != filtered[j].IsDefault {
+			return filtered[i].IsDefault
+		}
+		if filtered[i].Dst != filtered[j].Dst {
+			return filtered[i].Dst < filtered[j].Dst
+		}
+		return filtered[i].Metric < filtered[j].Metric
 	})
 	var lines []string
-	for _, r := range sorted {
+	for _, r := range filtered {
 		var parts []string
 		if r.IsDefault {
 			parts = append(parts, "default")
@@ -234,6 +262,9 @@ func FormatIPv4Routes(routes []RouteState) string {
 		}
 		if r.Protocol != "" {
 			parts = append(parts, "proto", r.Protocol)
+		}
+		if r.Scope != "" && r.Scope != "global" {
+			parts = append(parts, "scope", r.Scope)
 		}
 		if r.Src != "" {
 			parts = append(parts, "src", r.Src)
