@@ -45,6 +45,73 @@ func TestPPPoEPeerRender(t *testing.T) {
 			t.Fatalf("missing %q in peer config:\n%s", want, peer)
 		}
 	}
+	if strings.Contains(peer, "+ipv6") || strings.Contains(peer, "ipv6cp-accept-local") {
+		t.Fatalf("unexpected IPv6CP lines in IPv4-only peer config:\n%s", peer)
+	}
+}
+
+func TestPPPoEPeerRenderDualStackIPv6(t *testing.T) {
+	base := router.Config{
+		WAN: router.WAN{
+			Interface: "enp1s0",
+			Mode:      "pppoe",
+			PPPoE:     &router.PPPoEConfig{Username: "broadband@isp", MTU: 1492},
+		},
+		LAN: router.LAN{
+			Interfaces:  []string{"enp2s0"},
+			AddressCIDR: "192.168.2.1/24",
+			DHCPStart:   "192.168.2.100",
+			DHCPEnd:     "192.168.2.199",
+		},
+	}
+
+	t.Run("ipv6 enabled auto", func(t *testing.T) {
+		c := base
+		c.IPv6 = &router.IPv6Config{
+			Enabled: true,
+			WAN:     router.IPv6WAN{Mode: "auto"},
+			LAN:     router.IPv6LAN{Mode: "slaac"},
+		}
+		peer := renderPPPoEPeer(c)
+		for _, want := range []string{
+			"+ipv6",
+			"ipv6cp-accept-local",
+			"ipv6cp-accept-remote",
+		} {
+			if !strings.Contains(peer, want) {
+				t.Fatalf("missing %q in dual-stack peer config:\n%s", want, peer)
+			}
+		}
+		if strings.Contains(peer, "noipv6") {
+			t.Fatalf("did not expect noipv6 in dual-stack peer config:\n%s", peer)
+		}
+	})
+
+	t.Run("ipv6 disabled keeps noipv6", func(t *testing.T) {
+		c := base
+		c.IPv6 = &router.IPv6Config{
+			Enabled: false,
+			WAN:     router.IPv6WAN{Mode: "auto"},
+			LAN:     router.IPv6LAN{Mode: "slaac"},
+		}
+		peer := renderPPPoEPeer(c)
+		if !strings.Contains(peer, "noipv6") || strings.Contains(peer, "+ipv6") {
+			t.Fatalf("expected noipv6 when ipv6.enabled=false:\n%s", peer)
+		}
+	})
+
+	t.Run("ipv6 wan disabled keeps noipv6", func(t *testing.T) {
+		c := base
+		c.IPv6 = &router.IPv6Config{
+			Enabled: true,
+			WAN:     router.IPv6WAN{Mode: "disabled"},
+			LAN:     router.IPv6LAN{Mode: "slaac"},
+		}
+		peer := renderPPPoEPeer(c)
+		if !strings.Contains(peer, "noipv6") || strings.Contains(peer, "+ipv6") {
+			t.Fatalf("expected noipv6 when ipv6.wan.mode=disabled:\n%s", peer)
+		}
+	})
 }
 
 func TestPPPoESecretStorageAndEscaping(t *testing.T) {

@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec /usr/bin/router-kit dhcp6c hook

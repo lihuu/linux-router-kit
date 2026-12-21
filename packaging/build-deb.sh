@@ -3,7 +3,7 @@ set -eu
 # Run from the repository root on a Linux builder (or with dpkg-deb available).
 # A cross-built binary may be supplied in ROUTER_KIT_BIN.
 #
-# By default this builds the router package (4 core systemd units + bundled lrk-mitm
+# By default this builds the router package (5 core systemd units + bundled lrk-mitm
 # optional component; set ROUTER_KIT_SKIP_MITM=1 to omit lrk-mitm). Third-party
 # proxy addons are bundled when supplied via ROUTER_KIT_DAE (+ ROUTER_KIT_DAE_ASSETS)
 # and/or ROUTER_KIT_ADDONS.
@@ -41,12 +41,13 @@ else
  install -m755 "$ROUTER_KIT_BIN" "$stage/usr/bin/router-kit"
 fi
 
-# Core router systemd units (4 units: early guard, unified daemon, dnsmasq, pppoe).
+# Core router systemd units (5 units: early guard, unified daemon, dnsmasq, pppoe, dhcp6c).
 for unit in \
  linux-router-kit.service \
  linux-router-kit-guard.service \
  linux-router-kit-dns.service \
- linux-router-kit-pppoe.service; do
+ linux-router-kit-pppoe.service \
+ linux-router-kit-dhcp6c.service; do
  install -m644 "packaging/$unit" "$stage/usr/lib/systemd/system/$unit"
 done
 
@@ -103,8 +104,11 @@ if [ -n "${ROUTER_KIT_ADDONS:-}" ]; then
  done
 fi
 
+install -Dm755 packaging/dhcp6c-hook "$stage/usr/lib/linux-router-kit/dhcp6c-hook"
 install -Dm755 packaging/ppp-ip-up "$stage/etc/ppp/ip-up.d/90-linux-router-kit"
 install -Dm755 packaging/ppp-ip-down "$stage/etc/ppp/ip-down.d/90-linux-router-kit"
+install -Dm755 packaging/ppp-ipv6-up "$stage/etc/ppp/ipv6-up.d/90-linux-router-kit"
+install -Dm755 packaging/ppp-ipv6-down "$stage/etc/ppp/ipv6-down.d/90-linux-router-kit"
 install -m755 packaging/postinst packaging/prerm packaging/postrm "$stage/DEBIAN/"
 cat >"$stage/DEBIAN/control" <<EOF
 Package: linux-router-kit
@@ -113,7 +117,7 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: Linux Router Kit <maintainer@linux-router-kit.invalid>
-Depends: systemd, systemd-resolved, iproute2, netplan.io, nftables, dnsmasq-base, procps, tcpdump, iputils-ping, bind9-dnsutils, ppp
+Depends: systemd, systemd-resolved, iproute2, netplan.io, nftables, dnsmasq-base, procps, tcpdump, iputils-ping, bind9-dnsutils, ppp, dhcpcd-base
 Description: Linux Router Kit IPv4 home router core
  Standalone Ubuntu Server 26.04 LTS IPv4 router core with Netlink telemetry,
  unified event-driven control daemon, LAN console, and optional addon hooks.

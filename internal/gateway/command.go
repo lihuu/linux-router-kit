@@ -34,6 +34,8 @@ func Run(args []string, out io.Writer) error {
 		return addonCommand(args, out)
 	case "components":
 		return componentsCommand(args, out)
+	case "dhcp6c":
+		return dhcp6cCommand(args, out)
 	case "mitm":
 		return mitmCommand(args, out)
 	case "netstate":
@@ -78,9 +80,10 @@ func Run(args []string, out io.Writer) error {
 		if e != nil {
 			return e
 		}
-		result := map[string]any{"owned": owned, "plan": p, "forwarding": textFile("/proc/sys/net/ipv4/ip_forward"), "dns": active(dnsService)}
+		result := map[string]any{"owned": owned, "plan": p, "forwarding": textFile("/proc/sys/net/ipv4/ip_forward"), "forwarding6": textFile("/proc/sys/net/ipv6/conf/all/forwarding"), "dns": active(dnsService)}
 		result["dae_active"] = active(daeService)
 		result["pppoe"] = readPPPoEStatus(p)
+		result["ipv6"] = readIPv6Status(p)
 		result["ssh_audit"] = auditSSH()
 		if owned {
 			if e = r.Verify(); e != nil {

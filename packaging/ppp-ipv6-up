@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+[ "${PPP_IPPARAM:-${6:-}}" = "linux-router-kit" ] || exit 0
+iface="${PPP_IFACE:-${1:-ppp-wan}}"
+sysctl -q -w "net.ipv6.conf.${iface}.disable_ipv6=0" "net.ipv6.conf.${iface}.accept_ra=0" >/dev/null 2>&1 || true
+if [ -d /run/systemd/system ]; then
+  if systemctl is-active --quiet linux-router-kit-dhcp6c.service || [ -f /run/linux-router-kit-dhcp6c.conf ]; then
+    systemctl reload-or-restart linux-router-kit-dhcp6c.service >/dev/null 2>&1 || true
+  fi
+  systemctl kill -s HUP linux-router-kit.service >/dev/null 2>&1 || true
+fi

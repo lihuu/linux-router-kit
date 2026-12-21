@@ -19,6 +19,8 @@ func TestCLI(t *testing.T) {
 		{[]string{"preview", "-config", prefix + "dhcp-bridge.json", "-inventory", prefix + "inventory.synthetic.json"}, 3, `"propose_bridge_members"`},
 		{[]string{"apply"}, 1, "Usage: router-kit discover"},
 		{[]string{"help"}, 0, "init [--components ...]"},
+		{[]string{"help"}, 0, "dhcp6c preflight|hook|status|merge-dns"},
+		{[]string{"dhcp6c", "status"}, 1, "root required"},
 		{[]string{"mitm", "sync-dae"}, 1, "root required"},
 		{[]string{"init", "--dry-run"}, 1, "root required"},
 	} {

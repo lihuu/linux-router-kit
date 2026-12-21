@@ -7,7 +7,10 @@ dns_list=""
 [ -n "${DNS2:-}" ] && dns_list="$dns_list $DNS2"
 if [ -n "$dns_list" ]; then
   # shellcheck disable=SC2086
-  resolvectl dns "$iface" $dns_list || true
+  if ! /usr/bin/router-kit dhcp6c merge-dns "$iface" v4 $dns_list >/dev/null 2>&1; then
+    # shellcheck disable=SC2086
+    resolvectl dns "$iface" $dns_list || true
+  fi
   resolvectl domain "$iface" "~." || true
 fi
 if [ -d /run/systemd/system ]; then

@@ -181,6 +181,10 @@ func renderPPPoEPeer(c router.Config) string {
 		username = c.WAN.PPPoE.Username
 	}
 	mtu := c.WAN.EffectiveMTU()
+	ipv6Lines := "noipv6"
+	if c.IPv6Enabled() && c.IPv6.WAN.EffectiveMode(c.WAN.Mode) != "disabled" {
+		ipv6Lines = "+ipv6\nipv6cp-accept-local\nipv6cp-accept-remote"
+	}
 	return fmt.Sprintf(`plugin rp-pppoe.so
 nic-%s
 unit 0
@@ -195,14 +199,14 @@ noipdefault
 usepeerdns
 defaultroute
 replacedefaultroute
-noipv6
+%s
 lcp-echo-interval 10
 lcp-echo-failure 3
 persist
 maxfail 0
 holdoff 10
 nodetach
-`, c.WAN.Interface, pppoeInterface, escapePPPSecret(username), pppoeRemoteName, pppoeIPParam, mtu, mtu)
+`, c.WAN.Interface, pppoeInterface, escapePPPSecret(username), pppoeRemoteName, pppoeIPParam, mtu, mtu, ipv6Lines)
 }
 
 func removePPPSecretsBlock(existing string) string {

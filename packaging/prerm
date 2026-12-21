@@ -8,7 +8,7 @@ case "$1" in
   fi
   if [ -d /run/systemd/system ]; then
     /usr/bin/router-kit mitm unsync-dae >/dev/null 2>&1 || true
-    for unit in xray node-dns home-dns pppoe dae dns mitm; do
+    for unit in xray node-dns home-dns pppoe dhcp6c dae dns mitm; do
       if [ -f "/usr/lib/systemd/system/linux-router-kit-$unit.service" ]; then systemctl disable --now "linux-router-kit-$unit.service" >/dev/null 2>&1 || true; fi
     done
     for t in dae-sub dae-geo dae-rules; do

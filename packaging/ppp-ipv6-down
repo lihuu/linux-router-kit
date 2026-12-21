@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+[ "${PPP_IPPARAM:-${6:-}}" = "linux-router-kit" ] || exit 0
+iface="${PPP_IFACE:-${1:-ppp-wan}}"
+/usr/bin/router-kit dhcp6c merge-dns "$iface" v6 >/dev/null 2>&1 || true
+if [ -d /run/systemd/system ]; then
+  if systemctl is-active --quiet linux-router-kit-dhcp6c.service; then
+    systemctl reload-or-restart linux-router-kit-dhcp6c.service >/dev/null 2>&1 || true
+  fi
+  systemctl kill -s HUP linux-router-kit.service >/dev/null 2>&1 || true
+fi
