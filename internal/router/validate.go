@@ -297,6 +297,11 @@ func Validate(c Config, inv Inventory) Report {
 			}
 		}
 	}
+	var lanStaticGW, lanULAGW netip.Addr
+	if c.IPv6 != nil {
+		lanStaticGW, lanULAGW = validateIPv6(c, invalid)
+	}
+	validateIPv6Rules(c, invalid)
 	// Reject overlapping connected networks we do not own. A selected LAN
 	// member or verified existing bridge is intentionally part of the same LAN.
 	for _, i := range inv.Interfaces {
@@ -310,6 +315,9 @@ func Validate(c Config, inv Inventory) Report {
 		}
 	}
 	required := []Service{{"tcp", 53}, {"udp", 53}, {"udp", 67}}
+	if c.LANIPv6Active() {
+		required = append(required, Service{"udp", 547})
+	}
 	check := map[Service]bool{}
 	for _, s := range required {
 		check[s] = true
@@ -330,8 +338,15 @@ func Validate(c Config, inv Inventory) Report {
 		a, err := netip.ParseAddr(l.Address)
 		if err != nil || l.Address == "" {
 			pending("inventory.listeners", "bind_unknown", fmt.Sprintf("cannot verify %s/%d listener bind", l.Protocol, l.Port))
-		} else if a.IsUnspecified() || a.Unmap() == lp.Addr() || (l.Port == 67 && l.Interface != "") {
-			invalid("lan", "port_conflict", fmt.Sprintf("%s/%d already bound at %s", l.Protocol, l.Port, l.Address))
+		} else {
+			unmapped := a.Unmap()
+			conflict := a.IsUnspecified() || unmapped == lp.Addr() || ((l.Port == 67 || l.Port == 547) && l.Interface != "")
+			if c.LANIPv6Active() && ((lanStaticGW.IsValid() && unmapped == lanStaticGW) || (lanULAGW.IsValid() && unmapped == lanULAGW)) {
+				conflict = true
+			}
+			if conflict {
+				invalid("lan", "port_conflict", fmt.Sprintf("%s/%d already bound at %s", l.Protocol, l.Port, l.Address))
+			}
 		}
 	}
 	if !inv.ListenersVerified {
@@ -372,6 +387,227 @@ func validatePPPoEUsername(field, name string, invalid func(string, string, stri
 		if ch <= 0x20 || ch == 0x7f || ch == '"' || ch == '\\' || ch == '#' {
 			invalid(field, "pppoe_username", "PPPoE username contains whitespace, quotes, backslash, #, or control characters")
 			return
+		}
+	}
+}
+
+func validateIPv6(c Config, invalid func(string, string, string)) (lanStaticGW, lanULAGW netip.Addr) {
+	v6cfg := c.IPv6
+
+	// Basic format checks always run when c.IPv6 != nil so dirty config cannot be saved,
+	// even when ipv6.enabled is false.
+	switch v6cfg.WAN.Mode {
+	case "", "auto", "static", "disabled":
+	default:
+		invalid("ipv6.wan.mode", "ipv6_wan_mode", "IPv6 WAN mode must be auto, static, or disabled")
+	}
+	if v6cfg.WAN.PDHintLength != 0 && (v6cfg.WAN.PDHintLength < 48 || v6cfg.WAN.PDHintLength > 64) {
+		invalid("ipv6.wan.pd_hint_length", "ipv6_pd_hint_length", "PD hint length must be 0 or between 48 and 64")
+	}
+
+	var wp6 netip.Prefix
+	wp6Valid := false
+	if v6cfg.WAN.AddressCIDR != "" {
+		wp6 = v6Prefix(v6cfg.WAN.AddressCIDR)
+		if !v6Host(wp6, wp6.Addr()) {
+			invalid("ipv6.wan.address_cidr", "ipv6_wan_cidr", "use a usable global unicast IPv6 address with prefix length /1–/126")
+		} else {
+			wp6Valid = true
+		}
+	}
+
+	switch v6cfg.LAN.Mode {
+	case "", "slaac", "disabled":
+	default:
+		invalid("ipv6.lan.mode", "ipv6_lan_mode", "IPv6 LAN mode must be slaac or disabled")
+	}
+
+	var lanStaticPfx netip.Prefix
+	lanStaticValid := false
+	if v6cfg.LAN.StaticPrefix != "" {
+		lanStaticPfx = v6Prefix(v6cfg.LAN.StaticPrefix)
+		if !lanStaticPfx.IsValid() || lanStaticPfx.Bits() != 64 || lanStaticPfx.Masked() != lanStaticPfx || !v6GlobalUnicast(lanStaticPfx.Addr()) {
+			invalid("ipv6.lan.static_prefix", "ipv6_lan_static_prefix", "static_prefix must be a canonical /64 global unicast IPv6 prefix")
+		} else {
+			lanStaticValid = true
+			lanStaticGW = PrefixGatewayAddr(lanStaticPfx).Addr()
+		}
+	}
+
+	var lanULAPfx netip.Prefix
+	if v6cfg.LAN.ULAPrefix != "" {
+		lanULAPfx = v6Prefix(v6cfg.LAN.ULAPrefix)
+		if !lanULAPfx.IsValid() || lanULAPfx.Bits() != 64 || lanULAPfx.Masked() != lanULAPfx || !v6ULA(lanULAPfx.Addr()) {
+			invalid("ipv6.lan.ula_prefix", "ipv6_lan_ula_prefix", "ula_prefix must be a canonical /64 prefix inside fd00::/8")
+		} else if v6cfg.LAN.ULAEnabled {
+			lanULAGW = PrefixGatewayAddr(lanULAPfx).Addr()
+		}
+	}
+
+	if v6cfg.WAN.Gateway != "" {
+		gw := v6(v6cfg.WAN.Gateway)
+		ok := gw.IsValid() && (gw.IsLinkLocalUnicast() || (v6GlobalUnicast(gw) && (!wp6Valid || (gw != wp6.Addr() && wp6.Contains(gw)))))
+		if !ok {
+			invalid("ipv6.wan.gateway", "ipv6_wan_gateway", "gateway must be a link-local fe80::/10 address or a different on-link global unicast IPv6 address")
+		}
+	}
+
+	for i, s := range v6cfg.WAN.DNS {
+		a := v6(s)
+		self := (wp6Valid && a == wp6.Addr()) || (lanStaticGW.IsValid() && a == lanStaticGW) || (lanULAGW.IsValid() && a == lanULAGW)
+		if !v6Unicast(a) || self {
+			invalid(fmt.Sprintf("ipv6.wan.dns[%d]", i), "ipv6_wan_dns", "must be a usable upstream unicast IPv6 address, not the router itself")
+		}
+	}
+
+	if !c.IPv6Enabled() {
+		return netip.Addr{}, netip.Addr{}
+	}
+
+	effWAN6 := v6cfg.WAN.EffectiveMode(c.WAN.Mode)
+	effLAN6 := v6cfg.LAN.EffectiveMode()
+
+	switch c.WAN.Mode {
+	case "pppoe":
+		if effWAN6 == "static" || effWAN6 == "disabled" {
+			invalid("ipv6.wan.mode", "ipv6_wan_pppoe_mode", "PPPoE WAN only allows auto IPv6 mode")
+		}
+	case "static":
+		if effWAN6 == "auto" {
+			invalid("ipv6.wan.mode", "ipv6_wan_static_mode", "static WAN requires ipv6.wan.mode to be static or disabled")
+		}
+	}
+
+	switch effWAN6 {
+	case "static":
+		if v6cfg.WAN.AddressCIDR == "" {
+			invalid("ipv6.wan.address_cidr", "required", "static IPv6 WAN requires address_cidr")
+		}
+		if v6cfg.WAN.Gateway == "" {
+			invalid("ipv6.wan.gateway", "required", "static IPv6 WAN requires gateway")
+		}
+		if len(v6cfg.WAN.DNS) == 0 {
+			invalid("ipv6.wan.dns", "required", "provide at least one upstream IPv6 DNS address")
+		}
+	case "auto":
+		if v6cfg.WAN.AddressCIDR != "" || v6cfg.WAN.Gateway != "" || len(v6cfg.WAN.DNS) > 0 {
+			invalid("ipv6.wan.mode", "mixed_modes", "static IPv6 WAN fields are not allowed in auto mode")
+		}
+	case "disabled":
+		if v6cfg.WAN.AddressCIDR != "" || v6cfg.WAN.Gateway != "" || len(v6cfg.WAN.DNS) > 0 {
+			invalid("ipv6.wan.mode", "mixed_modes", "static IPv6 WAN fields are not allowed when IPv6 WAN is disabled")
+		}
+	}
+
+	switch effLAN6 {
+	case "disabled":
+		if effWAN6 == "disabled" {
+			invalid("ipv6.lan.mode", "ipv6_both_disabled", "WAN and LAN IPv6 cannot both be disabled; disable ipv6.enabled instead")
+		}
+		if v6cfg.LAN.StaticPrefix != "" {
+			invalid("ipv6.lan.static_prefix", "ipv6_lan_disabled_conflict", "static_prefix is not allowed when ipv6.lan.mode is disabled")
+		}
+		if v6cfg.LAN.ULAEnabled {
+			invalid("ipv6.lan.ula_enabled", "ipv6_lan_disabled_conflict", "ula_enabled is not allowed when ipv6.lan.mode is disabled")
+		}
+		for i, rule := range c.IPv6Rules {
+			if !rule.Disabled {
+				invalid(fmt.Sprintf("ipv6_rules[%d]", i), "ipv6_lan_disabled_conflict", "active IPv6 firewall rules are not allowed when ipv6.lan.mode is disabled")
+			}
+		}
+	case "slaac":
+		if effWAN6 == "static" && wp6Valid && lanStaticValid && lanStaticPfx.Overlaps(wp6) {
+			invalid("ipv6.lan.static_prefix", "ipv6_subnet_overlap", "LAN static IPv6 prefix overlaps static WAN IPv6 subnet")
+		}
+		if v6cfg.LAN.ULAEnabled && v6cfg.LAN.ULAPrefix == "" {
+			invalid("ipv6.lan.ula_prefix", "required", "ula_prefix is required when ula_enabled is true")
+		}
+		if effWAN6 == "disabled" && !v6cfg.LAN.ULAEnabled && v6cfg.LAN.StaticPrefix == "" {
+			invalid("ipv6.lan.mode", "ipv6_no_prefix_source", "LAN IPv6 requires a prefix source (WAN auto/static, static_prefix, or ula_enabled)")
+		}
+	}
+
+	return lanStaticGW, lanULAGW
+}
+
+func validateIPv6Rules(c Config, invalid func(string, string, string)) {
+	type ruleKey struct {
+		proto  string
+		mode   string
+		target string
+	}
+	type portRange struct {
+		start uint16
+		end   uint16
+	}
+	seen := map[ruleKey][]portRange{}
+
+	for i, rule := range c.IPv6Rules {
+		field := fmt.Sprintf("ipv6_rules[%d]", i)
+		validateRuleName(field+".name", "ipv6_rule_name", "IPv6 rule name", rule.Name, invalid)
+
+		var protos []string
+		switch rule.Protocol {
+		case "tcp":
+			protos = []string{"tcp"}
+		case "udp":
+			protos = []string{"udp"}
+		case "both":
+			protos = []string{"tcp", "udp"}
+		default:
+			invalid(field+".protocol", "ipv6_rule_protocol", "protocol must be tcp, udp, or both")
+		}
+
+		portOK := true
+		if rule.Port == 0 {
+			invalid(field+".port", "ipv6_rule_port", "port must be 1–65535")
+			portOK = false
+		}
+		if rule.PortEnd != 0 && rule.PortEnd < rule.Port {
+			invalid(field+".port_end", "ipv6_rule_port_end", "port_end must be 0 or greater than or equal to port")
+			portOK = false
+		}
+
+		var normalizedTarget string
+		targetOK := false
+		matchMode := rule.EffectiveMatchMode()
+		switch rule.MatchMode {
+		case "", "suffix":
+			if a, ok := v6SuffixAddr(rule.Target); !ok {
+				invalid(field+".target", "ipv6_rule_target", "suffix target must be a non-zero 64-bit IPv6 interface ID (high 64 bits zero)")
+			} else {
+				normalizedTarget = a.String()
+				targetOK = true
+			}
+		case "address":
+			a := v6(rule.Target)
+			if !v6GlobalUnicast(a) {
+				invalid(field+".target", "ipv6_rule_target", "address target must be a global unicast IPv6 address (ULA, link-local, multicast, loopback, unspecified, and IPv4-mapped are rejected)")
+			} else {
+				normalizedTarget = a.String()
+				targetOK = true
+			}
+		default:
+			invalid(field+".match_mode", "ipv6_rule_match_mode", "match_mode must be suffix or address")
+		}
+
+		if rule.Disabled || !portOK || !targetOK || len(protos) == 0 {
+			continue
+		}
+		cur := portRange{start: rule.Port, end: rule.EffectivePortEnd()}
+		for _, proto := range protos {
+			key := ruleKey{proto: proto, mode: matchMode, target: normalizedTarget}
+			overlapped := false
+			for _, prev := range seen[key] {
+				if cur.start <= prev.end && prev.start <= cur.end {
+					invalid(field+".port", "ipv6_rule_overlap", fmt.Sprintf("overlapping IPv6 rule port range for %s %s %s (%d–%d)", proto, matchMode, normalizedTarget, cur.start, cur.end))
+					overlapped = true
+					break
+				}
+			}
+			if !overlapped {
+				seen[key] = append(seen[key], cur)
+			}
 		}
 	}
 }

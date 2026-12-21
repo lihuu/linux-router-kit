@@ -14,14 +14,112 @@ import (
 const Bridge = "br-lan"
 const PPPoEInterface = "ppp-wan"
 const DefaultPPPoEMTU uint16 = 1492
+const DefaultPDHintLength uint8 = 60
 
 type Config struct {
-	WAN          WAN               `json:"wan"`
-	LAN          LAN               `json:"lan"`
-	Routes       []StaticRoute     `json:"routes,omitempty"`
-	PortForwards []PortForward     `json:"port_forwards,omitempty"`
-	Tailscale    *TailscaleConfig  `json:"tailscale,omitempty"`
-	ExpectedMAC  map[string]string `json:"expected_mac,omitempty"`
+	WAN          WAN                `json:"wan"`
+	LAN          LAN                `json:"lan"`
+	IPv6         *IPv6Config        `json:"ipv6,omitempty"`
+	Routes       []StaticRoute      `json:"routes,omitempty"`
+	PortForwards []PortForward      `json:"port_forwards,omitempty"`
+	IPv6Rules    []IPv6FirewallRule `json:"ipv6_rules,omitempty"`
+	Tailscale    *TailscaleConfig   `json:"tailscale,omitempty"`
+	ExpectedMAC  map[string]string  `json:"expected_mac,omitempty"`
+}
+
+// IPv6Config controls dual-stack WAN and LAN IPv6 orchestration.
+type IPv6Config struct {
+	Enabled bool    `json:"enabled"`
+	WAN     IPv6WAN `json:"wan"`
+	LAN     IPv6LAN `json:"lan"`
+}
+
+// IPv6WAN controls WAN IPv6 acquisition (auto RA+DHCPv6-PD, static, or disabled).
+type IPv6WAN struct {
+	Mode         string   `json:"mode,omitempty"`           // "auto" | "static" | "disabled", default "auto"
+	RequestPD    *bool    `json:"request_pd,omitempty"`     // default true (auto mode)
+	PDHintLength uint8    `json:"pd_hint_length,omitempty"` // 0 -> default 60, allowed 48..64
+	AddressCIDR  string   `json:"address_cidr,omitempty"`   // static mode required, e.g. "2001:db8:1::2/64"
+	Gateway      string   `json:"gateway,omitempty"`        // static mode required, GUA or fe80:: link-local
+	DNS          []string `json:"dns,omitempty"`            // static mode required, valid unicast IPv6
+}
+
+// IPv6LAN controls LAN IPv6 prefix distribution (SLAAC + stateless DHCPv6 or disabled).
+type IPv6LAN struct {
+	Mode         string `json:"mode,omitempty"`          // "slaac" (default) | "disabled"
+	StaticPrefix string `json:"static_prefix,omitempty"` // canonical /64 GUA prefix
+	ULAEnabled   bool   `json:"ula_enabled,omitempty"`   // default false
+	ULAPrefix    string `json:"ula_prefix,omitempty"`    // canonical /64 prefix inside fd00::/8
+}
+
+// IPv6FirewallRule defines an inbound WAN->LAN IPv6 pinhole rule.
+type IPv6FirewallRule struct {
+	Name      string `json:"name,omitempty"`
+	Protocol  string `json:"protocol"`             // "tcp" | "udp" | "both"
+	MatchMode string `json:"match_mode,omitempty"` // "suffix" (default) | "address"
+	Target    string `json:"target"`               // suffix "::xxxx:xxxx:xxxx:xxxx" or full GUA
+	Port      uint16 `json:"port"`                 // 1..65535
+	PortEnd   uint16 `json:"port_end,omitempty"`   // optional range end (0 = single port; non-zero >= Port)
+	Disabled  bool   `json:"disabled,omitempty"`
+}
+
+// IPv6Enabled reports whether IPv6 dual-stack mode is enabled.
+func (c Config) IPv6Enabled() bool {
+	return c.IPv6 != nil && c.IPv6.Enabled
+}
+
+// LANIPv6Active reports whether LAN IPv6 distribution and forwarding are active.
+func (c Config) LANIPv6Active() bool {
+	return c.IPv6Enabled() && c.IPv6.LAN.EffectiveMode() != "disabled"
+}
+
+// EffectiveMode returns the configured IPv6 WAN mode, defaulting to "auto" when empty.
+func (w IPv6WAN) EffectiveMode(wanMode string) string {
+	_ = wanMode
+	if w.Mode == "" {
+		return "auto"
+	}
+	return w.Mode
+}
+
+// EffectiveRequestPD returns whether DHCPv6 Prefix Delegation should be requested (default true).
+func (w IPv6WAN) EffectiveRequestPD() bool {
+	if w.RequestPD == nil {
+		return true
+	}
+	return *w.RequestPD
+}
+
+// EffectivePDHintLength returns the requested PD prefix length hint (default 60).
+func (w IPv6WAN) EffectivePDHintLength() uint8 {
+	if w.PDHintLength == 0 {
+		return DefaultPDHintLength
+	}
+	return w.PDHintLength
+}
+
+// EffectiveMode returns the configured IPv6 LAN mode, defaulting to "slaac" when empty.
+func (l IPv6LAN) EffectiveMode() string {
+	if l.Mode == "" {
+		return "slaac"
+	}
+	return l.Mode
+}
+
+// EffectiveMatchMode returns the rule match mode, defaulting to "suffix" when empty.
+func (r IPv6FirewallRule) EffectiveMatchMode() string {
+	if r.MatchMode == "" {
+		return "suffix"
+	}
+	return r.MatchMode
+}
+
+// EffectivePortEnd returns PortEnd when non-zero, otherwise Port.
+func (r IPv6FirewallRule) EffectivePortEnd() uint16 {
+	if r.PortEnd != 0 {
+		return r.PortEnd
+	}
+	return r.Port
 }
 
 // TailscaleConfig controls Tailscale firewall integration and routing roles.
@@ -265,4 +363,78 @@ func equalMAC(a, b string) bool {
 	x, e := net.ParseMAC(a)
 	y, f := net.ParseMAC(b)
 	return e == nil && f == nil && slices.Equal(x, y)
+}
+
+func v6Prefix(s string) netip.Prefix {
+	p, e := netip.ParsePrefix(s)
+	if e != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Addr().Zone() != "" {
+		return netip.Prefix{}
+	}
+	return p
+}
+
+func v6(s string) netip.Addr {
+	a, e := netip.ParseAddr(s)
+	if e != nil || !a.Is6() || a.Is4In6() || a.Zone() != "" {
+		return netip.Addr{}
+	}
+	return a
+}
+
+// v6GlobalUnicast reports whether a is a non-ULA, non-v4-mapped IPv6 Global
+// Unicast Address in 2000::/3 (including documentation prefixes such as 2001:db8::/32).
+func v6GlobalUnicast(a netip.Addr) bool {
+	return a.Is6() && !a.Is4In6() && a.Zone() == "" && a.IsGlobalUnicast() && !a.IsPrivate() && a.As16()[0]&0xe0 == 0x20
+}
+
+// v6ULA reports whether a is a locally-assigned IPv6 ULA address in fd00::/8.
+func v6ULA(a netip.Addr) bool {
+	return a.Is6() && !a.Is4In6() && a.Zone() == "" && a.As16()[0] == 0xfd
+}
+
+// v6Unicast reports whether a is a routable unicast IPv6 address (GUA or ULA fc00::/7).
+func v6Unicast(a netip.Addr) bool {
+	return a.Is6() && !a.Is4In6() && a.Zone() == "" && (v6GlobalUnicast(a) || a.IsPrivate())
+}
+
+// v6Host reports whether a is a usable global unicast host address within
+// prefix p (/1..126), excluding the all-zeros subnet-router anycast address.
+func v6Host(p netip.Prefix, a netip.Addr) bool {
+	if !p.IsValid() || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() < 1 || p.Bits() > 126 {
+		return false
+	}
+	if !v6GlobalUnicast(a) || !p.Contains(a) {
+		return false
+	}
+	return a != p.Masked().Addr()
+}
+
+// v6SuffixAddr parses a 64-bit IPv6 interface identifier suffix (high 64 bits all zero,
+// low 64 bits non-zero).
+func v6SuffixAddr(s string) (netip.Addr, bool) {
+	a := v6(s)
+	if !a.IsValid() {
+		return netip.Addr{}, false
+	}
+	b := a.As16()
+	var hi, lo byte
+	for i := 0; i < 8; i++ {
+		hi |= b[i]
+		lo |= b[i+8]
+	}
+	if hi != 0 || lo == 0 {
+		return netip.Addr{}, false
+	}
+	return a, true
+}
+
+// PrefixGatewayAddr returns the canonical <prefix>::1/<bits> gateway address
+// for a valid IPv6 prefix (typically /64).
+func PrefixGatewayAddr(prefix netip.Prefix) netip.Prefix {
+	if !prefix.IsValid() || !prefix.Addr().Is6() || prefix.Addr().Is4In6() || prefix.Bits() < 1 || prefix.Bits() > 126 {
+		return netip.Prefix{}
+	}
+	b := prefix.Masked().Addr().As16()
+	b[15] |= 1
+	return netip.PrefixFrom(netip.AddrFrom16(b), prefix.Bits())
 }
