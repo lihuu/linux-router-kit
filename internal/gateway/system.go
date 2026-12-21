@@ -26,8 +26,58 @@ const cloud = "/etc/cloud/cloud.cfg.d/99-linux-router-kit.cfg"
 const cloudOff = "network: {config: disabled}\n"
 const dnsPath = "/run/linux-router-kit.conf"
 const dnsService = "linux-router-kit-dns.service"
+const ipv4ForwardPath = "/proc/sys/net/ipv4/ip_forward"
+const ipv6ForwardPath = "/proc/sys/net/ipv6/conf/all/forwarding"
 
 var store = nettxn.Store{Netplan: "/etc/netplan", State: state}
+
+var (
+	sysRun           = run
+	sysDo            = do
+	sysTextFile      = textFile
+	sysActive        = active
+	sysGlob          = filepath.Glob
+	sysReadlink      = os.Readlink
+	sysMatches       = matches
+	sysIfaceAddrs    = ifaceAddrsImpl
+	sysDecode        = decode
+	sysLive          = live
+	sysGuard         = guard
+	sysCheckGuard    = checkGuard
+	sysLink          = link
+	sysLanLink       = lanLink
+	sysReady         = ready
+	sysQuiet         = quiet
+	sysSuspendWAN    = suspendWAN
+	sysEnsureLANDNS  = ensureLANDNS
+	sysEnable        = enable
+	sysStartPPPoE    = startPPPoE
+	sysStopPPPoE     = stopPPPoE
+	sysStartDHCP6C   = startDHCP6C
+	sysStopDHCP6C    = stopDHCP6C
+	sysRestoreKernel = restoreKernel
+	sysWritePrivate  = private
+)
+
+func ifaceAddrsImpl(name string) ([]netip.Prefix, error) {
+	it, e := net.InterfaceByName(name)
+	if e != nil {
+		return nil, e
+	}
+	raw, e := it.Addrs()
+	if e != nil {
+		return nil, e
+	}
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, r := range raw {
+		pfx, pe := netip.ParsePrefix(r.String())
+		if pe != nil {
+			return nil, fmt.Errorf("invalid address %q on %s: %w", r.String(), name, pe)
+		}
+		out = append(out, pfx)
+	}
+	return out, nil
+}
 
 func run(input, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -143,6 +193,9 @@ func encode(p Plan, inv router.Inventory) (nettxn.File, error) {
 	if p.Proxy != nil && p.CustomDAE != "" {
 		return nettxn.File{}, errors.New("cannot combine policy proxy and custom_dae")
 	}
+	if p.Proxy != nil && p.Config.IPv6Enabled() {
+		return nettxn.File{}, errors.New("policy proxy mode does not support IPv6 dual-stack; use custom_dae or disable IPv6")
+	}
 	if p.CustomDAE != "" {
 		if p.LinkOnly {
 			return nettxn.File{}, errors.New("proxy needs router mode")
@@ -190,20 +243,20 @@ func decode(f nettxn.File) (Plan, error) {
 }
 func checkSources() error {
 	for _, glob := range []string{"/run/netplan/*.yaml", "/lib/netplan/*.yaml", "/etc/systemd/network/*.network", "/etc/NetworkManager/system-connections/*"} {
-		files, e := filepath.Glob(glob)
+		files, e := sysGlob(glob)
 		if e != nil || len(files) > 0 {
 			return fmt.Errorf("additional writer %s", glob)
 		}
 	}
-	for _, unit := range []string{"NetworkManager", "firewalld", "dnsmasq", "nftables"} {
-		if active(unit) {
+	for _, unit := range []string{"NetworkManager", "firewalld", "dnsmasq", "nftables", "dhcpcd"} {
+		if sysActive(unit) {
 			return fmt.Errorf("conflicting service %s", unit)
 		}
 	}
-	if !active("systemd-networkd") || !active("systemd-resolved") {
+	if !sysActive("systemd-networkd") || !sysActive("systemd-resolved") {
 		return errors.New("networkd and resolved required")
 	}
-	if strings.Contains(textFile("/etc/ufw/ufw.conf"), "ENABLED=yes") {
+	if strings.Contains(sysTextFile("/etc/ufw/ufw.conf"), "ENABLED=yes") {
 		return errors.New("ufw enabled")
 	}
 	return nil
@@ -258,6 +311,11 @@ func Prepare(p Plan) (Preview, error) {
 			return v, e
 		}
 		if e := pppoeBinaryCheck(); e != nil {
+			return v, e
+		}
+	}
+	if dhcp6cNeeded(p) {
+		if e := dhcpcdBinaryCheck(); e != nil {
 			return v, e
 		}
 	}
@@ -374,12 +432,20 @@ func Prepare(p Plan) (Preview, error) {
 	digest, _ := json.Marshal([]any{b, a, writers, inv.Interfaces})
 	return Preview{fmt.Sprintf("%x", sha256.Sum256(digest)), source, b, a, p}, nil
 }
+func isLoopbackSSAddr(addr string) bool {
+	return strings.HasPrefix(addr, "127.") ||
+		strings.HasPrefix(addr, "[::1]:") ||
+		strings.HasPrefix(addr, "[::1]%") ||
+		strings.HasPrefix(addr, "::1:") ||
+		strings.HasPrefix(addr, "::1%")
+}
+
 func attributeDNS(inv *router.Inventory) error {
-	pid, e := run("", "systemctl", "show", "-p", "MainPID", "--value", dnsService)
-	if e != nil || pid == "0" {
+	pid, e := sysRun("", "systemctl", "show", "-p", "MainPID", "--value", dnsService)
+	if e != nil || pid == "0" || pid == "" {
 		return errors.New("DNS service not ready")
 	}
-	out, e := run("", "ss", "-Hlnutp", "( sport = :53 or sport = :67 )")
+	out, e := sysRun("", "ss", "-Hlnutp", "( sport = :53 or sport = :67 or sport = :547 )")
 	if e != nil {
 		return e
 	}
@@ -388,7 +454,7 @@ func attributeDNS(inv *router.Inventory) error {
 		if len(f) < 5 {
 			return errors.New("cannot identify listener")
 		}
-		if strings.HasPrefix(f[4], "127.") {
+		if isLoopbackSSAddr(f[4]) {
 			continue
 		}
 		if !strings.Contains(line, "pid="+pid+",") {
@@ -396,7 +462,7 @@ func attributeDNS(inv *router.Inventory) error {
 		}
 	}
 	for i, l := range inv.Listeners {
-		if l.Port == 53 || l.Port == 67 {
+		if l.Port == 53 || l.Port == 67 || l.Port == 547 {
 			inv.Listeners[i].ProjectOwned = true
 		}
 	}
@@ -477,6 +543,11 @@ func (r runtime) Check(a nettxn.Snapshot) error {
 				return e
 			}
 		}
+		if dhcp6cNeeded(p) {
+			if e = dhcpcdBinaryCheck(); e != nil {
+				return e
+			}
+		}
 		if !p.LinkOnly {
 			_, e = run(addonDNS(p.dns()), "dnsmasq", "--test", "--conf-file=-")
 			return e
@@ -510,25 +581,33 @@ func capture(token string) error {
 	return private(state+"/"+token+".json", b)
 }
 func suspendWAN() error {
-	if textFile("/proc/sys/net/ipv4/ip_forward") != "0" {
-		if e := do("sysctl", "-q", "-w", "net.ipv4.ip_forward=0"); e != nil {
+	if sysTextFile(ipv4ForwardPath) != "0" {
+		if e := sysDo("sysctl", "-q", "-w", "net.ipv4.ip_forward=0"); e != nil {
 			return e
 		}
 	}
-	if active(daeService) {
-		if e := do("systemctl", "stop", daeService); e != nil {
+	if v6 := sysTextFile(ipv6ForwardPath); v6 != "" && v6 != "0" {
+		if e := sysDo("sysctl", "-q", "-w", "net.ipv6.conf.all.forwarding=0"); e != nil {
 			return e
 		}
 	}
-	return restoreKernel()
+	if e := sysStopDHCP6C(); e != nil {
+		return e
+	}
+	if sysActive(daeService) {
+		if e := sysDo("systemctl", "stop", daeService); e != nil {
+			return e
+		}
+	}
+	return sysRestoreKernel()
 }
 
 func quiet() error {
-	if e := suspendWAN(); e != nil {
+	if e := sysSuspendWAN(); e != nil {
 		return e
 	}
-	if active(dnsService) {
-		return do("systemctl", "stop", dnsService)
+	if sysActive(dnsService) {
+		return sysDo("systemctl", "stop", dnsService)
 	}
 	return nil
 }
@@ -546,12 +625,134 @@ func checkGuard(p Plan) error {
 	return checkGuardRules(p, out)
 }
 
+func parseNFTChains(out string) map[string][]string {
+	chains := map[string][]string{}
+	chain := ""
+	for _, line := range strings.Split(out, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		if strings.HasPrefix(s, "chain ") && strings.HasSuffix(s, "{") {
+			chain = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "chain "), "{"))
+			if _, ok := chains[chain]; !ok {
+				chains[chain] = nil
+			}
+			continue
+		}
+		if s == "}" {
+			chain = ""
+			continue
+		}
+		if chain != "" {
+			chains[chain] = append(chains[chain], s)
+		}
+	}
+	return chains
+}
+
+func hasIPv6DropRule(lines []string) bool {
+	for _, s := range lines {
+		if strings.HasPrefix(s, "meta nfproto ipv6 counter ") && strings.HasSuffix(s, "drop") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasChainLineContaining(lines []string, subs ...string) bool {
+	for _, s := range lines {
+		ok := true
+		for _, sub := range subs {
+			if !strings.Contains(s, sub) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasIPv6PinholeRule(forwardLines []string, matchMode, target, proto, portExpr string) bool {
+	portNeedle := proto + " dport " + portExpr + " "
+	for _, line := range forwardLines {
+		if !strings.HasSuffix(line, " accept") || !strings.Contains(line, portNeedle) {
+			continue
+		}
+		if matchMode == "address" {
+			if strings.Contains(line, "ip6 daddr "+target+" ") {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(line, "ip6 daddr & ::ffff:ffff:ffff:ffff == "+target+" ") ||
+			strings.Contains(line, "ip6 daddr and ::ffff:ffff:ffff:ffff == "+target+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+func checkTailscaleWANDirectRule(inputLines []string) error {
+	sawPort := false
+	for _, line := range inputLines {
+		if !strings.Contains(line, "udp dport 41641") || !strings.HasSuffix(line, " accept") {
+			continue
+		}
+		sawPort = true
+		padded := " " + line + " "
+		if strings.Contains(padded, " ip ") ||
+			strings.Contains(padded, " ip6 ") ||
+			strings.Contains(line, "meta nfproto ipv4") ||
+			strings.Contains(line, "meta nfproto ipv6") {
+			continue
+		}
+		return nil
+	}
+	if sawPort {
+		return errors.New("Tailscale WAN UDP 41641 rule must not be restricted to a single IP family")
+	}
+	return errors.New("missing Tailscale WAN UDP 41641 rule")
+}
+
 func checkGuardRules(p Plan, out string) error {
 	for _, s := range []string{"hook input priority filter; policy drop", "hook forward priority filter; policy drop"} {
 		if !strings.Contains(out, s) {
 			return fmt.Errorf("missing filter %s", s)
 		}
 	}
+	chains := parseNFTChains(out)
+	inputLines := chains["input"]
+	forwardLines := chains["forward"]
+
+	ipv6Enabled := p.Config.IPv6Enabled()
+	lanIPv6Active := p.Config.LANIPv6Active()
+	if !ipv6Enabled {
+		if !hasIPv6DropRule(inputLines) {
+			return errors.New("missing IPv6 drop rule in input chain")
+		}
+		if !hasIPv6DropRule(forwardLines) {
+			return errors.New("missing IPv6 drop rule in forward chain")
+		}
+	} else if !lanIPv6Active {
+		if hasIPv6DropRule(inputLines) {
+			return errors.New("unexpected IPv6 drop rule in input chain for router-only IPv6")
+		}
+		if !hasIPv6DropRule(forwardLines) {
+			return errors.New("missing IPv6 drop rule in forward chain for router-only IPv6")
+		}
+	} else {
+		if hasIPv6DropRule(inputLines) {
+			return errors.New("unexpected IPv6 drop rule in input chain for dual-stack IPv6")
+		}
+		if hasIPv6DropRule(forwardLines) {
+			return errors.New("unexpected IPv6 drop rule in forward chain for dual-stack IPv6")
+		}
+	}
+
 	if p.Proxy != nil && (!strings.Contains(out, "chain protect_output") || !strings.Contains(out, "ip daddr !=")) {
 		return errors.New("missing independent proxy protection")
 	}
@@ -561,14 +762,54 @@ func checkGuardRules(p Plan, out string) error {
 	if !p.LinkOnly && !strings.Contains(out, "masquerade") {
 		return errors.New("missing NAT")
 	}
-	if !p.LinkOnly && p.Config.WAN.Mode == "pppoe" && !strings.Contains(out, "maxseg size set") {
-		return errors.New("missing PPPoE MSS clamp")
+	if !p.LinkOnly && p.Config.WAN.Mode == "pppoe" {
+		mss4 := int(p.Config.WAN.EffectiveMTU()) - 40
+		wantMSS4 := fmt.Sprintf("maxseg size set %d", mss4)
+		if lanIPv6Active {
+			mss6 := int(p.Config.WAN.EffectiveMTU()) - 60
+			wantMSS6 := fmt.Sprintf("maxseg size set %d", mss6)
+			if !hasChainLineContaining(forwardLines, "meta nfproto ipv4", wantMSS4) {
+				return errors.New("missing PPPoE IPv4 MSS clamp")
+			}
+			if !hasChainLineContaining(forwardLines, "meta nfproto ipv6", wantMSS6) {
+				return errors.New("missing PPPoE IPv6 MSS clamp")
+			}
+		} else if ipv6Enabled {
+			if !hasChainLineContaining(forwardLines, "meta nfproto ipv4", wantMSS4) {
+				return errors.New("missing PPPoE IPv4 MSS clamp")
+			}
+		} else if !strings.Contains(out, "maxseg size set") {
+			return errors.New("missing PPPoE MSS clamp")
+		}
 	}
 	if !p.LinkOnly && hasActivePortForward(p.Config.PortForwards) && (!strings.Contains(out, "chain prerouting_nat") || !strings.Contains(out, "dnat")) {
 		return errors.New("missing port forwarding DNAT")
 	}
-	if !p.LinkOnly && p.Config.Tailscale != nil && p.Config.Tailscale.Enabled && p.Config.Tailscale.AllowWANDirect && !strings.Contains(out, "udp dport 41641") {
-		return errors.New("missing Tailscale WAN UDP 41641 rule")
+	if !p.LinkOnly && lanIPv6Active {
+		for _, rule := range p.Config.IPv6Rules {
+			if rule.Disabled {
+				continue
+			}
+			addr, err := netip.ParseAddr(rule.Target)
+			if err != nil {
+				return fmt.Errorf("invalid IPv6 pinhole target %q: %w", rule.Target, err)
+			}
+			target := addr.String()
+			portExpr := fmt.Sprintf("%d", rule.Port)
+			if rule.PortEnd != 0 && rule.PortEnd != rule.Port {
+				portExpr = fmt.Sprintf("%d-%d", rule.Port, rule.PortEnd)
+			}
+			for _, proto := range forwardProtos(rule.Protocol) {
+				if !hasIPv6PinholeRule(forwardLines, rule.EffectiveMatchMode(), target, proto, portExpr) {
+					return fmt.Errorf("missing IPv6 pinhole rule for %s %s %s", target, proto, portExpr)
+				}
+			}
+		}
+	}
+	if !p.LinkOnly && p.Config.Tailscale != nil && p.Config.Tailscale.Enabled && p.Config.Tailscale.AllowWANDirect {
+		if err := checkTailscaleWANDirectRule(inputLines); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -593,94 +834,171 @@ func isPPPoEDefaultRoute(route string) bool {
 	return false
 }
 
+func hasIPv6DefaultRouteVia(routeOut, wantGateway string) bool {
+	want, err := netip.ParseAddr(strings.TrimSpace(wantGateway))
+	if err != nil || !want.Is6() || want.Is4In6() {
+		return false
+	}
+	for _, line := range strings.Split(routeOut, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[0] == "default" && fields[1] == "via" {
+			gwStr := fields[2]
+			if idx := strings.IndexByte(gwStr, '%'); idx >= 0 {
+				gwStr = gwStr[:idx]
+			}
+			if got, perr := netip.ParseAddr(gwStr); perr == nil && got == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func configuredLANIPv6Prefixes(c router.Config) (staticPfx, ulaPfx netip.Prefix) {
+	if c.IPv6 == nil {
+		return netip.Prefix{}, netip.Prefix{}
+	}
+	if c.IPv6.LAN.StaticPrefix != "" {
+		if pfx, err := netip.ParsePrefix(c.IPv6.LAN.StaticPrefix); err == nil && pfx.Addr().Is6() && !pfx.Addr().Is4In6() {
+			staticPfx = pfx.Masked()
+		}
+	}
+	if c.IPv6.LAN.ULAEnabled && c.IPv6.LAN.ULAPrefix != "" {
+		if pfx, err := netip.ParsePrefix(c.IPv6.LAN.ULAPrefix); err == nil && pfx.Addr().Is6() && !pfx.Addr().Is4In6() {
+			ulaPfx = pfx.Masked()
+		}
+	}
+	return staticPfx, ulaPfx
+}
+
 func lanLink(p Plan) error {
-	if e := matches(p.Config); e != nil {
+	if e := sysMatches(p.Config); e != nil {
 		return e
 	}
 	c := p.Config
 	if len(c.LAN.Interfaces) > 1 {
 		for _, name := range c.LAN.Interfaces {
-			master, e := os.Readlink("/sys/class/net/" + name + "/master")
+			master, e := sysReadlink("/sys/class/net/" + name + "/master")
 			if e != nil || filepath.Base(master) != router.Bridge {
 				return fmt.Errorf("bridge member missing: %s", name)
 			}
-			dev, e := net.InterfaceByName(name)
-			if e != nil {
-				return e
-			}
-			addresses, e := dev.Addrs()
+			addresses, e := sysIfaceAddrs(name)
 			if e != nil || len(addresses) != 0 {
 				return fmt.Errorf("unexpected L3 on %s", name)
 			}
 		}
 	}
 	prefix := netip.MustParsePrefix(c.LAN.AddressCIDR)
-	it, e := net.InterfaceByName(p.lan())
+	addrs, e := sysIfaceAddrs(p.lan())
 	if e != nil {
 		return e
 	}
-	addrs, e := it.Addrs()
-	if e != nil {
-		return e
+	if !c.LANIPv6Active() {
+		if len(addrs) != 1 {
+			return fmt.Errorf("unexpected addresses on %s: %v", p.lan(), addrs)
+		}
+		if !addrs[0].Addr().Is4() {
+			return errors.New("expected IPv4 only")
+		}
+		if addrs[0] != prefix {
+			return errors.New("wrong LAN address")
+		}
+		return nil
 	}
-	if len(addrs) != 1 {
-		return fmt.Errorf("unexpected addresses on %s: %v", p.lan(), addrs)
+
+	var v4Addrs, v6Addrs []netip.Prefix
+	for _, a := range addrs {
+		if a.Addr().Is4() {
+			v4Addrs = append(v4Addrs, a)
+		} else if a.Addr().Is6() && !a.Addr().Is4In6() {
+			addr := a.Addr()
+			if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() {
+				return fmt.Errorf("unexpected IPv6 address on %s: %s", p.lan(), a)
+			}
+			v6Addrs = append(v6Addrs, a)
+		} else {
+			return fmt.Errorf("unexpected address on %s: %s", p.lan(), a)
+		}
 	}
-	a, e := netip.ParsePrefix(addrs[0].String())
-	if e != nil || !a.Addr().Is4() {
-		return errors.New("expected IPv4 only")
+	if len(v4Addrs) != 1 {
+		return fmt.Errorf("unexpected IPv4 addresses on %s: %v", p.lan(), v4Addrs)
 	}
-	if a != prefix {
+	if v4Addrs[0] != prefix {
 		return errors.New("wrong LAN address")
+	}
+	staticPfx, ulaPfx := configuredLANIPv6Prefixes(c)
+	if c.IPv6.LAN.StaticPrefix != "" {
+		wantGW := router.PrefixGatewayAddr(staticPfx)
+		if !wantGW.IsValid() || !slices.Contains(v6Addrs, wantGW) {
+			return fmt.Errorf("missing LAN static IPv6 address %s on %s", wantGW, p.lan())
+		}
+	}
+	if c.IPv6.LAN.ULAEnabled && c.IPv6.LAN.ULAPrefix != "" {
+		wantULA := router.PrefixGatewayAddr(ulaPfx)
+		if !wantULA.IsValid() || !slices.Contains(v6Addrs, wantULA) {
+			return fmt.Errorf("missing LAN ULA IPv6 address %s on %s", wantULA, p.lan())
+		}
 	}
 	return nil
 }
 
 func link(p Plan) error {
-	if e := lanLink(p); e != nil {
+	if e := sysLanLink(p); e != nil {
 		return e
 	}
 	c := p.Config
 	prefix := netip.MustParsePrefix(c.LAN.AddressCIDR)
 	if c.WAN.Mode == "pppoe" {
-		phys, e := net.InterfaceByName(p.wanPhysical())
-		if e != nil {
-			return e
-		}
-		physAddrs, e := phys.Addrs()
+		physAddrs, e := sysIfaceAddrs(p.wanPhysical())
 		if e != nil {
 			return e
 		}
 		if len(physAddrs) != 0 {
 			return fmt.Errorf("unexpected L3 addresses on PPPoE physical WAN %s: %v", p.wanPhysical(), physAddrs)
 		}
-		if physRoute, _ := run("", "ip", "-4", "route", "show", "default", "dev", p.wanPhysical()); strings.TrimSpace(physRoute) != "" {
+		if physRoute, _ := sysRun("", "ip", "-4", "route", "show", "default", "dev", p.wanPhysical()); strings.TrimSpace(physRoute) != "" {
 			return fmt.Errorf("unexpected default route on PPPoE physical WAN %s: %q", p.wanPhysical(), physRoute)
 		}
 	}
 	wanIf := p.wanL3()
-	it, e := net.InterfaceByName(wanIf)
+	addrs, e := sysIfaceAddrs(wanIf)
 	if e != nil {
 		return e
 	}
-	addrs, e := it.Addrs()
-	if e != nil {
-		return e
+
+	var wanV4 netip.Prefix
+	var wanV6 []netip.Prefix
+	if !c.IPv6Enabled() {
+		if len(addrs) != 1 {
+			return fmt.Errorf("unexpected addresses on %s: %v", wanIf, addrs)
+		}
+		if !addrs[0].Addr().Is4() {
+			return errors.New("expected IPv4 only")
+		}
+		wanV4 = addrs[0]
+	} else {
+		var v4Addrs []netip.Prefix
+		for _, a := range addrs {
+			if a.Addr().Is4() {
+				v4Addrs = append(v4Addrs, a)
+			} else if a.Addr().Is6() && !a.Addr().Is4In6() {
+				wanV6 = append(wanV6, a)
+			} else {
+				return fmt.Errorf("unexpected address on %s: %s", wanIf, a)
+			}
+		}
+		if len(v4Addrs) != 1 {
+			return fmt.Errorf("unexpected IPv4 addresses on %s: %v", wanIf, v4Addrs)
+		}
+		wanV4 = v4Addrs[0]
 	}
-	if len(addrs) != 1 {
-		return fmt.Errorf("unexpected addresses on %s: %v", wanIf, addrs)
-	}
-	a, e := netip.ParsePrefix(addrs[0].String())
-	if e != nil || !a.Addr().Is4() {
-		return errors.New("expected IPv4 only")
-	}
-	if a.Overlaps(prefix) {
+	if wanV4.Overlaps(prefix) {
 		return errors.New("WAN lease overlaps LAN")
 	}
-	if c.WAN.Mode == "static" && a.String() != c.WAN.AddressCIDR {
+	if c.WAN.Mode == "static" && wanV4.String() != c.WAN.AddressCIDR {
 		return errors.New("wrong WAN address")
 	}
-	route, e := run("", "ip", "-4", "route", "show", "default", "dev", wanIf)
+	route, e := sysRun("", "ip", "-4", "route", "show", "default", "dev", wanIf)
 	if c.WAN.Mode == "pppoe" {
 		if e != nil || !isPPPoEDefaultRoute(route) {
 			return fmt.Errorf("unexpected PPPoE default route %q", route)
@@ -688,19 +1006,76 @@ func link(p Plan) error {
 	} else if e != nil || !strings.HasPrefix(route, "default via ") || c.WAN.Mode == "static" && !strings.HasPrefix(route, "default via "+c.WAN.Gateway+" ") {
 		return fmt.Errorf("unexpected default route %q", route)
 	}
-	dns, e := run("", "resolvectl", "dns", wanIf)
+
+	staticLAN6, ulaLAN6 := configuredLANIPv6Prefixes(c)
+	if c.IPv6Enabled() {
+		for _, a := range wanV6 {
+			if a.Addr().IsLinkLocalUnicast() {
+				continue
+			}
+			if staticLAN6.IsValid() && a.Overlaps(staticLAN6) {
+				return errors.New("WAN IPv6 address overlaps LAN static prefix")
+			}
+			if ulaLAN6.IsValid() && a.Overlaps(ulaLAN6) {
+				return errors.New("WAN IPv6 address overlaps LAN ULA prefix")
+			}
+		}
+		wan6Mode := c.IPv6.WAN.EffectiveMode(c.WAN.Mode)
+		if wan6Mode == "static" {
+			wantWAN6, perr := netip.ParsePrefix(c.IPv6.WAN.AddressCIDR)
+			if perr != nil || !wantWAN6.Addr().Is6() || !slices.Contains(wanV6, wantWAN6) {
+				return fmt.Errorf("missing static WAN IPv6 address %s on %s", c.IPv6.WAN.AddressCIDR, wanIf)
+			}
+			route6, rerr := sysRun("", "ip", "-6", "route", "show", "default", "dev", wanIf)
+			if rerr != nil || !hasIPv6DefaultRouteVia(route6, c.IPv6.WAN.Gateway) {
+				return fmt.Errorf("unexpected IPv6 default route %q", route6)
+			}
+		}
+	}
+
+	dns, e := sysRun("", "resolvectl", "dns", wanIf)
 	if e != nil {
 		return e
 	}
 	_, servers, _ := strings.Cut(dns, ": ")
-	if len(strings.Fields(servers)) == 0 {
+	fields := strings.Fields(servers)
+	if len(fields) == 0 {
 		return errors.New("no upstream DNS")
 	}
-	for _, s := range strings.Fields(servers) {
+	if !c.IPv6Enabled() {
+		for _, s := range fields {
+			ip, e := netip.ParseAddr(s)
+			if e != nil || !ip.Is4() || ip.IsLoopback() || prefix.Contains(ip) {
+				return errors.New("unsafe upstream DNS")
+			}
+		}
+		return nil
+	}
+	for _, s := range fields {
+		if host, _, hasHash := strings.Cut(s, "#"); hasHash {
+			s = host
+		}
 		ip, e := netip.ParseAddr(s)
-		if e != nil || !ip.Is4() || ip.IsLoopback() || prefix.Contains(ip) {
+		if e != nil {
 			return errors.New("unsafe upstream DNS")
 		}
+		if ip.Is4() {
+			if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || prefix.Contains(ip) {
+				return errors.New("unsafe upstream DNS")
+			}
+			continue
+		}
+		if ip.Is6() && !ip.Is4In6() && ip.Zone() == "" {
+			if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
+				ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+				return errors.New("unsafe upstream DNS")
+			}
+			if (staticLAN6.IsValid() && staticLAN6.Contains(ip)) || (ulaLAN6.IsValid() && ulaLAN6.Contains(ip)) {
+				return errors.New("unsafe upstream DNS")
+			}
+			continue
+		}
+		return errors.New("unsafe upstream DNS")
 	}
 	return nil
 }
@@ -781,6 +1156,59 @@ func routingSysctls(p Plan, exists func(string) bool) []string {
 	if exists("/proc/sys/net/netfilter/nf_conntrack_helper") {
 		settings = append(settings, "net.netfilter.nf_conntrack_helper=0")
 	}
+	if !p.Config.IPv6Enabled() {
+		settings = append(settings,
+			"net.ipv6.conf.all.forwarding=0",
+			"net.ipv6.conf.default.forwarding=0",
+		)
+	} else if !p.Config.LANIPv6Active() {
+		settings = append(settings,
+			"net.ipv6.conf.all.forwarding=0",
+			"net.ipv6.conf.default.forwarding=0",
+		)
+		if wan := p.wanL3(); wan != "" && exists("/proc/sys/net/ipv6/conf/"+wan) {
+			settings = append(settings,
+				"net.ipv6.conf."+wan+".disable_ipv6=0",
+				"net.ipv6.conf."+wan+".accept_ra=0",
+				"net.ipv6.conf."+wan+".accept_redirects=0",
+			)
+		}
+		if lan := p.lan(); lan != "" && exists("/proc/sys/net/ipv6/conf/"+lan) {
+			settings = append(settings,
+				"net.ipv6.conf."+lan+".disable_ipv6=1",
+			)
+		}
+	} else {
+		settings = append(settings,
+			"net.ipv6.conf.all.forwarding=1",
+			"net.ipv6.conf.default.forwarding=1",
+			"net.ipv6.conf.all.accept_redirects=0",
+			"net.ipv6.conf.default.accept_redirects=0",
+		)
+		if lan := p.lan(); lan != "" && exists("/proc/sys/net/ipv6/conf/"+lan) {
+			settings = append(settings,
+				"net.ipv6.conf."+lan+".disable_ipv6=0",
+				"net.ipv6.conf."+lan+".forwarding=1",
+				"net.ipv6.conf."+lan+".accept_ra=0",
+				"net.ipv6.conf."+lan+".accept_redirects=0",
+			)
+		}
+		if wan := p.wanL3(); wan != "" && exists("/proc/sys/net/ipv6/conf/"+wan) {
+			settings = append(settings,
+				"net.ipv6.conf."+wan+".disable_ipv6=0",
+				"net.ipv6.conf."+wan+".forwarding=1",
+				"net.ipv6.conf."+wan+".accept_ra=0",
+				"net.ipv6.conf."+wan+".accept_redirects=0",
+			)
+		}
+		if len(p.Config.LAN.Interfaces) > 1 {
+			for _, m := range p.Config.LAN.Interfaces {
+				if exists("/proc/sys/net/ipv6/conf/" + m) {
+					settings = append(settings, "net.ipv6.conf."+m+".disable_ipv6=1")
+				}
+			}
+		}
+	}
 	return settings
 }
 
@@ -789,7 +1217,18 @@ func applyRoutingSysctls(p Plan) error {
 		_, err := os.Stat(path)
 		return err == nil
 	})...)
-	return do("sysctl", args...)
+	return sysDo("sysctl", args...)
+}
+
+func flushIPv6GlobalAddrs(ifaces ...string) {
+	seen := map[string]bool{}
+	for _, dev := range ifaces {
+		if dev == "" || seen[dev] {
+			continue
+		}
+		seen[dev] = true
+		_ = sysDo("ip", "-6", "addr", "flush", "dev", dev, "scope", "global")
+	}
 }
 
 func enable(p Plan) error {
@@ -798,49 +1237,58 @@ func enable(p Plan) error {
 
 func enableWithOpts(p Plan, forcePPPoERestart bool) error {
 	if !p.LinkOnly && p.Config.WAN.Mode == "pppoe" {
-		if forcePPPoERestart || !active(pppoeService) || do("systemctl", "is-enabled", "--quiet", pppoeService) != nil {
-			if e := startPPPoE(p.Config); e != nil {
+		if forcePPPoERestart || !sysActive(pppoeService) || sysDo("systemctl", "is-enabled", "--quiet", pppoeService) != nil {
+			if e := sysStartPPPoE(p.Config); e != nil {
 				return e
 			}
 		} else if e := syncPPPoEFiles(p.Config); e != nil {
 			return e
 		}
 	} else {
-		if e := stopPPPoE(); e != nil {
+		if e := sysStopPPPoE(); e != nil {
 			return e
 		}
 	}
-	if e := ready(p); e != nil {
+	if e := sysReady(p); e != nil {
 		if !p.LinkOnly && p.Config.WAN.Mode == "pppoe" && !isPPPoEOverlapErr(e) {
-			if le := lanLink(p); le != nil {
+			if le := sysLanLink(p); le != nil {
 				return le
 			}
-			if ge := checkGuard(p); ge != nil {
+			if ge := sysCheckGuard(p); ge != nil {
 				return ge
 			}
-			if se := suspendWAN(); se != nil {
+			if se := sysSuspendWAN(); se != nil {
 				return se
 			}
-			return ensureLANDNS(p)
+			return sysEnsureLANDNS(p)
 		}
 		return e
 	}
-	if e := checkGuard(p); e != nil {
+	if e := sysCheckGuard(p); e != nil {
 		return e
 	}
 	if p.LinkOnly {
-		return nil
+		return sysStopDHCP6C()
 	}
-	if e := private(dnsPath, []byte(addonDNS(p.dns()))); e != nil {
+	if e := sysWritePrivate(dnsPath, []byte(addonDNS(p.dns()))); e != nil {
 		return e
 	}
-	if e := do("systemctl", "start", dnsService); e != nil {
+	if e := sysDo("systemctl", "start", dnsService); e != nil {
 		return e
 	}
 	if e := applyRoutingSysctls(p); e != nil {
 		return e
 	}
-	if p.Config.Tailscale != nil && p.Config.Tailscale.Enabled && active("tailscaled.service") {
+	if dhcp6cNeeded(p) {
+		if e := sysStartDHCP6C(p); e != nil {
+			return e
+		}
+	} else {
+		if e := sysStopDHCP6C(); e != nil {
+			return e
+		}
+	}
+	if p.Config.Tailscale != nil && p.Config.Tailscale.Enabled && sysActive("tailscaled.service") {
 		if e := syncTailscalePrefs(p.Config); e != nil {
 			return e
 		}
@@ -853,20 +1301,23 @@ func enableWithOpts(p Plan, forcePPPoERestart bool) error {
 func (r runtime) Activate() error { return r.apply() }
 func (r runtime) Restore() error  { return r.apply() }
 func (r runtime) apply() error {
-	p, ok, e := live()
+	p, ok, e := sysLive()
 	if e != nil {
 		return e
 	}
 	if !r.boot {
-		if e = quiet(); e != nil {
+		if e = sysQuiet(); e != nil {
 			return e
 		}
-		if e = stopPPPoE(); e != nil {
+		if e = sysStopPPPoE(); e != nil {
+			return e
+		}
+		if e = sysStopDHCP6C(); e != nil {
 			return e
 		}
 	}
 	if ok {
-		if e = guard(p); e != nil {
+		if e = sysGuard(p); e != nil {
 			return e
 		}
 		if data, e := os.ReadFile(cloud); os.IsNotExist(e) {
@@ -877,7 +1328,10 @@ func (r runtime) apply() error {
 			return nettxn.ErrConflict
 		}
 	} else {
-		if e = stopPPPoE(); e != nil {
+		if e = sysStopPPPoE(); e != nil {
+			return e
+		}
+		if e = sysStopDHCP6C(); e != nil {
 			return e
 		}
 		if data, e := os.ReadFile(cloud); e == nil {
@@ -892,7 +1346,7 @@ func (r runtime) apply() error {
 		}
 	}
 	if r.boot {
-		return do("netplan", "generate")
+		return sysDo("netplan", "generate")
 	}
 	args := []string{"apply"}
 	if !ok {
@@ -916,10 +1370,23 @@ func (r runtime) apply() error {
 			return err
 		}
 	}
-	if e = do("netplan", args...); e != nil {
+	if e = sysDo("netplan", args...); e != nil {
 		return e
 	}
 	if ok {
+		if !p.Config.IPv6Enabled() {
+			if e = sysStopDHCP6C(); e != nil {
+				return e
+			}
+			if v6 := sysTextFile(ipv6ForwardPath); v6 != "" && v6 != "0" {
+				if e = sysDo("sysctl", "-q", "-w", "net.ipv6.conf.all.forwarding=0"); e != nil {
+					return e
+				}
+			}
+			flushIPv6GlobalAddrs(p.lan(), p.wanL3())
+		} else if !p.Config.LANIPv6Active() {
+			flushIPv6GlobalAddrs(p.lan())
+		}
 		return enableWithOpts(p, !r.boot)
 	}
 	if shouldSkipUplinkWait(r.skipUplinkWait) {
@@ -927,7 +1394,7 @@ func (r runtime) apply() error {
 	} else if e = waitOriginal(); e != nil {
 		return e
 	}
-	return do("nft", "destroy", "table", "inet", "lrk")
+	return sysDo("nft", "destroy", "table", "inet", "lrk")
 }
 func waitOriginalFor(d time.Duration) error {
 	deadline := time.Now().Add(d)
@@ -945,8 +1412,30 @@ func waitOriginalFor(d time.Duration) error {
 func waitOriginal() error {
 	return waitOriginalFor(30 * time.Second)
 }
+
+func verifyIPv6State(p Plan, fwd6 string, dhcp6cRunning bool) error {
+	wantV6 := "0"
+	if !p.LinkOnly && p.Config.LANIPv6Active() {
+		wantV6 = "1"
+	}
+	if wantV6 == "1" {
+		if fwd6 != "1" {
+			return errors.New("IPv6 forwarding state mismatch")
+		}
+	} else if fwd6 != "" && fwd6 != "0" {
+		return errors.New("IPv6 forwarding state mismatch")
+	}
+	if dhcp6cNeeded(p) && !dhcp6cRunning {
+		return errors.New("DHCPv6 client service is not active")
+	}
+	if !dhcp6cNeeded(p) && dhcp6cRunning {
+		return errors.New("unexpected DHCPv6 client service active")
+	}
+	return nil
+}
+
 func (r runtime) Verify() error {
-	p, ok, e := live()
+	p, ok, e := sysLive()
 	if e != nil {
 		return e
 	}
@@ -958,20 +1447,20 @@ func (r runtime) Verify() error {
 		return waitOriginal()
 	}
 	if p.Config.WAN.Mode == "pppoe" && !p.LinkOnly {
-		if e = lanLink(p); e != nil {
+		if e = sysLanLink(p); e != nil {
 			return e
 		}
-		if e = checkGuard(p); e != nil {
+		if e = sysCheckGuard(p); e != nil {
 			return e
 		}
-		if e = link(p); e != nil {
-			return verifyPPPoEOfflineState(p, e, do("systemctl", "is-enabled", "--quiet", pppoeService) == nil, textFile("/proc/sys/net/ipv4/ip_forward"), active(dnsService), active(daeService))
+		if e = sysLink(p); e != nil {
+			return verifyPPPoEOfflineState(p, e, sysDo("systemctl", "is-enabled", "--quiet", pppoeService) == nil, sysTextFile(ipv4ForwardPath), sysActive(dnsService), sysActive(daeService))
 		}
 	} else {
-		if e = link(p); e != nil {
+		if e = sysLink(p); e != nil {
 			return e
 		}
-		if e = checkGuard(p); e != nil {
+		if e = sysCheckGuard(p); e != nil {
 			return e
 		}
 	}
@@ -979,10 +1468,13 @@ func (r runtime) Verify() error {
 	if p.LinkOnly {
 		want = "0"
 	}
-	if textFile("/proc/sys/net/ipv4/ip_forward") != want || active(dnsService) == p.LinkOnly {
+	if sysTextFile(ipv4ForwardPath) != want || sysActive(dnsService) == p.LinkOnly {
 		return errors.New("forwarding/DNS state mismatch")
 	}
-	return p.verifyProxy(active(daeService))
+	if e = verifyIPv6State(p, sysTextFile(ipv6ForwardPath), sysActive(dhcp6cService)); e != nil {
+		return e
+	}
+	return p.verifyProxy(sysActive(daeService))
 }
 
 func (p Plan) verifyProxy(running bool) error {

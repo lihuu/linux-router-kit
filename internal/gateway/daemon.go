@@ -19,8 +19,9 @@ import (
 const daemonService = "linux-router-kit.service"
 
 var (
-	newNetstateWatcher       = netstate.NewWatcher
-	purgeInboundWANConntrack = netstate.PurgeInboundWANConntrack
+	newNetstateWatcher         = netstate.NewWatcher
+	purgeInboundWANConntrack   = netstate.PurgeInboundWANConntrack
+	purgeInboundWANConntrackV6 = netstate.PurgeInboundWANConntrackV6
 
 	daemonRunning atomic.Bool
 	daemonStatsMu sync.RWMutex

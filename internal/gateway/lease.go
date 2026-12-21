@@ -9,6 +9,36 @@ import (
 	"strings"
 )
 
+func reconcileLANIPv6Prefixes(p Plan) []netip.Prefix {
+	var out []netip.Prefix
+	seen := map[netip.Prefix]bool{}
+	add := func(raw string) {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil || !pfx.Addr().Is6() || pfx.Addr().Is4In6() {
+			return
+		}
+		pfx = pfx.Masked()
+		if !seen[pfx] {
+			seen[pfx] = true
+			out = append(out, pfx)
+		}
+	}
+	if p.Config.IPv6 != nil {
+		if p.Config.IPv6.LAN.StaticPrefix != "" {
+			add(p.Config.IPv6.LAN.StaticPrefix)
+		}
+		if p.Config.IPv6.LAN.ULAEnabled && p.Config.IPv6.LAN.ULAPrefix != "" {
+			add(p.Config.IPv6.LAN.ULAPrefix)
+		}
+	}
+	if len(p.Config.LAN.Interfaces) > 0 {
+		for _, raw := range dhcp6cIfaceIPv6Prefix(p.lan()) {
+			add(raw)
+		}
+	}
+	return out
+}
+
 // Serializes lease events with configure, rollback and boot. A pending
 // transaction may be suspended but cannot be activated by a renewal.
 func reconcile() error {
@@ -27,7 +57,7 @@ func reconcile() error {
 		if !ok {
 			return nil
 		}
-		p, e := decode(f)
+		p, e := sysDecode(f)
 		if e != nil {
 			lockdownReason = "managed configuration validation failed: " + e.Error()
 			return e
@@ -36,43 +66,49 @@ func reconcile() error {
 		if p.LinkOnly {
 			return nil
 		}
-		if e = checkGuard(p); e != nil {
+		if e = sysCheckGuard(p); e != nil {
 			// Protection was lost or altered at runtime: drop forwarding first, then restore guard or fail closed.
-			qErr := quiet()
-			if gErr := guard(p); gErr != nil {
+			qErr := sysQuiet()
+			if gErr := sysGuard(p); gErr != nil {
 				lockdownReason = "runtime firewall check and restore failed: " + errors.Join(e, gErr).Error()
 				return errors.Join(e, qErr, gErr)
 			}
+			var purgedV4, purgedV6 uint
 			if pfx, perr := netip.ParsePrefix(p.Config.LAN.AddressCIDR); perr == nil {
 				keepTS := p.Config.LAN.TailscaleManagement || (p.Config.Tailscale != nil && p.Config.Tailscale.Enabled)
-				if purged, cerr := purgeInboundWANConntrack(pfx.Masked(), keepTS); cerr == nil {
-					recordFirewallRestore(purged)
-					fmt.Fprintf(os.Stderr, "purged %d inbound WAN conntrack entries after firewall restore\n", purged)
-				} else {
-					recordFirewallRestore(0)
+				if n, cerr := purgeInboundWANConntrack(pfx.Masked(), keepTS); cerr == nil {
+					purgedV4 = n
 				}
-			} else {
-				recordFirewallRestore(0)
+			}
+			if p.Config.LANIPv6Active() {
+				if n, cerr := purgeInboundWANConntrackV6(reconcileLANIPv6Prefixes(p)); cerr == nil {
+					purgedV6 = n
+				}
+			}
+			totalPurged := purgedV4 + purgedV6
+			recordFirewallRestore(totalPurged)
+			if totalPurged > 0 {
+				fmt.Fprintf(os.Stderr, "purged %d inbound WAN conntrack entries (v4=%d v6=%d) after firewall restore\n", totalPurged, purgedV4, purgedV6)
 			}
 			fmt.Fprintln(os.Stderr, "restored missing firewall guard after runtime check failure:", e)
 			if qErr != nil {
 				return qErr
 			}
 		}
-		if e = link(p); e != nil {
-			if p.Config.WAN.Mode == "pppoe" && lanLink(p) == nil && !strings.Contains(e.Error(), "overlaps LAN") {
-				if err := suspendWAN(); err != nil {
+		if e = sysLink(p); e != nil {
+			if p.Config.WAN.Mode == "pppoe" && sysLanLink(p) == nil && !strings.Contains(e.Error(), "overlaps LAN") {
+				if err := sysSuspendWAN(); err != nil {
 					return errors.Join(e, err)
 				}
 				if !pending {
-					if err := ensureLANDNS(p); err != nil {
+					if err := sysEnsureLANDNS(p); err != nil {
 						return errors.Join(e, err)
 					}
 				}
 				fmt.Fprintln(os.Stderr, "PPPoE WAN unavailable; forwarding suspended while LAN DHCP stays active:", e)
 				return nil
 			}
-			if err := quiet(); err != nil {
+			if err := sysQuiet(); err != nil {
 				return errors.Join(e, err)
 			}
 			fmt.Fprintln(os.Stderr, "forwarding and DHCP suspended:", e)
@@ -81,20 +117,27 @@ func reconcile() error {
 		if pending {
 			return nil
 		}
-		if textFile("/proc/sys/net/ipv4/ip_forward") == "1" && active(dnsService) {
-			if do("systemctl", "is-failed", "--quiet", "linux-router-kit-online.service") == nil {
-				return do("systemctl", "--no-block", "start", "linux-router-kit-online.service")
+		wantV6Fwd := "0"
+		if p.Config.LANIPv6Active() {
+			wantV6Fwd = "1"
+		}
+		fwd6 := sysTextFile(ipv6ForwardPath)
+		v6FwdOK := fwd6 == wantV6Fwd || (wantV6Fwd == "0" && fwd6 == "")
+		dhcp6cOK := !dhcp6cNeeded(p) || sysActive(dhcp6cService)
+		if sysTextFile(ipv4ForwardPath) == "1" && sysActive(dnsService) && v6FwdOK && dhcp6cOK {
+			if sysDo("systemctl", "is-failed", "--quiet", "linux-router-kit-online.service") == nil {
+				return sysDo("systemctl", "--no-block", "start", "linux-router-kit-online.service")
 			}
 			return p.fallback()
 		}
-		if err := quiet(); err != nil {
+		if err := sysQuiet(); err != nil {
 			return err
 		}
-		if e := enable(p); e != nil {
+		if e := sysEnable(p); e != nil {
 			return e
 		}
-		if do("systemctl", "is-failed", "--quiet", "linux-router-kit-online.service") == nil {
-			return do("systemctl", "--no-block", "start", "linux-router-kit-online.service")
+		if sysDo("systemctl", "is-failed", "--quiet", "linux-router-kit-online.service") == nil {
+			return sysDo("systemctl", "--no-block", "start", "linux-router-kit-online.service")
 		}
 		return nil
 	})
