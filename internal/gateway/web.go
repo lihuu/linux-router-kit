@@ -656,8 +656,26 @@ type daeTimerStatus struct {
 
 const leaseFile = state + "/dnsmasq.leases"
 
-var secretURIPattern = regexp.MustCompile(`(?i)\b(?:vless|vmess|trojan|ss|ssr|socks5h?|https?)://\S+`)
-var bearerPattern = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
+var (
+	secretURIPattern = regexp.MustCompile(`(?i)\b(?:vless|vmess|trojan|ss|ssr|socks5h?|https?)://\S+`)
+	bearerPattern    = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
+
+	webPlanFn     = webPlan
+	webTextFile   = textFile
+	webRunTimeout = runTimeout
+	webReadLogs   = readLogs
+)
+
+func readLogs(unit string, lines int) string {
+	if lines <= 0 {
+		lines = 100
+	}
+	out, err := webRunTimeout(5*time.Second, "", "journalctl", "--no-pager", "-o", "short-iso", "-n", strconv.Itoa(lines), "-u", unit)
+	if err != nil {
+		return ""
+	}
+	return redactSecrets(out)
+}
 
 func runTimeout(timeout time.Duration, input, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -1143,6 +1161,51 @@ func validateDiagHost(raw string) (string, error) {
 	return h, nil
 }
 
+func validateDiagHostV6(raw string) (string, error) {
+	h := strings.TrimSpace(raw)
+	if h == "" || len(h) > 253 || strings.HasPrefix(h, "-") {
+		return "", errors.New("invalid IPv6 host or address")
+	}
+	if strings.ContainsRune(h, ':') {
+		for i := 0; i < len(h); i++ {
+			c := h[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':') {
+				return "", errors.New("host contains invalid IPv6 characters")
+			}
+		}
+		addr, err := netip.ParseAddr(h)
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+			return "", errors.New("only usable IPv6 addresses are allowed")
+		}
+		if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr.IsLinkLocalUnicast() {
+			return "", errors.New("only usable IPv6 unicast addresses are allowed")
+		}
+		return addr.String(), nil
+	}
+	h = strings.TrimSuffix(h, ".")
+	if h == "" || len(h) > 253 || strings.HasPrefix(h, "-") {
+		return "", errors.New("invalid host or IP")
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return "", errors.New("host contains invalid characters")
+		}
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		if !addr.Is6() {
+			return "", errors.New("only usable IPv6 addresses or hostnames are allowed")
+		}
+	}
+	labels := strings.Split(h, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", errors.New("invalid hostname label")
+		}
+	}
+	return h, nil
+}
+
 func parseProcNetDev(raw string) []ifaceTraffic {
 	out := []ifaceTraffic{}
 	for _, line := range strings.Split(raw, "\n") {
@@ -1376,19 +1439,39 @@ func trafficPayload() (any, error) {
 }
 
 func handleDiag(q request) (any, error) {
-	host, err := validateDiagHost(q.DiagHost)
-	if err != nil {
-		return nil, err
-	}
 	switch q.DiagMode {
 	case "ping":
-		return runTimeout(15*time.Second, "", "ping", "-4", "-n", "-c", "4", "-W", "2", "--", host)
+		host, err := validateDiagHost(q.DiagHost)
+		if err != nil {
+			return nil, err
+		}
+		return webRunTimeout(15*time.Second, "", "ping", "-4", "-n", "-c", "4", "-W", "2", "--", host)
 	case "dig":
-		_, lanIP, e := webPlan()
+		host, err := validateDiagHost(q.DiagHost)
+		if err != nil {
+			return nil, err
+		}
+		_, lanIP, e := webPlanFn()
 		if e != nil {
 			return nil, e
 		}
-		return runTimeout(10*time.Second, "", "dig", "+time=3", "+tries=1", "@"+lanIP, "-p", "53", host, "A")
+		return webRunTimeout(10*time.Second, "", "dig", "+time=3", "+tries=1", "@"+lanIP, "-p", "53", host, "A")
+	case "ping6":
+		host, err := validateDiagHostV6(q.DiagHost)
+		if err != nil {
+			return nil, err
+		}
+		return webRunTimeout(15*time.Second, "", "ping", "-6", "-n", "-c", "4", "-W", "2", "--", host)
+	case "dig6", "dig_aaaa":
+		host, err := validateDiagHostV6(q.DiagHost)
+		if err != nil {
+			return nil, err
+		}
+		_, lanIP, e := webPlanFn()
+		if e != nil {
+			return nil, e
+		}
+		return webRunTimeout(10*time.Second, "", "dig", "+time=3", "+tries=1", "@"+lanIP, "-p", "53", host, "AAAA")
 	default:
 		return nil, errors.New("unsupported diagnostic mode")
 	}
@@ -1442,23 +1525,31 @@ func webChange(q request) (any, error) {
 func api(q request) (any, error) {
 	switch q.Action {
 	case "status":
-		p, _, e := webPlan()
+		p, _, e := webPlanFn()
 		if e != nil {
 			return nil, e
 		}
 		var (
-			links      string
-			ports      []portInfo
-			routesLive string
-			pfCounters map[string][2]uint64
-			liveRate   netstate.LiveRate
-			ctSummary  map[string]any
+			links         string
+			ports         []portInfo
+			routesLive    string
+			routes6Live   string
+			ipv6Neighbors []ipv6NeighborEntry
+			pfCounters    map[string][2]uint64
+			liveRate      netstate.LiveRate
+			ctSummary     map[string]any
 		)
+		lanDev := ""
+		if len(p.Config.LAN.Interfaces) > 0 {
+			lanDev = p.lan()
+		}
 		if tel, ok := readLiveTelemetry(p); ok {
 			snap := tel.Snapshot
 			links = netstate.FormatBriefLinks(snap.Links)
 			ports = portInfosFromLinks(p, snap.Links)
 			routesLive = netstate.FormatIPv4Routes(snap.Routes)
+			routes6Live = readRoutes6Live(&snap)
+			ipv6Neighbors = ipv6NeighborsFromNetstate(&snap, lanDev)
 			pfCounters = snap.PortForwardCounters
 			if pfCounters == nil {
 				pfCounters = map[string][2]uint64{}
@@ -1476,9 +1567,11 @@ func api(q request) (any, error) {
 			}
 			ports = collectPortInfos(p)
 			routesLive, _ = run("", "ip", "-4", "route", "show")
+			routes6Live = readRoutes6Live(nil)
+			ipv6Neighbors = readIPv6Neighbors(lanDev)
 			pfRaw, _ := run("", "nft", "list", "chain", "inet", "lrk", "prerouting_nat")
 			pfCounters = parsePreroutingCounters(pfRaw)
-			liveRate = netstate.LiveRate{WanIf: p.wanL3(), LanIf: p.lan()}
+			liveRate = netstate.LiveRate{WanIf: p.wanL3(), LanIf: lanDev}
 			ctSummary = map[string]any{"available": false, "count": 0, "max": 0}
 		}
 		var fault string
@@ -1486,26 +1579,30 @@ func api(q request) (any, error) {
 			fault = err.Error()
 		}
 		return map[string]any{
-			"plan":        p,
-			"links":       links,
-			"ports":       ports,
-			"routes_live": routesLive,
-			"pf_counters": pfCounters,
-			"live_rate":   liveRate,
-			"conntrack":   ctSummary,
-			"daemon":      currentDaemonStatus(),
-			"forwarding":  textFile("/proc/sys/net/ipv4/ip_forward") == "1",
-			"dns":         active(dnsService),
-			"dae":         active(daeService),
-			"error":       fault,
-			"system":      readSystemInfo(),
-			"addons":      addonStatuses(),
-			"components":  collectComponentStatuses(p),
-			"tailscale":   readTailscaleStatus(p),
-			"pppoe":       readPPPoEStatus(p),
-			"ssh_audit":   auditSSH(),
-			"web_auth":    map[string]bool{"legacy_token_active": len(strings.TrimSpace(textFile(webdir+"/token"))) >= 40},
-			"leases":      parseLeases(textFile(leaseFile), p.Config.LAN.StaticLeases),
+			"plan":           p,
+			"links":          links,
+			"ports":          ports,
+			"routes_live":    routesLive,
+			"routes6_live":   routes6Live,
+			"ipv6_neighbors": ipv6Neighbors,
+			"ipv6":           readIPv6Status(p),
+			"pf_counters":    pfCounters,
+			"live_rate":      liveRate,
+			"conntrack":      ctSummary,
+			"daemon":         currentDaemonStatus(),
+			"forwarding":     strings.TrimSpace(webTextFile("/proc/sys/net/ipv4/ip_forward")) == "1",
+			"forwarding6":    strings.TrimSpace(webTextFile("/proc/sys/net/ipv6/conf/all/forwarding")) == "1",
+			"dns":            active(dnsService),
+			"dae":            active(daeService),
+			"error":          fault,
+			"system":         readSystemInfo(),
+			"addons":         addonStatuses(),
+			"components":     collectComponentStatuses(p),
+			"tailscale":      readTailscaleStatus(p),
+			"pppoe":          readPPPoEStatus(p),
+			"ssh_audit":      auditSSH(),
+			"web_auth":       map[string]bool{"legacy_token_active": len(strings.TrimSpace(webTextFile(webdir+"/token"))) >= 40},
+			"leases":         parseLeases(webTextFile(leaseFile), p.Config.LAN.StaticLeases),
 		}, nil
 	case "tailscale_op":
 		return handleTailscaleOp(q)
@@ -1535,6 +1632,8 @@ func api(q request) (any, error) {
 		return "ok", err
 	case "logs":
 		return run("", "journalctl", "--no-pager", "-o", "cat", "-n", "35", "-u", "linux-router-kit-guard", "-u", "linux-router-kit", "-u", "linux-router-kit-lease", "-u", "linux-router-kit-online")
+	case "dhcp6c_logs":
+		return map[string]any{"logs": webReadLogs(dhcp6cService, 120)}, nil
 	case "rules":
 		return run("", "nft", "list", "table", "inet", "lrk")
 	case "capture":

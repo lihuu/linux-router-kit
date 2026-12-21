@@ -25,7 +25,13 @@ const (
 	tailscaleSource  = "/etc/apt/sources.list.d/tailscale.list"
 )
 
-var osCodenameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+var (
+	osCodenameRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	tsInstalled   = tailscaleInstalled
+	tsUnitEnabled = unitEnabled
+	tsUnitActive  = active
+	tsRunTimeout  = runTimeout
+)
 
 type tailscaleStatus struct {
 	Installed       bool     `json:"installed"`
@@ -47,6 +53,9 @@ type tailscaleStatus struct {
 	ConfigRoutes    []string `json:"config_routes,omitempty"`
 	ConfigExitNode  bool     `json:"config_exit_node"`
 	UDP41641Open    bool     `json:"udp_41641_open"`
+	DualStackDirect bool     `json:"dual_stack_direct,omitempty"`
+	DirectPeerCount int      `json:"direct_peer_count,omitempty"`
+	IPv6PeerCount   int      `json:"ipv6_peer_count,omitempty"`
 }
 
 func tailscaleInstalled() bool {
@@ -77,12 +86,18 @@ func parseTailscaleStatusJSON(statusRaw, prefsRaw []byte, st *tailscaleStatus) {
 			BackendState string   `json:"BackendState"`
 			AuthURL      string   `json:"AuthURL"`
 			TailscaleIPs []string `json:"TailscaleIPs"`
-			Self         struct {
+			Self struct {
 				HostName string `json:"HostName"`
 				DNSName  string `json:"DNSName"`
 				Relay    string `json:"Relay"`
 				Online   bool   `json:"Online"`
 			} `json:"Self"`
+			Peer map[string]struct {
+				CurAddr string `json:"CurAddr"`
+				Relay   string `json:"Relay"`
+				Online  bool   `json:"Online"`
+				Active  bool   `json:"Active"`
+			} `json:"Peer"`
 		}
 		if json.Unmarshal(statusRaw, &raw) == nil {
 			if raw.BackendState != "" {
@@ -96,6 +111,24 @@ func parseTailscaleStatusJSON(statusRaw, prefsRaw []byte, st *tailscaleStatus) {
 			st.DNSName = strings.TrimSuffix(raw.Self.DNSName, ".")
 			st.Relay = raw.Self.Relay
 			st.Online = raw.Self.Online
+			st.DirectPeerCount = 0
+			st.IPv6PeerCount = 0
+			for _, peer := range raw.Peer {
+				curAddr := strings.TrimSpace(peer.CurAddr)
+				if curAddr == "" {
+					continue
+				}
+				st.DirectPeerCount++
+				if ap, err := netip.ParseAddrPort(curAddr); err == nil {
+					if ap.Addr().Is6() && !ap.Addr().Is4In6() {
+						st.IPv6PeerCount++
+					}
+				} else if addr, err := netip.ParseAddr(strings.Trim(curAddr, "[]")); err == nil {
+					if addr.Is6() && !addr.Is4In6() {
+						st.IPv6PeerCount++
+					}
+				}
+			}
 		}
 	}
 	if len(bytes.TrimSpace(prefsRaw)) > 0 {
@@ -123,7 +156,7 @@ func parseTailscaleStatusJSON(statusRaw, prefsRaw []byte, st *tailscaleStatus) {
 func readTailscaleStatus(p Plan) tailscaleStatus {
 	c := p.Config
 	st := tailscaleStatus{
-		Installed:     tailscaleInstalled(),
+		Installed:     tsInstalled(),
 		ConfigEnabled: c.TailscaleEnabled(),
 		Management:    c.LAN.TailscaleManagement,
 		BackendState:  "NotInstalled",
@@ -135,19 +168,20 @@ func readTailscaleStatus(p Plan) tailscaleStatus {
 		st.ConfigExitNode = c.Tailscale.ExitNode
 	}
 	st.UDP41641Open = !p.LinkOnly && c.Tailscale != nil && c.Tailscale.Enabled && c.Tailscale.AllowWANDirect
+	st.DualStackDirect = st.UDP41641Open && c.IPv6Enabled()
 
 	if !st.Installed {
 		return st
 	}
-	st.UnitEnabled = unitEnabled(tailscaleUnit)
-	st.UnitActive = active(tailscaleUnit)
+	st.UnitEnabled = tsUnitEnabled(tailscaleUnit)
+	st.UnitActive = tsUnitActive(tailscaleUnit)
 	if !st.UnitActive {
 		st.BackendState = "Stopped"
 		return st
 	}
 	st.BackendState = "Starting"
-	statusOut, _ := runTimeout(4*time.Second, "", "tailscale", "status", "--json")
-	prefsOut, _ := runTimeout(4*time.Second, "", "tailscale", "debug", "prefs")
+	statusOut, _ := tsRunTimeout(4*time.Second, "", "tailscale", "status", "--json")
+	prefsOut, _ := tsRunTimeout(4*time.Second, "", "tailscale", "debug", "prefs")
 	parseTailscaleStatusJSON([]byte(statusOut), []byte(prefsOut), &st)
 	return st
 }
@@ -407,8 +441,8 @@ func tailscaleCommand(args []string, out io.Writer) error {
 			enc.SetIndent("", "  ")
 			return enc.Encode(st)
 		}
-		fmt.Fprintf(out, "installed=%t unit_enabled=%t unit_active=%t backend=%s config_enabled=%t management=%t allow_wan_direct=%t advertise_lan=%t exit_node=%t ips=%s routes=%s\n",
-			st.Installed, st.UnitEnabled, st.UnitActive, st.BackendState, st.ConfigEnabled, st.Management, st.AllowWANDirect, st.AdvertiseLAN, st.ConfigExitNode, strings.Join(st.TailscaleIPs, ","), strings.Join(st.AdvertiseRoutes, ","))
+		fmt.Fprintf(out, "installed=%t unit_enabled=%t unit_active=%t backend=%s config_enabled=%t management=%t allow_wan_direct=%t dual_stack_direct=%t direct_peers=%d ipv6_peers=%d advertise_lan=%t exit_node=%t ips=%s routes=%s\n",
+			st.Installed, st.UnitEnabled, st.UnitActive, st.BackendState, st.ConfigEnabled, st.Management, st.AllowWANDirect, st.DualStackDirect, st.DirectPeerCount, st.IPv6PeerCount, st.AdvertiseLAN, st.ConfigExitNode, strings.Join(st.TailscaleIPs, ","), strings.Join(st.AdvertiseRoutes, ","))
 		return nil
 	case "install":
 		return installTailscaleOfficial(out)

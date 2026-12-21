@@ -3,10 +3,12 @@ package gateway
 import (
 	"encoding/json"
 	"io/fs"
+	"linux-router-kit/internal/netstate"
 	"linux-router-kit/internal/router"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -479,5 +481,259 @@ br-lan: 17008746 100935 0 0 0 0 0 2397 449308907 99479 0 2 0 0 0 0
 	}
 	if clients[1].IP != "192.168.2.3" || clients[1].Source != "static" || clients[2].IP != "192.168.2.66" || clients[2].Source != "arp" {
 		t.Fatalf("clients tail=%+v", clients)
+	}
+}
+
+func TestValidateDiagHostV6AndHandleDiagIPv6(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"2606:4700:4700::1111", "2606:4700:4700::1111"},
+		{"2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1"},
+		{"fd12:3456:789a::1", "fd12:3456:789a::1"},
+		{"ipv6.google.com", "ipv6.google.com"},
+		{"ipv6.google.com.", "ipv6.google.com"},
+	} {
+		got, err := validateDiagHostV6(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("validateDiagHostV6(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	for _, bad := range []string{
+		"",
+		"-6",
+		"-c",
+		"::1",
+		"::",
+		"fe80::1",
+		"fe80::1%eth0",
+		"2001:db8::1%eth0",
+		"2001:db8::1%;id",
+		"ff02::1",
+		"ff00::1",
+		"::ffff:192.0.2.1",
+		"8.8.8.8",
+		"2001:db8::1;id",
+		"foo bar",
+		"bad..host",
+		"-bad.host",
+		"bad-.host",
+	} {
+		if got, err := validateDiagHostV6(bad); err == nil {
+			t.Fatalf("validateDiagHostV6(%q) unexpectedly accepted: %q", bad, got)
+		}
+	}
+
+	origRun := webRunTimeout
+	origPlan := webPlanFn
+	t.Cleanup(func() {
+		webRunTimeout = origRun
+		webPlanFn = origPlan
+	})
+
+	var lastName string
+	var lastArgs []string
+	webRunTimeout = func(_ time.Duration, _ string, name string, args ...string) (string, error) {
+		lastName = name
+		lastArgs = append([]string(nil), args...)
+		return "ok-output", nil
+	}
+	webPlanFn = func() (Plan, string, error) {
+		return Plan{}, "192.168.2.1", nil
+	}
+
+	res, err := handleDiag(request{Action: "diag", DiagMode: "ping6", DiagHost: "2606:4700:4700::1111"})
+	if err != nil || res != "ok-output" {
+		t.Fatalf("ping6 failed: res=%v err=%v", res, err)
+	}
+	wantPing6 := []string{"-6", "-n", "-c", "4", "-W", "2", "--", "2606:4700:4700::1111"}
+	if lastName != "ping" || !reflect.DeepEqual(lastArgs, wantPing6) {
+		t.Fatalf("ping6 cmd = %s %v, want ping %v", lastName, lastArgs, wantPing6)
+	}
+
+	for _, mode := range []string{"dig6", "dig_aaaa"} {
+		res, err = handleDiag(request{Action: "diag", DiagMode: mode, DiagHost: "ipv6.google.com."})
+		if err != nil || res != "ok-output" {
+			t.Fatalf("%s failed: res=%v err=%v", mode, res, err)
+		}
+		wantDig6 := []string{"+time=3", "+tries=1", "@192.168.2.1", "-p", "53", "ipv6.google.com", "AAAA"}
+		if lastName != "dig" || !reflect.DeepEqual(lastArgs, wantDig6) {
+			t.Fatalf("%s cmd = %s %v, want dig %v", mode, lastName, lastArgs, wantDig6)
+		}
+	}
+
+	if _, err := api(request{Action: "diag", DiagMode: "ping6", DiagHost: "fe80::1"}); err == nil {
+		t.Fatal("ping6 accepted link-local address")
+	}
+	if _, err := api(request{Action: "diag", DiagMode: "dig6", DiagHost: "::1"}); err == nil {
+		t.Fatal("dig6 accepted loopback address")
+	}
+}
+
+func TestDHCP6CLogsAction(t *testing.T) {
+	origRun := webRunTimeout
+	t.Cleanup(func() { webRunTimeout = origRun })
+
+	var gotName string
+	var gotArgs []string
+	webRunTimeout = func(_ time.Duration, _ string, name string, args ...string) (string, error) {
+		gotName = name
+		gotArgs = append([]string(nil), args...)
+		return "2026-12-21T10:00:00Z dhcpcd: delegated prefix 2001:db8:2::/60 Bearer secret-tok", nil
+	}
+
+	res, err := api(request{Action: "dhcp6c_logs"})
+	if err != nil {
+		t.Fatalf("dhcp6c_logs error: %v", err)
+	}
+	wantArgs := []string{"--no-pager", "-o", "short-iso", "-n", "120", "-u", dhcp6cService}
+	if gotName != "journalctl" || !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Fatalf("journalctl cmd = %s %v, want journalctl %v", gotName, gotArgs, wantArgs)
+	}
+	m, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map response, got %T", res)
+	}
+	logs, _ := m["logs"].(string)
+	if !strings.Contains(logs, "delegated prefix 2001:db8:2::/60") || strings.Contains(logs, "secret-tok") {
+		t.Fatalf("unexpected dhcp6c logs payload: %q", logs)
+	}
+}
+
+func TestStatusPayloadIncludesIPv6Fields(t *testing.T) {
+	origPlan := webPlanFn
+	origText := webTextFile
+	origReader := newNetstateReader
+	origSampler := currentWebSampler()
+	origStatePath := ipv6StatePath
+	origDHCP6CActive := dhcp6cActive
+	origAddrs := dhcp6cIfaceIPv6Addrs
+	origPrefixes := dhcp6cIfaceIPv6Prefix
+	origTSInstalled := tsInstalled
+	t.Cleanup(func() {
+		webPlanFn = origPlan
+		webTextFile = origText
+		newNetstateReader = origReader
+		setWebSampler(origSampler)
+		ipv6StatePath = origStatePath
+		dhcp6cActive = origDHCP6CActive
+		dhcp6cIfaceIPv6Addrs = origAddrs
+		dhcp6cIfaceIPv6Prefix = origPrefixes
+		tsInstalled = origTSInstalled
+	})
+
+	setWebSampler(nil)
+	tsInstalled = func() bool { return false }
+	dhcp6cActive = func(string) bool { return true }
+	dhcp6cIfaceIPv6Addrs = func(string) []string { return nil }
+	dhcp6cIfaceIPv6Prefix = func(string) []string { return []string{"2001:db8:2::/64"} }
+
+	dir := t.TempDir()
+	ipv6StatePath = filepath.Join(dir, "ipv6-state.json")
+	if err := saveIPv6RuntimeState(ipv6RuntimeState{
+		Interface:      "eth0",
+		WANAddresses:   []string{"2001:db8:1::2/128"},
+		WANGateway:     "fe80::1",
+		WANDNS:         []string{"2606:4700:4700::1111"},
+		PDPrefix:       "2001:db8:2::/60",
+		PDLength:       60,
+		PDPreferredLft: 3600,
+		PDValidLft:     7200,
+		LANPrefixes:    []string{"2001:db8:2::/64"},
+		LastEvent:      "DELEGATED6",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := Plan{
+		Config: router.Config{
+			WAN: router.WAN{Interface: "eth0", Mode: "dhcp"},
+			LAN: router.LAN{
+				Interfaces:  []string{"eth1"},
+				AddressCIDR: "192.168.2.1/24",
+				Management:  []router.Service{{Protocol: "tcp", Port: 8443}},
+			},
+			IPv6: &router.IPv6Config{
+				Enabled: true,
+				WAN:     router.IPv6WAN{Mode: "auto"},
+				LAN:     router.IPv6LAN{Mode: "slaac"},
+			},
+			Tailscale: &router.TailscaleConfig{
+				Enabled:        true,
+				AllowWANDirect: true,
+			},
+		},
+	}
+	webPlanFn = func() (Plan, string, error) {
+		return plan, "192.168.2.1", nil
+	}
+	webTextFile = func(p string) string {
+		switch p {
+		case "/proc/sys/net/ipv4/ip_forward":
+			return "1"
+		case "/proc/sys/net/ipv6/conf/all/forwarding":
+			return "1"
+		default:
+			return ""
+		}
+	}
+	snap := netstate.Snapshot{
+		Timestamp: time.Now(),
+		Links: []netstate.LinkState{
+			{Name: "eth0", OperState: "UP", Up: true, Addresses: []string{"192.168.1.2/24", "2001:db8:1::2/128"}},
+			{Name: "eth1", OperState: "UP", Up: true, Addresses: []string{"192.168.2.1/24", "2001:db8:2::1/64"}},
+		},
+		Routes: []netstate.RouteState{
+			{Family: 4, Dst: "0.0.0.0/0", Gateway: "192.168.1.1", Dev: "eth0", IsDefault: true},
+			{Family: 6, Dst: "::/0", Gateway: "fe80::1", Dev: "eth0", Protocol: "ra", IsDefault: true},
+			{Family: 6, Dst: "2001:db8:2::/64", Dev: "eth1", Protocol: "kernel"},
+		},
+		Neighbors: []netstate.NeighborState{
+			{Family: 4, IP: "192.168.2.50", MAC: "aa:bb:cc:dd:ee:50", Dev: "eth1", State: "REACHABLE"},
+			{Family: 6, IP: "2001:db8:2::beef:1", MAC: "aa:bb:cc:dd:ee:50", Dev: "eth1", State: "REACHABLE"},
+			{Family: 6, IP: "ff02::16", MAC: "33:33:00:00:00:16", Dev: "eth1", State: "NOARP"},
+		},
+	}
+	newNetstateReader = func() netstate.Reader { return stubNetstateReader{snap: snap} }
+
+	res, err := api(request{Action: "status"})
+	if err != nil {
+		t.Fatalf("status error: %v", err)
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal status: %v", err)
+	}
+	var decoded struct {
+		Forwarding    bool                `json:"forwarding"`
+		Forwarding6   bool                `json:"forwarding6"`
+		RoutesLive    string              `json:"routes_live"`
+		Routes6Live   string              `json:"routes6_live"`
+		IPv6          ipv6Status          `json:"ipv6"`
+		IPv6Neighbors []ipv6NeighborEntry `json:"ipv6_neighbors"`
+		Tailscale     tailscaleStatus     `json:"tailscale"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if !decoded.Forwarding || !decoded.Forwarding6 {
+		t.Fatalf("expected forwarding=true forwarding6=true, got %v / %v", decoded.Forwarding, decoded.Forwarding6)
+	}
+	if !strings.Contains(decoded.RoutesLive, "192.168.1.1") || strings.Contains(decoded.RoutesLive, "fe80::1") {
+		t.Fatalf("unexpected routes_live: %q", decoded.RoutesLive)
+	}
+	if !strings.Contains(decoded.Routes6Live, "default via fe80::1 dev eth0") || !strings.Contains(decoded.Routes6Live, "2001:db8:2::/64 dev eth1") {
+		t.Fatalf("unexpected routes6_live: %q", decoded.Routes6Live)
+	}
+	if !decoded.IPv6.Enabled || decoded.IPv6.PDPrefix != "2001:db8:2::/60" || !decoded.IPv6.DHCP6CActive {
+		t.Fatalf("unexpected ipv6 status: %+v", decoded.IPv6)
+	}
+	if len(decoded.IPv6Neighbors) != 1 || decoded.IPv6Neighbors[0].IP != "2001:db8:2::beef:1" || decoded.IPv6Neighbors[0].Suffix != "::beef:1" || !decoded.IPv6Neighbors[0].IsGlobal {
+		t.Fatalf("unexpected ipv6_neighbors: %+v", decoded.IPv6Neighbors)
+	}
+	if !decoded.Tailscale.UDP41641Open || !decoded.Tailscale.DualStackDirect {
+		t.Fatalf("unexpected tailscale dual_stack_direct: %+v", decoded.Tailscale)
 	}
 }

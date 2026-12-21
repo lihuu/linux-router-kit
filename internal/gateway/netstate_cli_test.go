@@ -52,9 +52,10 @@ func TestBuildTrafficPayloadFromTelemetry(t *testing.T) {
 				{Name: "br-lan", OperState: "UP", Up: true, RxBytes: 100000, TxBytes: 500000, RxBps: 2500000, TxBps: 12500000},
 			},
 			Neighbors: []netstate.NeighborState{
-				{IP: "192.168.2.10", MAC: "aa:bb:cc:dd:ee:01", Dev: "br-lan", State: "REACHABLE"},
+				{Family: 4, IP: "192.168.2.10", MAC: "aa:bb:cc:dd:ee:01", Dev: "br-lan", State: "REACHABLE"},
 				{IP: "192.168.2.55", MAC: "aa:bb:cc:dd:ee:55", Dev: "br-lan", State: "STALE"},
-				{IP: "10.0.0.1", MAC: "aa:bb:cc:dd:ee:99", Dev: "eth0", State: "REACHABLE"}, // non-LAN ignored
+				{Family: 6, IP: "2001:db8:2::10", MAC: "aa:bb:cc:dd:ee:01", Dev: "br-lan", State: "REACHABLE"}, // IPv6 NDP must not pollute IPv4 clients
+				{Family: 4, IP: "10.0.0.1", MAC: "aa:bb:cc:dd:ee:99", Dev: "eth0", State: "REACHABLE"},       // non-LAN ignored
 			},
 			ClientDown: map[string]netstate.CounterPair{"192.168.2.10": {Packets: 100, Bytes: 200000}},
 			ClientUp:   map[string]netstate.CounterPair{"192.168.2.10": {Packets: 50, Bytes: 40000}},
@@ -157,5 +158,125 @@ func TestFormatNetstateHumanAndCLI(t *testing.T) {
 	}
 	if decoded.Conntrack.Count != 12 || len(decoded.Links) != 1 {
 		t.Fatalf("unexpected decoded snapshot: %+v", decoded)
+	}
+}
+
+func TestNeighborsFromNetstateAndIPv6Neighbors(t *testing.T) {
+	snap := &netstate.Snapshot{
+		Timestamp: time.Now(),
+		Neighbors: []netstate.NeighborState{
+			{Family: 4, IP: "192.168.2.10", MAC: "aa:bb:cc:dd:ee:01", Dev: "br-lan", State: "REACHABLE"},
+			{Family: 0, IP: "192.168.2.11", MAC: "aa:bb:cc:dd:ee:02", Dev: "br-lan", State: "STALE"},
+			{Family: 0, IP: "2001:db8:2::99", MAC: "aa:bb:cc:dd:ee:99", Dev: "br-lan", State: "REACHABLE"},
+			{Family: 6, IP: "2001:db8:2:0:a1b2:c3d4:e5f6:7890", MAC: "AA:BB:CC:DD:EE:10", Dev: "br-lan", State: "REACHABLE"},
+			{Family: 6, IP: "2001:db8:2::", MAC: "aa:bb:cc:dd:ee:11", Dev: "br-lan", State: "STALE"}, // zero lower 64 bits -> empty suffix
+			{Family: 6, IP: "fd12:3456:789a::42", MAC: "aa:bb:cc:dd:ee:12", Dev: "br-lan", State: "STALE"},
+			{Family: 6, IP: "fe80::1234:5678", MAC: "aa:bb:cc:dd:ee:13", Dev: "br-lan", State: "DELAY"},
+			{Family: 6, IP: "ff02::16", MAC: "33:33:00:00:00:16", Dev: "br-lan", State: "NOARP"},
+			{Family: 6, IP: "::1", MAC: "00:00:00:00:00:00", Dev: "br-lan", State: "REACHABLE"},
+			{Family: 6, IP: "::", Dev: "br-lan", State: "STALE"},
+			{Family: 6, IP: "2001:db8:2::dead", MAC: "", Dev: "br-lan", State: "FAILED"},
+			{Family: 6, IP: "2001:db8:9::5", MAC: "aa:bb:cc:dd:ee:99", Dev: "eth0", State: "REACHABLE"}, // other dev filtered out
+		},
+	}
+
+	v4 := neighborsFromNetstate(snap.Neighbors, "br-lan")
+	if len(v4) != 2 || v4[0].IP != "192.168.2.10" || v4[1].IP != "192.168.2.11" {
+		t.Fatalf("expected only 2 IPv4 neighbors, got %+v", v4)
+	}
+
+	v6 := ipv6NeighborsFromNetstate(snap, "br-lan")
+	if len(v6) != 5 {
+		t.Fatalf("expected 5 IPv6 neighbors (3 GUA + 1 ULA + 1 link-local), got %d: %+v", len(v6), v6)
+	}
+	// Sorted: GUA first (by IP), then ULA, then link-local.
+	if v6[0].IP != "2001:db8:2::" || !v6[0].IsGlobal || v6[0].IsULA || v6[0].Suffix != "" {
+		t.Fatalf("unexpected v6[0]: %+v", v6[0])
+	}
+	if v6[1].IP != "2001:db8:2::99" || !v6[1].IsGlobal || v6[1].Suffix != "::99" {
+		t.Fatalf("unexpected v6[1]: %+v", v6[1])
+	}
+	if v6[2].IP != "2001:db8:2:0:a1b2:c3d4:e5f6:7890" || v6[2].MAC != "aa:bb:cc:dd:ee:10" || !v6[2].IsGlobal || v6[2].IsULA || v6[2].Suffix != "::a1b2:c3d4:e5f6:7890" {
+		t.Fatalf("unexpected v6[2]: %+v", v6[2])
+	}
+	if v6[3].IP != "fd12:3456:789a::42" || v6[3].IsGlobal || !v6[3].IsULA || v6[3].Suffix != "::42" {
+		t.Fatalf("unexpected ULA entry v6[3]: %+v", v6[3])
+	}
+	if v6[4].IP != "fe80::1234:5678" || v6[4].IsGlobal || v6[4].IsULA || v6[4].Suffix != "::1234:5678" {
+		t.Fatalf("unexpected link-local entry v6[4]: %+v", v6[4])
+	}
+
+	if empty := ipv6NeighborsFromNetstate(nil, "br-lan"); empty == nil || len(empty) != 0 {
+		t.Fatalf("expected non-nil empty slice for nil snapshot, got %#v", empty)
+	}
+}
+
+func TestReadIPv6NeighborsFallbackAndReadRoutes6Live(t *testing.T) {
+	origNeighCmd := runIPv6NeighCmd
+	origRoutesCmd := runIPv6RoutesCmd
+	origNow := netstateNow
+	t.Cleanup(func() {
+		runIPv6NeighCmd = origNeighCmd
+		runIPv6RoutesCmd = origRoutesCmd
+		netstateNow = origNow
+	})
+
+	runIPv6NeighCmd = func(dev string) (string, error) {
+		if dev != "br-lan" {
+			t.Fatalf("unexpected dev %q", dev)
+		}
+		return `[
+			{"dst":"2408:8207:1::abcd:1234","lladdr":"02:11:22:33:44:55","state":["REACHABLE"]},
+			{"dst":"fd00:1234::7","lladdr":"02:11:22:33:44:66","state":["STALE"]},
+			{"dst":"ff02::1","lladdr":"33:33:00:00:00:01","state":["NOARP"]},
+			{"dst":"2408:8207:1::9999","state":["FAILED"]}
+		]`, nil
+	}
+	gotNeigh := readIPv6Neighbors("br-lan")
+	if len(gotNeigh) != 2 {
+		t.Fatalf("expected 2 fallback IPv6 neighbors, got %+v", gotNeigh)
+	}
+	if gotNeigh[0].IP != "2408:8207:1::abcd:1234" || gotNeigh[0].Dev != "br-lan" || gotNeigh[0].Suffix != "::abcd:1234" || !gotNeigh[0].IsGlobal {
+		t.Fatalf("unexpected fallback GUA neighbor: %+v", gotNeigh[0])
+	}
+	if gotNeigh[1].IP != "fd00:1234::7" || gotNeigh[1].IsGlobal || !gotNeigh[1].IsULA || gotNeigh[1].Suffix != "::7" {
+		t.Fatalf("unexpected fallback ULA neighbor: %+v", gotNeigh[1])
+	}
+
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	netstateNow = func() time.Time { return now }
+	fallbackCalled := 0
+	runIPv6RoutesCmd = func() (string, error) {
+		fallbackCalled++
+		return "default via fe80::1 dev eth0 proto ra metric 100", nil
+	}
+
+	freshSnap := &netstate.Snapshot{
+		Timestamp: now.Add(-2 * time.Second),
+		Routes: []netstate.RouteState{
+			{Family: 4, Dst: "0.0.0.0/0", Gateway: "192.168.1.1", Dev: "eth0", IsDefault: true},
+			{Family: 6, Dst: "::/0", Gateway: "fe80::1", Dev: "ppp-wan", Protocol: "ra", IsDefault: true},
+			{Family: 6, Dst: "2001:db8:2::/64", Dev: "br-lan", Protocol: "kernel"},
+		},
+	}
+	gotRoutes := readRoutes6Live(freshSnap)
+	if fallbackCalled != 0 {
+		t.Fatalf("fresh snapshot should not invoke fallback command")
+	}
+	if !strings.Contains(gotRoutes, "default via fe80::1 dev ppp-wan") || !strings.Contains(gotRoutes, "2001:db8:2::/64 dev br-lan") || strings.Contains(gotRoutes, "192.168.1.1") {
+		t.Fatalf("unexpected fresh IPv6 routes:\n%s", gotRoutes)
+	}
+
+	staleSnap := &netstate.Snapshot{
+		Timestamp: now.Add(-2 * time.Minute),
+		Routes:    freshSnap.Routes,
+	}
+	gotFallback := readRoutes6Live(staleSnap)
+	if fallbackCalled != 1 || gotFallback != "default via fe80::1 dev eth0 proto ra metric 100" {
+		t.Fatalf("stale snapshot should fall back: calls=%d got=%q", fallbackCalled, gotFallback)
+	}
+	gotNil := readRoutes6Live(nil)
+	if fallbackCalled != 2 || gotNil != "default via fe80::1 dev eth0 proto ra metric 100" {
+		t.Fatalf("nil snapshot should fall back: calls=%d got=%q", fallbackCalled, gotNil)
 	}
 }

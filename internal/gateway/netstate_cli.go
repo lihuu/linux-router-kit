@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"sort"
 	"strings"
@@ -15,8 +16,22 @@ import (
 	"linux-router-kit/internal/netstate"
 )
 
+const netstateFreshWindow = 30 * time.Second
+
 var (
 	newNetstateReader = netstate.NewReader
+	netstateNow       = time.Now
+
+	runIPv6RoutesCmd = func() (string, error) {
+		return runTimeout(5*time.Second, "", "ip", "-6", "route", "show")
+	}
+	runIPv6NeighCmd = func(dev string) (string, error) {
+		args := []string{"-6", "-j", "neigh", "show"}
+		if dev != "" {
+			args = append(args, "dev", dev)
+		}
+		return runTimeout(5*time.Second, "", "ip", args...)
+	}
 
 	webSamplerMu sync.RWMutex
 	webSampler   *netstate.Sampler
@@ -144,6 +159,12 @@ func ifaceTrafficFromLinks(links []netstate.LinkState) []ifaceTraffic {
 func neighborsFromNetstate(neighs []netstate.NeighborState, lanIf string) []neighEntry {
 	out := make([]neighEntry, 0, len(neighs))
 	for _, n := range neighs {
+		if n.Family != 0 && n.Family != 4 {
+			continue
+		}
+		if a, err := netip.ParseAddr(strings.TrimSpace(n.IP)); err == nil && !a.Is4() {
+			continue
+		}
 		if lanIf != "" && n.Dev != "" && n.Dev != lanIf {
 			continue
 		}
@@ -153,6 +174,169 @@ func neighborsFromNetstate(neighs []netstate.NeighborState, lanIf string) []neig
 			State: n.State,
 		})
 	}
+	return out
+}
+
+type ipv6NeighborEntry struct {
+	IP       string `json:"ip"`
+	MAC      string `json:"mac,omitempty"`
+	Dev      string `json:"dev,omitempty"`
+	State    string `json:"state,omitempty"`
+	Suffix   string `json:"suffix,omitempty"` // canonical "::xxxx:xxxx:xxxx:xxxx" Interface ID for Pinhole suffix copy
+	IsGlobal bool   `json:"is_global"`        // true for GUA (non-link-local, non-ULA, non-multicast)
+	IsULA    bool   `json:"is_ula,omitempty"` // true for fc00::/7
+}
+
+func computeIPv6Suffix(addr netip.Addr) string {
+	if !addr.Is6() || addr.Is4In6() {
+		return ""
+	}
+	b := addr.As16()
+	var lower [16]byte
+	copy(lower[8:], b[8:])
+	lo := netip.AddrFrom16(lower)
+	if lo.IsUnspecified() {
+		return ""
+	}
+	return lo.String()
+}
+
+func buildIPv6NeighborEntry(rawIP, rawMAC, dev, state string) (ipv6NeighborEntry, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil {
+		return ipv6NeighborEntry{}, false
+	}
+	if addr.Zone() != "" {
+		addr = addr.WithZone("")
+	}
+	if !addr.Is6() || addr.Is4In6() {
+		return ipv6NeighborEntry{}, false
+	}
+	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() {
+		return ipv6NeighborEntry{}, false
+	}
+	mac := strings.ToLower(strings.TrimSpace(rawMAC))
+	if mac != "" {
+		if m, err := net.ParseMAC(mac); err == nil {
+			mac = strings.ToLower(m.String())
+		}
+	}
+	state = strings.TrimSpace(state)
+	if mac == "" && strings.Contains(strings.ToUpper(state), "FAILED") {
+		return ipv6NeighborEntry{}, false
+	}
+	b := addr.As16()
+	isULA := b[0]&0xfe == 0xfc
+	isGlobal := addr.IsGlobalUnicast() && !isULA
+	return ipv6NeighborEntry{
+		IP:       addr.String(),
+		MAC:      mac,
+		Dev:      strings.TrimSpace(dev),
+		State:    state,
+		Suffix:   computeIPv6Suffix(addr),
+		IsGlobal: isGlobal,
+		IsULA:    isULA,
+	}, true
+}
+
+func sortIPv6Neighbors(entries []ipv6NeighborEntry) {
+	rank := func(e ipv6NeighborEntry) int {
+		switch {
+		case e.IsGlobal:
+			return 0
+		case e.IsULA:
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if ri, rj := rank(entries[i]), rank(entries[j]); ri != rj {
+			return ri < rj
+		}
+		ai, ei := netip.ParseAddr(entries[i].IP)
+		aj, ej := netip.ParseAddr(entries[j].IP)
+		if ei == nil && ej == nil {
+			return ai.Compare(aj) < 0
+		}
+		return entries[i].IP < entries[j].IP
+	})
+}
+
+func ipv6NeighborsFromNetstate(snap *netstate.Snapshot, dev string) []ipv6NeighborEntry {
+	out := []ipv6NeighborEntry{}
+	if snap == nil {
+		return out
+	}
+	for _, n := range snap.Neighbors {
+		if n.Family != 0 && n.Family != 6 {
+			continue
+		}
+		if dev != "" && n.Dev != "" && n.Dev != dev {
+			continue
+		}
+		entryDev := n.Dev
+		if entryDev == "" {
+			entryDev = dev
+		}
+		if entry, ok := buildIPv6NeighborEntry(n.IP, n.MAC, entryDev, n.State); ok {
+			out = append(out, entry)
+		}
+	}
+	sortIPv6Neighbors(out)
+	return out
+}
+
+func parseIPv6NeighJSON(raw, dev string) []ipv6NeighborEntry {
+	out := []ipv6NeighborEntry{}
+	var items []struct {
+		Dst    string   `json:"dst"`
+		Dev    string   `json:"dev"`
+		LLAddr string   `json:"lladdr"`
+		State  []string `json:"state"`
+	}
+	if json.Unmarshal([]byte(raw), &items) != nil {
+		return out
+	}
+	for _, it := range items {
+		entryDev := strings.TrimSpace(it.Dev)
+		if dev != "" && entryDev != "" && entryDev != dev {
+			continue
+		}
+		if entryDev == "" {
+			entryDev = dev
+		}
+		if entry, ok := buildIPv6NeighborEntry(it.Dst, it.LLAddr, entryDev, strings.Join(it.State, ",")); ok {
+			out = append(out, entry)
+		}
+	}
+	sortIPv6Neighbors(out)
+	return out
+}
+
+func readIPv6Neighbors(dev string) []ipv6NeighborEntry {
+	raw, err := runIPv6NeighCmd(dev)
+	if err != nil {
+		return []ipv6NeighborEntry{}
+	}
+	return parseIPv6NeighJSON(raw, dev)
+}
+
+func isSnapshotFresh(snap *netstate.Snapshot) bool {
+	if snap == nil || snap.Routes == nil {
+		return false
+	}
+	if snap.Timestamp.IsZero() {
+		return true
+	}
+	return netstateNow().Sub(snap.Timestamp) <= netstateFreshWindow
+}
+
+func readRoutes6Live(snap *netstate.Snapshot) string {
+	if isSnapshotFresh(snap) {
+		return netstate.FormatIPv6Routes(snap.Routes)
+	}
+	out, _ := runIPv6RoutesCmd()
 	return out
 }
 
