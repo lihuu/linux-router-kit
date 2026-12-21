@@ -1,4 +1,4 @@
-import type { DiffItem, Plan, PortForward } from "../types";
+import type { DiffItem, IPv6Config, IPv6FirewallRule, Plan, PortForward } from "../types";
 
 export function fmtUptime(sec?: number): string {
   if (!sec || sec <= 0) return "未知";
@@ -58,6 +58,99 @@ export function splitListInput(raw: string): string[] {
     .split(/[\n,]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+export function fmtLifetime(sec?: number): string {
+  if (!sec || sec <= 0) return "—";
+  if (sec < 60) return `${sec}s`;
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return h > 0 ? `${d} 天 ${h} 小时` : `${d} 天`;
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return `${m}m`;
+}
+
+export function generateRandomULAPrefix(): string {
+  const bytes = new Uint8Array(5);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const g0 = (0xfd00 | bytes[0]).toString(16);
+  const g1Val = (bytes[1] << 8) | bytes[2];
+  const g2Val = (bytes[3] << 8) | bytes[4];
+  const g1 = (g1Val === 0 ? 1 : g1Val).toString(16);
+  const g2 = (g2Val === 0 ? 1 : g2Val).toString(16);
+  return `${g0}:${g1}:${g2}::/64`;
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function effectiveIPv6WANMode(v6: IPv6Config | undefined, wanMode: string): string {
+  const m = v6?.wan?.mode || "";
+  if (m) return m;
+  return wanMode === "static" ? "static" : "auto";
+}
+
+function effectiveIPv6LANMode(v6: IPv6Config | undefined): string {
+  return v6?.lan?.mode || "slaac";
+}
+
+function describeIPv6WAN(v6: IPv6Config | undefined, wanMode: string): string {
+  const m = effectiveIPv6WANMode(v6, wanMode);
+  if (m === "static") {
+    const parts = [v6?.wan?.address_cidr, v6?.wan?.gateway ? `GW ${v6.wan.gateway}` : ""].filter(Boolean);
+    return `static${parts.length ? `（${parts.join(" · ")}）` : ""}`;
+  }
+  if (m === "disabled") {
+    return "disabled（关闭 WAN IPv6）";
+  }
+  const pdOn = v6?.wan?.request_pd !== false;
+  const hint = v6?.wan?.pd_hint_length || 60;
+  return `auto（${pdOn ? `请求 PD /${hint}` : "不请求 PD"}）`;
+}
+
+function describeIPv6LAN(v6: IPv6Config | undefined): string {
+  const m = effectiveIPv6LANMode(v6);
+  if (m === "disabled") {
+    return "仅路由器本机 IPv6（关闭 LAN 分发）";
+  }
+  const extras: string[] = [];
+  if (v6?.lan?.static_prefix) extras.push(`静态前缀 ${v6.lan.static_prefix}`);
+  if (v6?.lan?.ula_enabled) extras.push(`ULA ${v6.lan.ula_prefix || "已开启"}`);
+  return `SLAAC + 无状态 DHCPv6${extras.length ? `（${extras.join(" · ")}）` : ""}`;
+}
+
+function formatIPv6RulePort(r: IPv6FirewallRule): string {
+  return r.port_end && r.port_end !== r.port ? `${r.port}-${r.port_end}` : String(r.port);
 }
 
 export function buildDiffItems(before: Plan, after: Plan): DiffItem[] {
@@ -127,6 +220,69 @@ export function buildDiffItems(before: Plan, after: Plan): DiffItem[] {
     (x) =>
       `端口映射 ${x.protocol.toUpperCase()}/${x.external_port} → ${x.internal_ip}:${x.internal_port || x.external_port}${x.disabled ? " [已停用]" : ""}`,
   );
+
+  // IPv6 dual-stack config diff
+  const bv6 = bc.ipv6;
+  const av6 = ac.ipv6;
+  const bv6On = Boolean(bv6?.enabled);
+  const av6On = Boolean(av6?.enabled);
+  const beforeIPv6Count = items.length;
+  if (bv6On !== av6On) {
+    items.push({
+      kind: av6On ? "add" : "del",
+      text: av6On
+        ? `开启 IPv6 双栈（WAN: ${describeIPv6WAN(av6, ac.wan.mode)}；LAN: ${describeIPv6LAN(av6)}）`
+        : "关闭 IPv6 双栈（恢复纯 IPv4 单栈）",
+    });
+  }
+  if (JSON.stringify(bv6?.wan || null) !== JSON.stringify(av6?.wan || null)) {
+    if (!(bv6On !== av6On && !av6On)) {
+      if (bv6On === av6On) {
+        items.push({
+          kind: "mod",
+          text: `修改 IPv6 WAN 配置：${describeIPv6WAN(bv6, bc.wan.mode)} → ${describeIPv6WAN(av6, ac.wan.mode)}`,
+        });
+      }
+    }
+  }
+  if (JSON.stringify(bv6?.lan || null) !== JSON.stringify(av6?.lan || null)) {
+    if (!(bv6On !== av6On && !av6On)) {
+      if (bv6On === av6On) {
+        items.push({
+          kind: "mod",
+          text: `修改 IPv6 LAN 分发：${describeIPv6LAN(bv6)} → ${describeIPv6LAN(av6)}`,
+        });
+      }
+    }
+  }
+  if (
+    items.length === beforeIPv6Count &&
+    JSON.stringify(bv6 || null) !== JSON.stringify(av6 || null)
+  ) {
+    items.push({ kind: "mod", text: "更新 IPv6 双栈配置" });
+  }
+
+  // IPv6 Pinhole rules diff
+  const beforeRulesCount = items.length;
+  diffList(
+    bc.ipv6_rules,
+    ac.ipv6_rules,
+    (x) => `${x.protocol}:${x.match_mode || "suffix"}:${x.target}:${formatIPv6RulePort(x)}`,
+    (x) => {
+      const pLabel = x.protocol === "both" ? "TCP+UDP" : x.protocol.toUpperCase();
+      const modeLabel = (x.match_mode || "suffix") === "address" ? "完整地址" : "接口后缀";
+      return `IPv6 入站放行 ${pLabel}/${formatIPv6RulePort(x)} → ${x.target}（${modeLabel}${x.name ? " · " + x.name : ""}）${x.disabled ? " [已停用]" : ""}`;
+    },
+  );
+  if (
+    items.length === beforeRulesCount &&
+    JSON.stringify(bc.ipv6_rules || []) !== JSON.stringify(ac.ipv6_rules || [])
+  ) {
+    items.push({
+      kind: "mod",
+      text: `更新 IPv6 入站放行规则（共 ${(ac.ipv6_rules || []).length} 条）`,
+    });
+  }
 
   diffList(
     bc.lan.management,

@@ -32,6 +32,12 @@ export function OverviewPage({
   const [busy, setBusy] = useState("");
 
   const { wan, lan } = status.plan.Config;
+  const ipv6 = status.ipv6;
+  const ipv6On = Boolean(ipv6?.enabled || status.plan.Config.ipv6?.enabled);
+  const wanIPv6Primary = ipv6?.wan_addresses?.[0] || "";
+  const pdSummary = ipv6?.pd_prefix
+    ? `${ipv6.pd_prefix}${ipv6.pd_length && !ipv6.pd_prefix.includes("/") ? `/${ipv6.pd_length}` : ""}`
+    : ipv6?.lan_prefixes?.[0] || "";
   const ports = status.ports || [];
   const upCount = ports.filter((p) => p.up).length;
   const ppp = status.pppoe || {};
@@ -100,8 +106,18 @@ export function OverviewPage({
       <div className="col-sm-6 col-lg-3">
         <div className="card">
           <div className="card-body">
-            <div className="d-flex align-items-center mb-2">
+            <div className="d-flex align-items-center mb-2 gap-1">
               <div className="subheader">WAN 上行链路</div>
+              {ipv6On && (
+                <span className="badge bg-azure-lt" style={{ fontSize: "0.65rem" }}>
+                  双栈
+                </span>
+              )}
+              {ipv6?.enabled && ipv6.no_pd_warning && (
+                <span className="badge bg-warning-lt" style={{ fontSize: "0.65rem" }} title="上游未委派 IPv6 PD 前缀">
+                  无 PD
+                </span>
+              )}
               <span
                 className={`ms-auto status status-lite ${wanOnline ? "status-green" : "status-yellow"}`}
               >
@@ -119,9 +135,29 @@ export function OverviewPage({
               {wanHeadline}
             </div>
             <div className="d-flex align-items-center text-secondary small font-mono-num">
-              <IconWorld size={14} className="me-1 opacity-75" />
+              <IconWorld size={14} className="me-1 opacity-75 flex-shrink-0" />
               <span className="text-truncate">{wanMeta}</span>
             </div>
+            {ipv6On && (
+              <div className="mt-2 pt-2 border-top small font-mono-num">
+                <div className="d-flex align-items-center justify-content-between gap-1 text-truncate">
+                  <span className="text-secondary flex-shrink-0">IPv6</span>
+                  <span className="text-truncate" title={wanIPv6Primary || "等待上游分配"}>
+                    {wanIPv6Primary || "等待分配"}
+                  </span>
+                </div>
+                <div className="d-flex align-items-center justify-content-between gap-1 text-truncate mt-1">
+                  <span className="text-secondary flex-shrink-0">PD</span>
+                  {ipv6?.no_pd_warning ? (
+                    <span className="text-warning">未委派（仅本机）</span>
+                  ) : (
+                    <span className="text-truncate" title={pdSummary || "—"}>
+                      {pdSummary || "—"}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -480,6 +516,73 @@ export function OverviewPage({
 
             <div className="list-group-item d-flex align-items-center justify-content-between gap-2">
               <div>
+                <div className="fw-medium">IPv6 内核转发</div>
+                <div className="text-secondary small">
+                  net.ipv6.conf.all.forwarding
+                  {ipv6On && status.plan.Config.ipv6?.lan?.mode === "disabled" ? " · 仅本机模式" : ""}
+                </div>
+              </div>
+              <span
+                className={`status status-lite ${
+                  status.forwarding6
+                    ? "status-green"
+                    : ipv6On && status.plan.Config.ipv6?.lan?.mode === "disabled"
+                      ? "status-azure"
+                      : ipv6On
+                        ? "status-yellow"
+                        : "status-secondary"
+                }`}
+              >
+                <span className="status-dot" />
+                {status.forwarding6
+                  ? "已启用"
+                  : ipv6On && status.plan.Config.ipv6?.lan?.mode === "disabled"
+                    ? "仅本机"
+                    : ipv6On
+                      ? "已关闭"
+                      : "未启用"}
+              </span>
+            </div>
+
+            {ipv6On && (
+              <div className="list-group-item d-flex align-items-center justify-content-between gap-2">
+                <div className="min-w-0">
+                  <div className="fw-medium">DHCPv6-PD 客户端 (dhcp6c)</div>
+                  <div className="text-secondary small font-mono-num text-truncate">
+                    {ipv6?.pd_prefix
+                      ? `PD ${pdSummary}${ipv6.last_event ? ` · ${ipv6.last_event}` : ""}`
+                      : ipv6?.no_pd_warning
+                        ? "上游未委派 PD 前缀"
+                        : ipv6?.wan_mode === "static"
+                          ? "静态 IPv6 模式（无需 dhcp6c）"
+                          : ipv6?.last_event || "linux-router-kit-dhcp6c"}
+                  </div>
+                </div>
+                <span
+                  className={`status status-lite flex-shrink-0 ${
+                    ipv6?.dhcp6c_active
+                      ? ipv6.no_pd_warning
+                        ? "status-yellow"
+                        : "status-green"
+                      : ipv6?.wan_mode === "static"
+                        ? "status-secondary"
+                        : "status-yellow"
+                  }`}
+                >
+                  <span className="status-dot" />
+                  {ipv6?.dhcp6c_active
+                    ? ipv6.no_pd_warning
+                      ? "无 PD"
+                      : "运行中"
+                    : ipv6?.wan_mode === "static"
+                      ? "静态"
+                      : "已停止"}
+                </span>
+              </div>
+            )}
+
+            <div className="list-group-item d-flex align-items-center justify-content-between gap-2">
+              <div>
                 <div className="fw-medium">DHCP / DNS 服务</div>
                 <div className="text-secondary small">dnsmasq · {lan.address_cidr}</div>
               </div>
@@ -544,7 +647,7 @@ export function OverviewPage({
                     <IconShieldCheck size={17} />
                   </span>
                   <div className="min-w-0">
-                    <div className="fw-medium d-flex align-items-center gap-2">
+                    <div className="fw-medium d-flex align-items-center flex-wrap gap-2">
                       <span>Tailscale 异地组网</span>
                       <span
                         className={`status status-lite ${
@@ -562,12 +665,31 @@ export function OverviewPage({
                             ? ts.backend_state || "运行中"
                             : "已停用"}
                       </span>
+                      {ts.dual_stack_direct && (
+                        <span className="badge bg-azure-lt" style={{ fontSize: "0.68rem" }}>
+                          41641 IPv4/IPv6 双栈直连
+                        </span>
+                      )}
                     </div>
                     <div className="text-secondary small font-mono-num text-truncate">
                       {!ts.installed
                         ? "SSH 执行 sudo router-kit tailscale install"
                         : ts.tailscale_ips?.length
-                          ? `${ts.tailscale_ips.join(", ")}${ts.relay ? " · DERP " + ts.relay : ""}${ts.udp_41641_open ? " · 41641 已放行" : ""}`
+                          ? `${ts.tailscale_ips.join(", ")}${ts.relay ? " · DERP " + ts.relay : " · 直连优先"}${
+                              ts.dual_stack_direct
+                                ? " · 双栈 41641"
+                                : ts.udp_41641_open
+                                  ? " · 41641 已放行"
+                                  : ""
+                            }${
+                              typeof ts.direct_peer_count === "number" && ts.direct_peer_count > 0
+                                ? ` · 直连 ${ts.direct_peer_count}${
+                                    typeof ts.ipv6_peer_count === "number" && ts.ipv6_peer_count > 0
+                                      ? ` (IPv6 ${ts.ipv6_peer_count})`
+                                      : ""
+                                  }`
+                                : ""
+                            }`
                           : ts.dns_name || "待登录授权"}
                     </div>
                   </div>

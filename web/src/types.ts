@@ -37,6 +37,38 @@ export interface PortForward {
   disabled?: boolean;
 }
 
+export interface IPv6WANConfig {
+  mode?: "auto" | "static" | "disabled" | string;
+  request_pd?: boolean;
+  pd_hint_length?: number;
+  address_cidr?: string;
+  gateway?: string;
+  dns?: string[];
+}
+
+export interface IPv6LANConfig {
+  mode?: "slaac" | "disabled" | string;
+  static_prefix?: string;
+  ula_enabled?: boolean;
+  ula_prefix?: string;
+}
+
+export interface IPv6Config {
+  enabled: boolean;
+  wan: IPv6WANConfig;
+  lan: IPv6LANConfig;
+}
+
+export interface IPv6FirewallRule {
+  name?: string;
+  protocol: "tcp" | "udp" | "both" | string;
+  match_mode?: "suffix" | "address" | string;
+  target: string;
+  port: number;
+  port_end?: number;
+  disabled?: boolean;
+}
+
 export interface TailscaleConfig {
   enabled?: boolean;
   allow_wan_direct?: boolean;
@@ -72,8 +104,10 @@ export interface LANConfig {
 export interface RouterConfig {
   wan: WANConfig;
   lan: LANConfig;
+  ipv6?: IPv6Config;
   routes?: StaticRoute[];
   port_forwards?: PortForward[];
+  ipv6_rules?: IPv6FirewallRule[];
   tailscale?: TailscaleConfig;
 }
 
@@ -151,9 +185,40 @@ export interface TailscaleStatus {
   relay?: string;
   auth_url?: string;
   udp_41641_open?: boolean;
+  dual_stack_direct?: boolean;
+  direct_peer_count?: number;
+  ipv6_peer_count?: number;
   advertise_routes?: string[];
   exit_node?: boolean;
   config_exit_node?: boolean;
+}
+
+export interface IPv6Status {
+  enabled: boolean;
+  wan_mode?: string;
+  lan_mode?: string;
+  wan_addresses?: string[];
+  wan_gateway?: string;
+  wan_dns?: string[];
+  pd_prefix?: string;
+  pd_length?: number;
+  pd_preferred_lft?: number;
+  pd_valid_lft?: number;
+  lan_prefixes?: string[];
+  no_pd_warning: boolean;
+  dhcp6c_active: boolean;
+  last_event?: string;
+  updated_at?: string;
+}
+
+export interface IPv6NeighborEntry {
+  ip: string;
+  mac?: string;
+  dev?: string;
+  state?: string;
+  suffix?: string;
+  is_global: boolean;
+  is_ula?: boolean;
 }
 
 export interface PPPoEStatus {
@@ -190,10 +255,14 @@ export interface StatusPayload {
   links: string;
   ports: PortInfo[];
   routes_live: string;
+  routes6_live?: string;
+  ipv6_neighbors?: IPv6NeighborEntry[];
+  ipv6?: IPv6Status;
   pf_counters: Record<string, [number, number]>;
   live_rate: LiveRate;
   conntrack: ConntrackSummary;
   forwarding: boolean;
+  forwarding6?: boolean;
   dns: boolean;
   dae: boolean;
   error: string;

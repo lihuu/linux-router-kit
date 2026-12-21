@@ -74,6 +74,11 @@ export function SecurityPage({
   const hasKeys = Boolean(sshAudit.non_root_key_users && sshAudit.non_root_key_users.length > 0);
   const hardened = Boolean(sshAudit.hardened);
   const legacyToken = Boolean(status.web_auth?.legacy_token_active);
+  const ts = status.tailscale || {};
+  const ipv6Enabled = Boolean(status.plan.Config.ipv6?.enabled || status.ipv6?.enabled);
+  const dualStackDirectActive = Boolean(
+    ts.dual_stack_direct || (ipv6Enabled && ts.udp_41641_open),
+  );
 
   return (
     <div className="row row-deck row-cards g-3">
@@ -181,10 +186,47 @@ export function SecurityPage({
       {/* Tailscale Settings (Tabler classic divide-y switch list) */}
       <div className="col-lg-6">
         <div className="card">
-          <div className="card-header">
+          <div className="card-header d-flex align-items-center justify-content-between flex-wrap gap-2">
             <h3 className="card-title m-0">Tailscale 防火墙联动</h3>
+            {dualStackDirectActive ? (
+              <span className="badge bg-green-lt">WAN UDP 41641（IPv4/IPv6 双栈直连已放行）</span>
+            ) : ts.udp_41641_open ? (
+              <span className="badge bg-blue-lt">WAN UDP 41641（IPv4 直连已放行）</span>
+            ) : null}
           </div>
           <div className="card-body">
+            {ts.installed && (
+              <div className="datagrid mb-3 pb-3 border-bottom">
+                <div className="datagrid-item">
+                  <div className="datagrid-title">直连对端 / IPv6 直连</div>
+                  <div className="datagrid-content font-mono-num">
+                    {ts.unit_active
+                      ? `${ts.direct_peer_count ?? 0} 个直连（IPv6: ${ts.ipv6_peer_count ?? 0}）`
+                      : "未运行"}
+                  </div>
+                </div>
+                <div className="datagrid-item">
+                  <div className="datagrid-title">DERP 中继状态</div>
+                  <div className="datagrid-content">
+                    {!ts.unit_active ? (
+                      <span className="badge bg-secondary-lt">未运行</span>
+                    ) : ts.relay ? (
+                      <span className="badge bg-yellow-lt font-mono-num">
+                        首选 DERP {ts.relay}
+                      </span>
+                    ) : (
+                      <span className="badge bg-green-lt">无中继（直连优先）</span>
+                    )}
+                  </div>
+                </div>
+                <div className="datagrid-item">
+                  <div className="datagrid-title">Tailscale 节点 IP</div>
+                  <div className="datagrid-content font-mono-num small">
+                    {ts.tailscale_ips?.length ? ts.tailscale_ips.join(", ") : "—"}
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="divide-y">
               {[
                 {
@@ -210,8 +252,14 @@ export function SecurityPage({
                     }),
                 },
                 {
-                  title: "WAN P2P 打洞 (udp/41641)",
-                  desc: "提高异地直连成功率，减少 DERP 中继",
+                  title:
+                    ipv6Enabled || dualStackDirectActive
+                      ? "WAN P2P 双栈打洞 (IPv4/IPv6 udp/41641)"
+                      : "WAN P2P 打洞 (udp/41641)",
+                  desc:
+                    ipv6Enabled || dualStackDirectActive
+                      ? "在 inet 防火墙同时放行 IPv4 与 IPv6 的 UDP 41641，优先走公网 IPv6 直连打洞，显著减少 DERP 中继"
+                      : "提高异地直连成功率，减少 DERP 中继（开启 IPv6 双栈后自动升级为双栈打洞）",
                   checked: tsDraft.tsWanDirect,
                   onChange: (checked: boolean) =>
                     onChangeTsDraft({

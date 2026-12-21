@@ -1,20 +1,52 @@
 import { useState } from "react";
-import { IconBug, IconFileText, IconNetwork, IconRadar2, IconShieldCheck } from "@tabler/icons-react";
+import {
+  IconBug,
+  IconCheck,
+  IconCopy,
+  IconFileText,
+  IconNetwork,
+  IconRadar2,
+  IconRoute,
+  IconShieldCheck,
+  IconWorldBolt,
+} from "@tabler/icons-react";
 import { api } from "../api/client";
+import { copyText } from "../lib/format";
+import type { IPv6NeighborEntry } from "../types";
+
+type ActiveTool =
+  | "ping"
+  | "dig"
+  | "ping6"
+  | "dig6"
+  | "rules"
+  | "logs"
+  | "dhcp6c_logs"
+  | "links"
+  | "routes6"
+  | "ndp"
+  | "capture";
 
 export function DiagPage({
   links,
+  routes6Live,
+  ipv6Neighbors = [],
+  ipv6Enabled = false,
   onNotice,
 }: {
   links?: string;
+  routes6Live?: string;
+  ipv6Neighbors?: IPv6NeighborEntry[];
+  ipv6Enabled?: boolean;
   onNotice: (msg: string) => void;
 }) {
   const [host, setHost] = useState("");
   const [output, setOutput] = useState("选择诊断工具或输入目标后查看结果");
-  const [activeTool, setActiveTool] = useState<"ping" | "dig" | "rules" | "logs" | "links" | "capture">("rules");
+  const [activeTool, setActiveTool] = useState<ActiveTool>("rules");
   const [busy, setBusy] = useState(false);
+  const [copiedKey, setCopiedKey] = useState("");
 
-  const runDiag = async (mode: "ping" | "dig") => {
+  const runDiag = async (mode: "ping" | "dig" | "ping6" | "dig6") => {
     setActiveTool(mode);
     setBusy(true);
     setOutput("诊断执行中，请稍候…");
@@ -48,50 +80,111 @@ export function DiagPage({
     }
   };
 
+  const runDHCP6CLogs = async () => {
+    setActiveTool("dhcp6c_logs");
+    setBusy(true);
+    setOutput("正在读取 dhcp6c 日志，请稍候…");
+    onNotice("");
+    try {
+      const res = await api<{ logs?: string }>("dhcp6c_logs");
+      setOutput(res?.logs?.trim() ? res.logs : "暂无 dhcp6c 服务日志");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotice(msg);
+      setOutput(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const showLinks = () => {
     setActiveTool("links");
     setOutput(links || "暂无接口信息");
+  };
+
+  const showRoutes6 = () => {
+    setActiveTool("routes6");
+    setOutput(routes6Live?.trim() ? routes6Live : "暂无 IPv6 路由表记录");
+  };
+
+  const showNDP = () => {
+    setActiveTool("ndp");
+  };
+
+  const handleCopySuffix = async (key: string, suffix: string) => {
+    const ok = await copyText(suffix);
+    if (ok) {
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? "" : prev));
+      }, 1800);
+    } else {
+      onNotice(`复制失败，请手动复制：${suffix}`);
+    }
   };
 
   return (
     <div className="row row-cards g-3">
       <div className="col-12">
         <div className="card">
-          <div className="card-header">
+          <div className="card-header d-flex align-items-center justify-content-between flex-wrap gap-2">
             <h3 className="card-title d-flex align-items-center gap-2 m-0">
               <IconBug size={18} className="text-primary" />
-              连通性与 DNS / FakeIP 诊断
+              连通性与双栈 DNS / FakeIP 诊断
             </h3>
+            <span className={`badge ${ipv6Enabled ? "bg-azure-lt" : "bg-secondary-lt"}`}>
+              {ipv6Enabled ? "IPv4 / IPv6 双栈模式" : "IPv4 单栈模式"}
+            </span>
           </div>
           <div className="card-body">
             <div className="row g-2 align-items-end">
-              <div className="col-md-6">
-                <label className="form-label">目标域名或 IPv4</label>
+              <div className="col-lg-4">
+                <label className="form-label">目标域名或 IPv4 / IPv6 地址</label>
                 <input
                   className="form-control font-mono-num"
-                  placeholder="accounts.google.com 或 223.5.5.5"
+                  placeholder="accounts.google.com、223.5.5.5 或 2400:3200::1"
                   value={host}
                   onChange={(e) => setHost(e.target.value)}
                 />
               </div>
-              <div className="col-md-3">
+              <div className="col-6 col-lg-2">
                 <button
                   type="button"
                   className="btn btn-primary w-100"
                   disabled={busy}
                   onClick={() => runDiag("ping")}
                 >
-                  Ping 测通（4 包）
+                  Ping (IPv4)
                 </button>
               </div>
-              <div className="col-md-3">
+              <div className="col-6 col-lg-2">
                 <button
                   type="button"
                   className="btn btn-outline-primary w-100"
                   disabled={busy}
                   onClick={() => runDiag("dig")}
                 >
-                  本机 DNS 解析（dig）
+                  DNS A (dig)
+                </button>
+              </div>
+              <div className="col-6 col-lg-2">
+                <button
+                  type="button"
+                  className="btn btn-azure w-100"
+                  disabled={busy}
+                  onClick={() => runDiag("ping6")}
+                >
+                  Ping6 (IPv6)
+                </button>
+              </div>
+              <div className="col-6 col-lg-2">
+                <button
+                  type="button"
+                  className="btn btn-outline-azure w-100"
+                  disabled={busy}
+                  onClick={() => runDiag("dig6")}
+                >
+                  DNS AAAA
                 </button>
               </div>
             </div>
@@ -103,7 +196,7 @@ export function DiagPage({
         <div className="card">
           <div className="card-header d-flex align-items-center justify-content-between flex-wrap gap-2">
             <h3 className="card-title m-0">系统检查与抓包</h3>
-            <div className="nav nav-segmented nav-sm" role="tablist">
+            <div className="nav nav-segmented nav-sm flex-wrap" role="tablist">
               <button
                 type="button"
                 className={`nav-link${activeTool === "rules" ? " active" : ""}`}
@@ -122,10 +215,32 @@ export function DiagPage({
               </button>
               <button
                 type="button"
+                className={`nav-link${activeTool === "dhcp6c_logs" ? " active" : ""}`}
+                disabled={busy}
+                onClick={runDHCP6CLogs}
+              >
+                <IconWorldBolt size={14} className="me-1" /> dhcp6c 日志
+              </button>
+              <button
+                type="button"
                 className={`nav-link${activeTool === "links" ? " active" : ""}`}
                 onClick={showLinks}
               >
                 <IconNetwork size={14} className="me-1" /> 接口地址
+              </button>
+              <button
+                type="button"
+                className={`nav-link${activeTool === "routes6" ? " active" : ""}`}
+                onClick={showRoutes6}
+              >
+                <IconRoute size={14} className="me-1" /> IPv6 路由表
+              </button>
+              <button
+                type="button"
+                className={`nav-link${activeTool === "ndp" ? " active" : ""}`}
+                onClick={showNDP}
+              >
+                <IconNetwork size={14} className="me-1" /> NDP 邻居表 ({ipv6Neighbors.length})
               </button>
               <button
                 type="button"
@@ -137,11 +252,84 @@ export function DiagPage({
               </button>
             </div>
           </div>
-          <div className="card-body">
-            <pre className="lrk-pre" style={{ maxHeight: 480 }}>
-              {output}
-            </pre>
-          </div>
+
+          {activeTool === "ndp" ? (
+            !ipv6Neighbors.length ? (
+              <div className="card-body">
+                <div className="empty py-3">
+                  <p className="empty-title">暂无 IPv6 NDP 邻居记录</p>
+                  <p className="empty-subtitle text-secondary small">
+                    {ipv6Enabled
+                      ? "内网设备与路由器产生 IPv6 流量后会在此显示。"
+                      : "当前未启用 IPv6 双栈。"}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="table-responsive">
+                <table className="table table-vcenter card-table table-hover">
+                  <thead>
+                    <tr>
+                      <th>IPv6 地址</th>
+                      <th>作用域</th>
+                      <th>MAC</th>
+                      <th>接口</th>
+                      <th>状态</th>
+                      <th>接口后缀</th>
+                      <th className="w-1">复制</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ipv6Neighbors.map((n, idx) => {
+                      const rowKey = `diag-ndp-${n.ip}-${idx}`;
+                      const scope = n.is_global
+                        ? { cls: "bg-green-lt", label: "公网 GUA" }
+                        : n.is_ula
+                          ? { cls: "bg-purple-lt", label: "ULA" }
+                          : { cls: "bg-secondary-lt", label: "链路本地" };
+                      return (
+                        <tr key={rowKey}>
+                          <td className="font-mono-num small fw-medium">{n.ip}</td>
+                          <td>
+                            <span className={`badge ${scope.cls}`}>{scope.label}</span>
+                          </td>
+                          <td className="font-mono-num small text-secondary">{n.mac || "—"}</td>
+                          <td className="font-mono-num small text-secondary">{n.dev || "—"}</td>
+                          <td>
+                            <span className="badge bg-secondary-lt font-mono-num">
+                              {n.state || "—"}
+                            </span>
+                          </td>
+                          <td className="font-mono-num small">{n.suffix || "—"}</td>
+                          <td>
+                            {n.suffix && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-outline-secondary"
+                                onClick={() => handleCopySuffix(rowKey, n.suffix!)}
+                              >
+                                {copiedKey === rowKey ? (
+                                  <IconCheck size={14} />
+                                ) : (
+                                  <IconCopy size={14} />
+                                )}
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : (
+            <div className="card-body">
+              <pre className="lrk-pre" style={{ maxHeight: 480 }}>
+                {output}
+              </pre>
+            </div>
+          )}
         </div>
       </div>
     </div>

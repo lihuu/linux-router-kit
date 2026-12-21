@@ -18,6 +18,8 @@ import { navigateTo, parsePath } from "./lib/router";
 import { applyTheme, loadTheme, type ThemeState } from "./lib/theme";
 import type {
   ClientTraffic,
+  IPv6Config,
+  IPv6FirewallRule,
   Plan,
   PortForward,
   PreviewResponse,
@@ -114,6 +116,7 @@ export default function App() {
   const [editLeases, setEditLeases] = useState<StaticLease[]>([]);
   const [editRoutes, setEditRoutes] = useState<StaticRoute[]>([]);
   const [editForwards, setEditForwards] = useState<PortForward[]>([]);
+  const [editIPv6Rules, setEditIPv6Rules] = useState<IPv6FirewallRule[]>([]);
   const [editMgmt, setEditMgmt] = useState<ServicePort[]>([]);
   const [tsDraft, setTsDraft] = useState<SecurityDraft>({
     tsEnabled: false,
@@ -124,9 +127,14 @@ export default function App() {
     tsExitNode: false,
   });
 
-  // Quick prefill handoffs from Traffic page
+  // Quick prefill handoffs from Traffic / DHCP pages
   const [leasePrefill, setLeasePrefill] = useState<StaticLease | null>(null);
   const [forwardPrefill, setForwardPrefill] = useState<{ ip: string; name?: string } | null>(null);
+  const [ipv6RulePrefill, setIPv6RulePrefill] = useState<{
+    target: string;
+    mode: "suffix" | "address";
+    name?: string;
+  } | null>(null);
 
   // Preview / Apply / 120s rollback state
   const [proposal, setProposal] = useState<Plan | null>(null);
@@ -226,6 +234,7 @@ export default function App() {
       setEditLeases(structuredClone(d.plan.Config.lan.static_leases || []));
       setEditRoutes(structuredClone(d.plan.Config.routes || []));
       setEditForwards(structuredClone(d.plan.Config.port_forwards || []));
+      setEditIPv6Rules(structuredClone(d.plan.Config.ipv6_rules || []));
       setEditMgmt(structuredClone(d.plan.Config.lan.management || []));
       setTsDraft(draftFromPlan(d.plan));
       setAuthView((prev) => (prev === "pw" && parsePath(window.location.pathname)?.kind === "password" ? "pw" : null));
@@ -328,6 +337,8 @@ export default function App() {
     else delete c.routes;
     if (editForwards.length) c.port_forwards = structuredClone(editForwards);
     else delete c.port_forwards;
+    if (editIPv6Rules.length) c.ipv6_rules = structuredClone(editIPv6Rules);
+    else delete c.ipv6_rules;
     return p;
   };
 
@@ -404,6 +415,11 @@ export default function App() {
 
   const handlePrefillForward = (c: ClientTraffic) => {
     setForwardPrefill({ ip: c.ip, name: c.name });
+    handleSelectTab("forwards");
+  };
+
+  const handleQuickPinhole = (target: string, mode: "suffix" | "address", name?: string) => {
+    setIPv6RulePrefill({ target, mode, name });
     handleSelectTab("forwards");
   };
 
@@ -498,9 +514,18 @@ export default function App() {
         <WanPage
           status={status}
           isActive={activeTab === "wan"}
-          onPreviewWan={async (nextWan: WANConfig) => {
+          onPreviewWan={async (nextWan: WANConfig, nextIPv6?: IPv6Config) => {
             const p = buildBaseProposal();
             p.Config.wan = nextWan;
+            if (nextIPv6 !== undefined) {
+              p.Config.ipv6 = nextIPv6;
+            }
+            await runPreview(p);
+          }}
+          onPreviewIPv6={async (nextIPv6?: IPv6Config) => {
+            const p = buildBaseProposal();
+            if (nextIPv6 === undefined) delete p.Config.ipv6;
+            else p.Config.ipv6 = nextIPv6;
             await runPreview(p);
           }}
           onNotice={setNotice}
@@ -527,6 +552,17 @@ export default function App() {
               setNotice(err instanceof Error ? err.message : String(err));
             }
           }}
+          onPreviewIPv6Lan={async (nextIPv6: IPv6Config) => {
+            try {
+              const p = buildBaseProposal();
+              p.Config.ipv6 = nextIPv6;
+              await runPreview(p);
+            } catch (err) {
+              setNotice(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onSelectTab={handleSelectTab}
+          onQuickPinhole={handleQuickPinhole}
           onNotice={setNotice}
         />
       )}
@@ -554,14 +590,23 @@ export default function App() {
 
       {activeTab === "forwards" && (
         <ForwardsPage
+          status={status}
           forwards={editForwards}
+          ipv6Rules={editIPv6Rules}
           counters={status.pf_counters || {}}
           staticLeases={editLeases}
           onlineLeases={status.leases || []}
+          ipv6Neighbors={status.ipv6_neighbors || []}
           prefill={forwardPrefill}
+          ipv6Prefill={ipv6RulePrefill}
           onClearPrefill={() => setForwardPrefill(null)}
+          onClearIPv6Prefill={() => setIPv6RulePrefill(null)}
           onChangeForwards={(next) => {
             setEditForwards(next);
+            hideDiff();
+          }}
+          onChangeIPv6Rules={(next) => {
+            setEditIPv6Rules(next);
             hideDiff();
           }}
           onPreviewForwards={async () => {
@@ -571,6 +616,7 @@ export default function App() {
               setNotice(err instanceof Error ? err.message : String(err));
             }
           }}
+          onSelectTab={handleSelectTab}
           onNotice={setNotice}
         />
       )}
@@ -629,7 +675,15 @@ export default function App() {
         />
       )}
 
-      {activeTab === "diag" && <DiagPage links={status.links} onNotice={setNotice} />}
+      {activeTab === "diag" && (
+        <DiagPage
+          links={status.links}
+          routes6Live={status.routes6_live}
+          ipv6Neighbors={status.ipv6_neighbors || []}
+          ipv6Enabled={Boolean(status.plan.Config.ipv6?.enabled)}
+          onNotice={setNotice}
+        />
+      )}
         </div>
       )}
 

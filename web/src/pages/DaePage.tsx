@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { IconActivity, IconCheck, IconRefresh, IconReload } from "@tabler/icons-react";
+import { IconActivity, IconCheck, IconInfoCircle, IconRefresh, IconReload } from "@tabler/icons-react";
 import { DaeDailyChart } from "../components/DaeDailyChart";
 import { api } from "../api/client";
 import type { DAEStatusPayload, StatusPayload, TrafficPayload } from "../types";
@@ -20,6 +20,7 @@ export function DaePage({
   onNotice: (msg: string) => void;
 }) {
   const isCustom = Boolean(status.plan.custom_dae);
+  const ipv6Enabled = Boolean(status.plan.Config.ipv6?.enabled);
   const [daeStatus, setDaeStatus] = useState<DAEStatusPayload | null>(null);
   const [daily, setDaily] = useState(traffic?.dae_daily || null);
   const [opOut, setOpOut] = useState("");
@@ -94,57 +95,86 @@ export function DaePage({
     }
   };
 
+  const ipv6AdvisoryCard = ipv6Enabled ? (
+    <div className="card">
+      <div className="card-status-start bg-azure" />
+      <div className="card-body py-3 d-flex align-items-start gap-2">
+        <IconInfoCircle size={18} className="text-azure flex-shrink-0 mt-1" />
+        <div className="small">
+          <div className="fw-semibold mb-1">IPv6 双栈已开启 · DAE 联动提示</div>
+          <div className="text-secondary">
+            IPv6 双栈已开启：底座已放开 LAN IPv6 与双栈 DNS 转发至 DAE。若代理节点不支持 IPv6
+            出站，请在 <code>/etc/dae/config.dae</code> 中为代理域名设置{" "}
+            <code>qtype(aaaa) -&gt; reject</code>，或确认已启用 fake-ip /{" "}
+            <code>dial_mode: domain</code>。
+          </div>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (!isCustom) {
     return (
-      <div className="card">
-        <div className="card-header">
-          <h3 className="card-title m-0">内建简化 DAE 策略</h3>
-        </div>
-        <div className="card-body">
-          <div className="row g-2 mb-3">
-            {[
-              { on: false, title: "关闭代理（直连）", desc: "全部流量走常规内核转发" },
-              { on: true, title: "启用内建 DAE", desc: "使用下方规则分流并保护未匹配流量" },
-            ].map((opt) => (
-              <div key={String(opt.on)} className="col-md-6 d-flex">
-                <label className="form-selectgroup-item form-selectgroup-boxes flex-fill w-100 m-0">
-                  <input
-                    type="radio"
-                    name="proxy-mode"
-                    className="form-selectgroup-input"
-                    checked={proxyOn === opt.on}
-                    onChange={() => setProxyOn(opt.on)}
-                  />
-                  <span className="form-selectgroup-label d-flex align-items-center p-3 text-start h-100 w-100">
-                    <span className="flex-fill min-w-0">
-                      <span className="form-selectgroup-title fw-semibold d-block">
-                        {opt.title}
+      <div className="row row-cards g-3">
+        {ipv6AdvisoryCard && <div className="col-12">{ipv6AdvisoryCard}</div>}
+        <div className="col-12">
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title m-0">内建简化 DAE 策略</h3>
+            </div>
+            <div className="card-body">
+              {ipv6Enabled && proxyOn && (
+                <div className="alert alert-warning py-2 px-3 small mb-3">
+                  内建 IPv4 策略代理（Proxy）不支持与 IPv6 双栈共存；请关闭内建代理，或部署自定义
+                  DAE（<code>/etc/dae/config.dae</code>）。
+                </div>
+              )}
+              <div className="row g-2 mb-3">
+                {[
+                  { on: false, title: "关闭代理（直连）", desc: "全部流量走常规内核转发" },
+                  { on: true, title: "启用内建 DAE", desc: "使用下方规则分流并保护未匹配流量" },
+                ].map((opt) => (
+                  <div key={String(opt.on)} className="col-md-6 d-flex">
+                    <label className="form-selectgroup-item form-selectgroup-boxes flex-fill w-100 m-0">
+                      <input
+                        type="radio"
+                        name="proxy-mode"
+                        className="form-selectgroup-input"
+                        checked={proxyOn === opt.on}
+                        onChange={() => setProxyOn(opt.on)}
+                      />
+                      <span className="form-selectgroup-label d-flex align-items-center p-3 text-start h-100 w-100">
+                        <span className="flex-fill min-w-0">
+                          <span className="form-selectgroup-title fw-semibold d-block">
+                            {opt.title}
+                          </span>
+                          <span className="text-secondary small">{opt.desc}</span>
+                        </span>
+                        <span className="form-selectgroup-check ms-2 flex-shrink-0" />
                       </span>
-                      <span className="text-secondary small">{opt.desc}</span>
-                    </span>
-                    <span className="form-selectgroup-check ms-2 flex-shrink-0" />
-                  </span>
-                </label>
+                    </label>
+                  </div>
+                ))}
               </div>
-            ))}
+              <label className="form-label">地址与 DNS 规则 JSON</label>
+              <textarea
+                className="form-control font-mono-num"
+                rows={12}
+                spellCheck={false}
+                value={policyText}
+                onChange={(e) => setPolicyText(e.target.value)}
+              />
+            </div>
+            <div className="card-footer text-end">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => onPreviewPolicy(proxyOn, policyText)}
+              >
+                预览代理变更
+              </button>
+            </div>
           </div>
-          <label className="form-label">地址与 DNS 规则 JSON</label>
-          <textarea
-            className="form-control font-mono-num"
-            rows={12}
-            spellCheck={false}
-            value={policyText}
-            onChange={(e) => setPolicyText(e.target.value)}
-          />
-        </div>
-        <div className="card-footer text-end">
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => onPreviewPolicy(proxyOn, policyText)}
-          >
-            预览代理变更
-          </button>
         </div>
       </div>
     );
@@ -152,6 +182,7 @@ export function DaePage({
 
   return (
     <div className="row row-deck row-cards g-3">
+      {ipv6AdvisoryCard && <div className="col-12">{ipv6AdvisoryCard}</div>}
       {/* Control Hero Card */}
       <div className="col-12">
         <div className="card">
