@@ -519,6 +519,26 @@ func TestDHCP6CHookStateTransitionsAndDNS(t *testing.T) {
 		t.Fatalf("expected %q in calls: %v", wantDNS, doCalls)
 	}
 
+	// 2b. dhcpcd 10.x ROUTERADVERT uses nd1_from and nd1_rdnss1_servers.
+	doCalls = nil
+	runEnv(map[string]string{
+		"reason":            "ROUTERADVERT",
+		"interface":         "eth0",
+		"nd1_from":          "fe80::215:5dff:fe02:505",
+		"nd1_rdnss1_servers": "2001:db8:1::1",
+	})
+	st = loadIPv6RuntimeState()
+	if st.WANGateway != "fe80::215:5dff:fe02:505" {
+		t.Fatalf("expected nd1_from gateway, got %+v", st)
+	}
+	if !slices.Equal(st.WANDNS, []string{"2001:db8:1::1"}) {
+		t.Fatalf("expected nd1_rdnss1_servers DNS, got %v", st.WANDNS)
+	}
+	wantNDDNS := "resolvectl dns eth0 223.5.5.5 114.114.114.114 2001:db8:1::1"
+	if !slices.Contains(doCalls, wantNDDNS) {
+		t.Fatalf("expected %q in calls: %v", wantNDDNS, doCalls)
+	}
+
 	// 3. BOUND6 with IA_NA + IA_PD + DNS (including an address inside the delegated PD prefix!) -> clears no_pd_warning, sends SIGHUP.
 	doCalls = nil
 	runEnv(map[string]string{

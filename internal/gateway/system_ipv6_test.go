@@ -443,6 +443,7 @@ func TestRoutingSysctlsIPv6ModesAndBridgeMembers(t *testing.T) {
 		"net.ipv6.conf.ppp-wan.forwarding=1",
 		"net.ipv6.conf.ppp-wan.accept_ra=0",
 		"net.ipv6.conf.ppp-wan.accept_redirects=0",
+		"net.ipv6.conf.enp1s0.disable_ipv6=1",
 		"net.ipv6.conf.enp2s0.disable_ipv6=1",
 		"net.ipv6.conf.enp3s0.disable_ipv6=1",
 	} {

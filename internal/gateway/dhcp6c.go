@@ -651,11 +651,27 @@ func runDHCP6CHookWithEnv(getenv func(string) string, environ []string) error {
 	}
 
 	extractDNS := func() []string {
-		return []string{
+		out := []string{
 			getenv("new_dhcp6_name_servers"),
 			getenv("new_rdnss"),
 			getenv("ra1_rdnss"),
 		}
+		var ndKeys []string
+		for _, kv := range environ {
+			k, _, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			// dhcpcd 10.x emits RDNSS servers as nd<N>_rdnss<M>_servers.
+			if strings.HasPrefix(k, "nd") && strings.Contains(k, "_rdnss") && strings.HasSuffix(k, "_servers") {
+				ndKeys = append(ndKeys, k)
+			}
+		}
+		sort.Strings(ndKeys)
+		for _, k := range ndKeys {
+			out = append(out, getenv(k))
+		}
+		return out
 	}
 
 	var dnsToSync []string
@@ -668,7 +684,9 @@ func runDHCP6CHookWithEnv(getenv func(string) string, environ []string) error {
 			if iface != "" {
 				st.Interface = iface
 			}
-			if gw := parseIPv6Gateway(getenv("ra1_addr")); gw != "" {
+			if gw := parseIPv6Gateway(getenv("nd1_from")); gw != "" {
+				st.WANGateway = gw
+			} else if gw := parseIPv6Gateway(getenv("ra1_addr")); gw != "" {
 				st.WANGateway = gw
 			} else if gw := parseIPv6Gateway(getenv("new_routers")); gw != "" {
 				st.WANGateway = gw
@@ -693,7 +711,9 @@ func runDHCP6CHookWithEnv(getenv func(string) string, environ []string) error {
 			if addrs := collectIANAAddresses(getenv, environ); len(addrs) > 0 {
 				st.WANAddresses = addrs
 			}
-			if gw := parseIPv6Gateway(getenv("ra1_addr")); gw != "" {
+			if gw := parseIPv6Gateway(getenv("nd1_from")); gw != "" {
+				st.WANGateway = gw
+			} else if gw := parseIPv6Gateway(getenv("ra1_addr")); gw != "" {
 				st.WANGateway = gw
 			} else if gw := parseIPv6Gateway(getenv("new_routers")); gw != "" {
 				st.WANGateway = gw

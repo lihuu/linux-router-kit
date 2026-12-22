@@ -1201,6 +1201,11 @@ func routingSysctls(p Plan, exists func(string) bool) []string {
 				"net.ipv6.conf."+wan+".accept_redirects=0",
 			)
 		}
+		if p.Config.WAN.Mode == "pppoe" {
+			if phys := p.wanPhysical(); phys != "" && exists("/proc/sys/net/ipv6/conf/"+phys) {
+				settings = append(settings, "net.ipv6.conf."+phys+".disable_ipv6=1")
+			}
+		}
 		if len(p.Config.LAN.Interfaces) > 1 {
 			for _, m := range p.Config.LAN.Interfaces {
 				if exists("/proc/sys/net/ipv6/conf/" + m) {
@@ -1384,9 +1389,15 @@ func (r runtime) apply() error {
 					return e
 				}
 			}
-			flushIPv6GlobalAddrs(p.lan(), p.wanL3())
+			flushIPv6GlobalAddrs(p.lan(), p.wanL3(), p.wanPhysical())
 		} else if !p.Config.LANIPv6Active() {
 			flushIPv6GlobalAddrs(p.lan())
+		}
+		if p.Config.WAN.Mode == "pppoe" {
+			// Ensure physical PPPoE interface has no stale IPv6 (including fe80::) left from DHCP mode.
+			if phys := p.wanPhysical(); phys != "" {
+				_ = sysDo("ip", "-6", "addr", "flush", "dev", phys)
+			}
 		}
 		return enableWithOpts(p, !r.boot)
 	}
