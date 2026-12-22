@@ -287,6 +287,8 @@ func TestReconcileFastPathChecksIPv6ForwardingAndDHCP6C(t *testing.T) {
 	origDo := sysDo
 	origQuiet := sysQuiet
 	origEnable := sysEnable
+	origStartDHCP6C := sysStartDHCP6C
+	origStopDHCP6C := sysStopDHCP6C
 	origLockdown := failClosedLockdown
 	t.Cleanup(func() {
 		sysDecode = origDecode
@@ -297,6 +299,8 @@ func TestReconcileFastPathChecksIPv6ForwardingAndDHCP6C(t *testing.T) {
 		sysDo = origDo
 		sysQuiet = origQuiet
 		sysEnable = origEnable
+		sysStartDHCP6C = origStartDHCP6C
+		sysStopDHCP6C = origStopDHCP6C
 		failClosedLockdown = origLockdown
 	})
 
@@ -304,13 +308,30 @@ func TestReconcileFastPathChecksIPv6ForwardingAndDHCP6C(t *testing.T) {
 	sysDecode = func(nettxn.File) (Plan, error) { return activePlan, nil }
 	sysCheckGuard = func(Plan) error { return nil }
 	sysLink = func(Plan) error { return nil }
+	var sysctlCalls []string
 	sysDo = func(name string, args ...string) error {
 		if len(args) > 0 && args[0] == "is-failed" {
 			return errors.New("not failed")
 		}
+		if name == "sysctl" {
+			sysctlCalls = append(sysctlCalls, args[len(args)-1])
+		}
 		return nil
 	}
-	sysQuiet = func() error { return nil }
+	var quietCalls int
+	sysQuiet = func() error {
+		quietCalls++
+		return nil
+	}
+	var startDHCP6CCalls, stopDHCP6CCalls int
+	sysStartDHCP6C = func(Plan) error {
+		startDHCP6CCalls++
+		return nil
+	}
+	sysStopDHCP6C = func() error {
+		stopDHCP6CCalls++
+		return nil
+	}
 	failClosedLockdown = func(reason, wan string) error {
 		t.Fatalf("unexpected lockdown: %s (%s)", reason, wan)
 		return nil
@@ -342,25 +363,31 @@ func TestReconcileFastPathChecksIPv6ForwardingAndDHCP6C(t *testing.T) {
 		t.Fatalf("expected fast path without enable(), got enableCalls=%d", enableCalls)
 	}
 
-	// 2. IPv6 forwarding dropped to 0 -> must fall through to enable().
+	// 2. IPv6 forwarding dropped to 0 -> repair ONLY sysctl, never touch IPv4 (no quiet/enable).
 	fwd[ipv6ForwardPath] = "0"
-	enableCalls = 0
+	enableCalls, quietCalls, sysctlCalls = 0, 0, nil
 	if err := reconcile(); err != nil {
 		t.Fatalf("reconcile forwarding6=0 failed: %v", err)
 	}
-	if enableCalls != 1 {
-		t.Fatalf("expected fallthrough to enable() when ipv6 forwarding=0, got enableCalls=%d", enableCalls)
+	if enableCalls != 0 || quietCalls != 0 {
+		t.Fatalf("IPv6 forwarding drift must not disrupt IPv4: enableCalls=%d quietCalls=%d", enableCalls, quietCalls)
+	}
+	if !slices.Contains(sysctlCalls, "net.ipv6.conf.all.forwarding=1") {
+		t.Fatalf("expected direct ipv6 forwarding repair, got sysctlCalls=%v", sysctlCalls)
 	}
 
-	// 3. IPv6 forwarding is 1, but dhcp6c died -> must fall through to enable().
+	// 3. IPv6 forwarding is 1, but dhcp6c died -> restart ONLY dhcp6c, never touch IPv4 (no quiet/enable).
 	fwd[ipv6ForwardPath] = "1"
 	units[dhcp6cService] = false
-	enableCalls = 0
+	enableCalls, quietCalls, startDHCP6CCalls = 0, 0, 0
 	if err := reconcile(); err != nil {
 		t.Fatalf("reconcile dhcp6c inactive failed: %v", err)
 	}
-	if enableCalls != 1 {
-		t.Fatalf("expected fallthrough to enable() when dhcp6c inactive, got enableCalls=%d", enableCalls)
+	if enableCalls != 0 || quietCalls != 0 {
+		t.Fatalf("dhcp6c crash must not disrupt IPv4: enableCalls=%d quietCalls=%d", enableCalls, quietCalls)
+	}
+	if startDHCP6CCalls != 1 {
+		t.Fatalf("expected isolated dhcp6c restart, got startDHCP6CCalls=%d", startDHCP6CCalls)
 	}
 
 	// 4. Router-only IPv6 expects ipv6 forwarding=0 and dhcp6c active.
@@ -372,20 +399,23 @@ func TestReconcileFastPathChecksIPv6ForwardingAndDHCP6C(t *testing.T) {
 	}
 	fwd[ipv6ForwardPath] = "0"
 	units[dhcp6cService] = true
-	enableCalls = 0
+	enableCalls, quietCalls, sysctlCalls = 0, 0, nil
 	if err := reconcile(); err != nil {
 		t.Fatalf("reconcile router-only fast path failed: %v", err)
 	}
-	if enableCalls != 0 {
-		t.Fatalf("expected router-only fast path when forwarding6=0 and dhcp6c active, got enableCalls=%d", enableCalls)
+	if enableCalls != 0 || quietCalls != 0 || len(sysctlCalls) != 0 {
+		t.Fatalf("expected router-only fast path without side effects, got enable=%d quiet=%d sysctl=%v", enableCalls, quietCalls, sysctlCalls)
 	}
 
 	fwd[ipv6ForwardPath] = "1"
-	enableCalls = 0
+	enableCalls, quietCalls, sysctlCalls = 0, 0, nil
 	if err := reconcile(); err != nil {
 		t.Fatalf("reconcile router-only forwarding6=1 failed: %v", err)
 	}
-	if enableCalls != 1 {
-		t.Fatalf("expected router-only fallthrough to enable() when forwarding6=1, got enableCalls=%d", enableCalls)
+	if enableCalls != 0 || quietCalls != 0 {
+		t.Fatalf("router-only ipv6 forwarding drift must not disrupt IPv4: enableCalls=%d quietCalls=%d", enableCalls, quietCalls)
+	}
+	if !slices.Contains(sysctlCalls, "net.ipv6.conf.all.forwarding=0") {
+		t.Fatalf("expected direct ipv6 forwarding=0 repair, got sysctlCalls=%v", sysctlCalls)
 	}
 }

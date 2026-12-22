@@ -6,6 +6,6 @@ After=linux-router-kit-guard.service systemd-networkd.service
 [Service]
 Type=simple
 ExecStartPre=/usr/bin/router-kit dhcp6c preflight
-ExecStart=/usr/sbin/dhcpcd -B -6 -f /run/linux-router-kit-dhcp6c.conf --dbdir /var/lib/linux-router-kit/dhcp6c
+ExecStart=/usr/sbin/dhcpcd -B -6 -f /run/linux-router-kit-dhcp6c.conf
 Restart=on-failure
 RestartSec=5

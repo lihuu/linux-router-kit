@@ -115,11 +115,10 @@ func renderDHCP6CConfig(p Plan) string {
 	b.WriteString("nohook resolv.conf,hostname,ntp.conf,timezone,wpa_supplicant,lookup-hostname\n")
 	fmt.Fprintf(&b, "script %s\n", dhcp6cHookPath)
 	if lanActive && lan != "" {
-		fmt.Fprintf(&b, "allowinterfaces %s %s\n", wan, lan)
+		fmt.Fprintf(&b, "allowinterfaces %s %s\n\n", wan, lan)
 	} else {
-		fmt.Fprintf(&b, "allowinterfaces %s\n", wan)
+		fmt.Fprintf(&b, "allowinterfaces %s\n\n", wan)
 	}
-	b.WriteString("denyinterfaces *\n\n")
 
 	if lanActive && lan != "" {
 		fmt.Fprintf(&b, "interface %s\n", lan)
@@ -154,11 +153,16 @@ func startDHCP6C(p Plan) error {
 		return err
 	}
 	cfg := renderDHCP6CConfig(p)
+	prevCfg, prevErr := os.ReadFile(dhcp6cConfigPath)
 	if err := private(dhcp6cConfigPath, []byte(cfg)); err != nil {
 		return err
 	}
 	if err := os.Chmod(dhcp6cConfigPath, 0600); err != nil {
 		return err
+	}
+	// Avoid unnecessary restarts when the config is unchanged and dhcp6c is already running.
+	if prevErr == nil && string(prevCfg) == cfg && dhcp6cActive(dhcp6cService) {
+		return nil
 	}
 	return dhcp6cDo("systemctl", "restart", dhcp6cService)
 }
@@ -734,7 +738,7 @@ func runDHCP6CHookWithEnv(getenv func(string) string, environ []string) error {
 			st.NoPDWarning = false
 		}
 
-	case "EXPIRE6", "RELEASE6", "STOP6", "STOP", "NOCARRIER", "DEPARTED", "FAIL":
+	case "EXPIRE6", "RELEASE6", "STOP6", "STOP", "STOPPED", "NOCARRIER", "DEPARTED", "FAIL":
 		if isLANEvent {
 			st.PDPrefix = ""
 			st.PDLength = 0
@@ -789,7 +793,7 @@ func runDHCP6CHookWithEnv(getenv func(string) string, environ []string) error {
 		}
 	}
 
-	shouldNotify := reason == "DELEGATED6" || reason == "EXPIRE6" || reason == "BOUND6" || reason == "STOP6" || prevPDPrefix != st.PDPrefix
+	shouldNotify := reason == "DELEGATED6" || reason == "EXPIRE6" || reason == "STOP6" || reason == "STOPPED" || prevPDPrefix != st.PDPrefix
 	if shouldNotify {
 		_ = dhcp6cDo("systemctl", "kill", "-s", "HUP", daemonService)
 	}

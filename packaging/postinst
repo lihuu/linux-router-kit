@@ -31,6 +31,9 @@ if [ "$1" = configure ]; then
    # Keep on-demand units (dns, pppoe, dhcp6c) managed by linux-router-kit.service rather than auto-enabled here.
    systemctl enable linux-router-kit-guard.service linux-router-kit.service >/dev/null 2>&1 || true
    systemctl restart linux-router-kit.service >/dev/null 2>&1 || true
+  elif systemctl is-active --quiet linux-router-kit.service; then
+   # Restart an already-running daemon on upgrade so it matches the new CLI/config schema.
+   systemctl restart linux-router-kit.service >/dev/null 2>&1 || true
   fi
  fi
 fi

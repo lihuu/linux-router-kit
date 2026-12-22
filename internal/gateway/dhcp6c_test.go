@@ -174,13 +174,15 @@ func TestRenderDHCP6CConfig(t *testing.T) {
 			"nohook resolv.conf,hostname,ntp.conf,timezone,wpa_supplicant,lookup-hostname",
 			"script /usr/lib/linux-router-kit/dhcp6c-hook",
 			"allowinterfaces eth0 eth1",
-			"denyinterfaces *",
 			"interface eth1\n  noipv6rs",
 			"interface eth0\n  ipv6rs\n  iaid 1\n  ia_na 1\n  ia_pd 1/::/60 eth1/0/64",
 		} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("missing %q in:\n%s", want, got)
 			}
+		}
+		if strings.Contains(got, "denyinterfaces") {
+			t.Fatalf("denyinterfaces must not be emitted (breaks dhcpcd 10.3.0):\n%s", got)
 		}
 	})
 
@@ -290,6 +292,18 @@ func TestStartAndStopDHCP6C(t *testing.T) {
 	}
 	if !slices.Contains(calls, "systemctl restart "+dhcp6cService) {
 		t.Fatalf("expected systemctl restart, got calls: %v", calls)
+	}
+
+	// Second call with identical config while unit is active must not restart dhcp6c.
+	origActiveFn := dhcp6cActive
+	t.Cleanup(func() { dhcp6cActive = origActiveFn })
+	dhcp6cActive = func(unit string) bool { return unitActive && unit == dhcp6cService }
+	calls = nil
+	if err := startDHCP6C(p); err != nil {
+		t.Fatalf("idempotent startDHCP6C failed: %v", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("expected no restart for unchanged config while active, got calls: %v", calls)
 	}
 
 	// Write a runtime state file, then switch to IPv6 disabled -> startDHCP6C must stop and clean up.

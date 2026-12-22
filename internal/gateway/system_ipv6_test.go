@@ -808,8 +808,9 @@ func TestVerifyIPv6StateAndLifecycleApplyEnable(t *testing.T) {
 		t.Fatalf("expected dualStatic to stop dhcp6c once, started=%d stopped=%d", startedDHCP6C, stoppedDHCP6C)
 	}
 
+	// IPv6 dhcp6c start failure must warn without aborting IPv4 enablement.
 	sysStartDHCP6C = func(Plan) error { return errors.New("dhcp6c preflight failed") }
-	if err := enableWithOpts(dualAuto, false); err == nil || !strings.Contains(err.Error(), "dhcp6c preflight failed") {
-		t.Fatalf("expected startDHCP6C error to propagate, got: %v", err)
+	if err := enableWithOpts(dualAuto, false); err != nil {
+		t.Fatalf("expected startDHCP6C error to be isolated from IPv4 enable, got: %v", err)
 	}
 }

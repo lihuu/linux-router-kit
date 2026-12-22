@@ -1281,11 +1281,12 @@ func enableWithOpts(p Plan, forcePPPoERestart bool) error {
 	}
 	if dhcp6cNeeded(p) {
 		if e := sysStartDHCP6C(p); e != nil {
-			return e
+			// IPv6 dhcp6c failures must never block IPv4 DNS, Tailscale, or DAE startup.
+			fmt.Fprintln(os.Stderr, "warning: IPv6 dhcp6c failed to start (IPv4 unaffected):", e)
 		}
 	} else {
 		if e := sysStopDHCP6C(); e != nil {
-			return e
+			fmt.Fprintln(os.Stderr, "warning: failed to stop IPv6 dhcp6c:", e)
 		}
 	}
 	if p.Config.Tailscale != nil && p.Config.Tailscale.Enabled && sysActive("tailscaled.service") {
@@ -1413,6 +1414,8 @@ func waitOriginal() error {
 	return waitOriginalFor(30 * time.Second)
 }
 
+var errDHCP6CNotActive = errors.New("DHCPv6 client service is not active")
+
 func verifyIPv6State(p Plan, fwd6 string, dhcp6cRunning bool) error {
 	wantV6 := "0"
 	if !p.LinkOnly && p.Config.LANIPv6Active() {
@@ -1426,7 +1429,7 @@ func verifyIPv6State(p Plan, fwd6 string, dhcp6cRunning bool) error {
 		return errors.New("IPv6 forwarding state mismatch")
 	}
 	if dhcp6cNeeded(p) && !dhcp6cRunning {
-		return errors.New("DHCPv6 client service is not active")
+		return errDHCP6CNotActive
 	}
 	if !dhcp6cNeeded(p) && dhcp6cRunning {
 		return errors.New("unexpected DHCPv6 client service active")
@@ -1472,7 +1475,12 @@ func (r runtime) Verify() error {
 		return errors.New("forwarding/DNS state mismatch")
 	}
 	if e = verifyIPv6State(p, sysTextFile(ipv6ForwardPath), sysActive(dhcp6cService)); e != nil {
-		return e
+		// Do not fail verification / roll back IPv4 solely because dhcp6c is down while IPv6 is enabled.
+		if errors.Is(e, errDHCP6CNotActive) {
+			fmt.Fprintln(os.Stderr, "warning:", e, "(IPv4 unaffected)")
+		} else {
+			return e
+		}
 	}
 	return p.verifyProxy(sysActive(daeService))
 }

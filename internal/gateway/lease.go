@@ -117,14 +117,30 @@ func reconcile() error {
 		if pending {
 			return nil
 		}
-		wantV6Fwd := "0"
-		if p.Config.LANIPv6Active() {
-			wantV6Fwd = "1"
-		}
-		fwd6 := sysTextFile(ipv6ForwardPath)
-		v6FwdOK := fwd6 == wantV6Fwd || (wantV6Fwd == "0" && fwd6 == "")
-		dhcp6cOK := !dhcp6cNeeded(p) || sysActive(dhcp6cService)
-		if sysTextFile(ipv4ForwardPath) == "1" && sysActive(dnsService) && v6FwdOK && dhcp6cOK {
+		if sysTextFile(ipv4ForwardPath) == "1" && sysActive(dnsService) {
+			// Isolate IPv6 faults from the IPv4 core: repair IPv6 forwarding or dhcp6c
+			// directly without calling sysQuiet() or disrupting dnsmasq/DAE/IPv4 forwarding.
+			wantV6Fwd := "0"
+			if p.Config.LANIPv6Active() {
+				wantV6Fwd = "1"
+			}
+			fwd6 := sysTextFile(ipv6ForwardPath)
+			v6FwdOK := fwd6 == wantV6Fwd || (wantV6Fwd == "0" && fwd6 == "")
+			if !v6FwdOK {
+				if err := sysDo("sysctl", "-q", "-w", "net.ipv6.conf.all.forwarding="+wantV6Fwd); err != nil {
+					fmt.Fprintln(os.Stderr, "warning: failed to reconcile IPv6 forwarding (IPv4 unaffected):", err)
+				}
+			}
+			dhcp6cRunning := sysActive(dhcp6cService)
+			if dhcp6cNeeded(p) && !dhcp6cRunning {
+				if err := sysStartDHCP6C(p); err != nil {
+					fmt.Fprintln(os.Stderr, "warning: failed to restart IPv6 dhcp6c (IPv4 unaffected):", err)
+				}
+			} else if !dhcp6cNeeded(p) && dhcp6cRunning {
+				if err := sysStopDHCP6C(); err != nil {
+					fmt.Fprintln(os.Stderr, "warning: failed to stop unexpected IPv6 dhcp6c (IPv4 unaffected):", err)
+				}
+			}
 			if sysDo("systemctl", "is-failed", "--quiet", "linux-router-kit-online.service") == nil {
 				return sysDo("systemctl", "--no-block", "start", "linux-router-kit-online.service")
 			}
