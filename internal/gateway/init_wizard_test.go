@@ -178,3 +178,27 @@ func TestInitTUITagsAndBanner(t *testing.T) {
 		t.Fatal("expected nil files not to be TTY")
 	}
 }
+
+func TestParseDAEReleaseRepoAndFlag(t *testing.T) {
+	owner, repo, err := parseDAEReleaseRepo("")
+	if err != nil || owner != "daeuniverse" || repo != "dae" {
+		t.Fatalf("expected default upstream repo, got %q/%q err=%v", owner, repo, err)
+	}
+	owner, repo, err = parseDAEReleaseRepo("lihuu/dae")
+	if err != nil || owner != "lihuu" || repo != "dae" {
+		t.Fatalf("unexpected repo parse: %q/%q err=%v", owner, repo, err)
+	}
+	for _, bad := range []string{"bad", "a/b/c", "../dae", "owner/"} {
+		if _, _, err := parseDAEReleaseRepo(bad); err == nil {
+			t.Fatalf("expected rejection for %q", bad)
+		}
+	}
+	opts, _, err := parseInitFlags([]string{"--dae-repo", "lihuu/dae", "--yes"})
+	if err != nil {
+		t.Fatalf("parseInitFlags failed: %v", err)
+	}
+	plan, err := buildInitPlanFromOpts(opts, map[string]bool{}, false)
+	if err != nil || plan.DAERepo != "lihuu/dae" {
+		t.Fatalf("unexpected DAERepo: %q err=%v", plan.DAERepo, err)
+	}
+}

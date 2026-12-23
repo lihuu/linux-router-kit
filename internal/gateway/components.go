@@ -189,7 +189,7 @@ func collectComponentStatuses(p Plan) []ComponentStatus {
 	}
 }
 
-const componentsUsage = "usage: router-kit components status [--json] | install <dae|lrk-mitm|tailscale|xray> [--from-file PATH] [--assets-dir DIR] [--version TAG] [--sub-url URL] [--node-url URL] | enable <name> | disable <name> | remove <name> [--purge]"
+const componentsUsage = "usage: router-kit components status [--json] | install <dae|lrk-mitm|tailscale|xray> [--repo OWNER/REPO] [--from-file PATH] [--assets-dir DIR] [--version TAG] [--sub-url URL] [--node-url URL] | enable <name> | disable <name> | remove <name> [--purge]"
 
 func componentsCommand(args []string, out io.Writer) error {
 	if len(args) < 2 {

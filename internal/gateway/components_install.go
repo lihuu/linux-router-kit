@@ -85,6 +85,7 @@ WantedBy=multi-user.target
 `
 
 type componentActionOpts struct {
+	Repo      string
 	FromFile  string
 	AssetsDir string
 	Version   string
@@ -97,6 +98,7 @@ func parseComponentActionFlags(args []string) (componentActionOpts, error) {
 	var opts componentActionOpts
 	f := flag.NewFlagSet("components", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
+	f.StringVar(&opts.Repo, "repo", "", "GitHub release repo OWNER/REPO for dae (default: daeuniverse/dae)")
 	f.StringVar(&opts.FromFile, "from-file", "", "install binary from local file path")
 	f.StringVar(&opts.AssetsDir, "assets-dir", "", "directory containing geoip.dat and geosite.dat")
 	f.StringVar(&opts.Version, "version", "", "optional release tag (defaults to latest)")
@@ -301,6 +303,32 @@ func removeComponent(name string, purge bool, out io.Writer) error {
 	}
 }
 
+func parseDAEReleaseRepo(raw string) (string, string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "daeuniverse", "dae", nil
+	}
+	owner, repo, ok := strings.Cut(s, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return "", "", fmt.Errorf("invalid GitHub repo %q (expected OWNER/REPO)", raw)
+	}
+	validPart := func(p string) bool {
+		if p == "." || p == ".." {
+			return false
+		}
+		for _, r := range p {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+				return false
+			}
+		}
+		return true
+	}
+	if !validPart(owner) || !validPart(repo) {
+		return "", "", fmt.Errorf("invalid GitHub repo %q (expected OWNER/REPO)", raw)
+	}
+	return owner, repo, nil
+}
+
 func installDAEComponent(opts componentActionOpts, out io.Writer) error {
 	if err := ensureSystemUser("dae"); err != nil {
 		return err
@@ -323,16 +351,20 @@ func installDAEComponent(opts componentActionOpts, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		tag, assets, err := fetchGitHubRelease("daeuniverse", "dae", opts.Version)
+		owner, repo, err := parseDAEReleaseRepo(opts.Repo)
 		if err != nil {
-			return fmt.Errorf("fetch dae release: %w (you can pass --from-file /path/to/dae offline)", err)
+			return err
+		}
+		tag, assets, err := fetchGitHubRelease(owner, repo, opts.Version)
+		if err != nil {
+			return fmt.Errorf("fetch dae release from %s/%s: %w (you can pass --from-file /path/to/dae offline)", owner, repo, err)
 		}
 		assetPrefix := fmt.Sprintf("dae-linux-%s.zip", archName)
 		zipAsset, ok := findReleaseAsset(assets, func(n string) bool { return n == assetPrefix })
 		if !ok {
-			return fmt.Errorf("dae release %s missing asset %s", tag, assetPrefix)
+			return fmt.Errorf("dae release %s/%s@%s missing asset %s", owner, repo, tag, assetPrefix)
 		}
-		fmt.Fprintf(out, "Downloading dae %s (%s)...\n", tag, zipAsset.Name)
+		fmt.Fprintf(out, "Downloading dae %s/%s %s (%s)...\n", owner, repo, tag, zipAsset.Name)
 		zipBytes, err := httpDownloadBytes(zipAsset.BrowserDownloadURL, 128<<20)
 		if err != nil {
 			return err

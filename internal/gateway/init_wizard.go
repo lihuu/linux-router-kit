@@ -23,6 +23,7 @@ type initOpts struct {
 	DAESubURL            string
 	DAENodeURL           string
 	DAEConfigPath        string
+	DAERepo              string
 	DAEFromFile          string
 	DAEAssetsDir         string
 	MITMClients          string
@@ -56,6 +57,7 @@ type initPlan struct {
 	DAESubURL       string
 	DAENodeURL      string
 	DAEImportPath   string
+	DAERepo         string
 	DAEFromFile     string
 	DAEAssetsDir    string
 
@@ -76,6 +78,7 @@ func parseInitFlags(args []string) (initOpts, bool, error) {
 	f.StringVar(&opts.DAESubURL, "dae-sub", "", "starter DAE subscription URL")
 	f.StringVar(&opts.DAENodeURL, "dae-node", "", "starter DAE single node URL")
 	f.StringVar(&opts.DAEConfigPath, "dae-config", "", "import existing local .dae config to /etc/dae/config.dae")
+	f.StringVar(&opts.DAERepo, "dae-repo", "", "GitHub release repo OWNER/REPO for dae (default: daeuniverse/dae)")
 	f.StringVar(&opts.DAEFromFile, "dae-from-file", "", "install custom dae binary from local path")
 	f.StringVar(&opts.DAEAssetsDir, "dae-assets-dir", "", "directory containing geoip.dat and geosite.dat")
 	f.StringVar(&opts.MITMClients, "mitm-clients", "", "comma-separated LAN client IPs/CIDRs for lrk-mitm")
@@ -114,7 +117,7 @@ func runInitCommand(args []string, out io.Writer) error {
 		return err
 	}
 	if help {
-		fmt.Fprintln(out, "Usage: router-kit init [--components dae,lrk-mitm,tailscale,xray] [--dae-sub URL | --dae-node URL | --dae-config FILE] [--mitm-clients IP,CIDR] [--skip-bootstrap] [--wan IFACE] [--lan IF1,IF2] [--yes] [--dry-run]")
+		fmt.Fprintln(out, "Usage: router-kit init [--components dae,lrk-mitm,tailscale,xray] [--dae-repo OWNER/REPO | --dae-from-file PATH] [--dae-sub URL | --dae-node URL | --dae-config FILE] [--mitm-clients IP,CIDR] [--skip-bootstrap] [--wan IFACE] [--lan IF1,IF2] [--yes] [--dry-run]")
 		return nil
 	}
 
@@ -161,8 +164,12 @@ func runInitCommand(args []string, out io.Writer) error {
 }
 
 func buildInitPlanFromOpts(opts initOpts, installed map[string]bool, owned bool) (initPlan, error) {
+	if _, _, err := parseDAEReleaseRepo(opts.DAERepo); err != nil {
+		return initPlan{}, err
+	}
 	plan := initPlan{
 		AlreadyOwned: owned,
+		DAERepo:      strings.TrimSpace(opts.DAERepo),
 		DAEFromFile:  opts.DAEFromFile,
 		DAEAssetsDir: opts.DAEAssetsDir,
 		MITMInitCA:   true,
@@ -524,6 +531,14 @@ func printInitPlanSummary(out io.Writer, plan initPlan) {
 	fmt.Fprintf(out, "已选组件: %s\n", strings.Join(selected, ", "))
 	if plan.SelectDAE {
 		switch {
+		case plan.DAEFromFile != "":
+			fmt.Fprintf(out, "DAE 来源: 本地文件 %s\n", plan.DAEFromFile)
+		case plan.DAERepo != "":
+			fmt.Fprintf(out, "DAE 来源: GitHub Release %s\n", plan.DAERepo)
+		default:
+			fmt.Fprintln(out, "DAE 来源: GitHub Release daeuniverse/dae（上游原版）")
+		}
+		switch {
 		case plan.DAEKeepExisting:
 			fmt.Fprintf(out, "DAE 配置: 保留现有 %s\n", customDAEFile)
 		case plan.DAEImportPath != "":
@@ -572,6 +587,7 @@ func executeInitPlan(plan initPlan, opts initOpts, out io.Writer) error {
 			}
 		}
 		if err := installComponent("dae", componentActionOpts{
+			Repo:      plan.DAERepo,
 			FromFile:  plan.DAEFromFile,
 			AssetsDir: plan.DAEAssetsDir,
 			SubURL:    plan.DAESubURL,

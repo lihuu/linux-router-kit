@@ -114,7 +114,7 @@ func promptInitTUI(out io.Writer, opts initOpts, inv router.Inventory, installed
 		huh.NewGroup(
 			huh.NewMultiSelect[string]().
 				Title("选择要安装 / 启用的可选组件").
-				Description("↑/↓ 移动  •  Space/x 勾选  •  a 全选  •  Enter 下一步  •  Ctrl+C 退出").
+				Description("↑/↓ 移动  •  Space/x 勾选  •  Ctrl+A 全选  •  Enter 下一步  •  Ctrl+C 退出").
 				Options(compOptions...).
 				Filterable(false).
 				Value(&selected),
@@ -130,12 +130,82 @@ func promptInitTUI(out io.Writer, opts initOpts, inv router.Inventory, installed
 		SelectTailscale: containsString(selected, "tailscale"),
 		SelectXray:      containsString(selected, "xray"),
 		DAEFromFile:     opts.DAEFromFile,
+		DAERepo:         strings.TrimSpace(opts.DAERepo),
 		DAEAssetsDir:    opts.DAEAssetsDir,
 		AlreadyOwned:    owned,
 	}
 
-	// Step 2: DAE initial config.
+	// Step 2: DAE binary source (when not already installed or overridden by flags) & initial config.
 	if plan.SelectDAE {
+		if !installed["dae"] && plan.DAEFromFile == "" && plan.DAERepo == "" {
+			source := "upstream"
+			err := runInitForm(huh.NewForm(huh.NewGroup(
+				huh.NewSelect[string]().
+					Title("选择 DAE 安装来源 / 版本").
+					Description("↑/↓ 选择  •  Enter 确认").
+					Options(
+						huh.NewOption("上游原版（daeuniverse/dae · 默认推荐）", "upstream"),
+						huh.NewOption("魔改版（lihuu/dae · 网关增强分支）", "fork"),
+						huh.NewOption("自定义 GitHub 仓库（owner/repo）", "custom"),
+						huh.NewOption("本地二进制文件（离线 / --from-file）", "file"),
+					).
+					Value(&source),
+			)))
+			if err != nil {
+				return initPlan{}, err
+			}
+			switch source {
+			case "upstream":
+				plan.DAERepo = "daeuniverse/dae"
+			case "fork":
+				plan.DAERepo = "lihuu/dae"
+			case "custom":
+				var repo string
+				err := runInitForm(huh.NewForm(huh.NewGroup(
+					huh.NewInput().
+						Title("请输入 GitHub 仓库（OWNER/REPO）").
+						Placeholder("owner/dae").
+						Value(&repo).
+						Validate(func(s string) error {
+							if strings.TrimSpace(s) == "" {
+								return errors.New("仓库不能为空")
+							}
+							_, _, err := parseDAEReleaseRepo(s)
+							return err
+						}),
+				)))
+				if err != nil {
+					return initPlan{}, err
+				}
+				plan.DAERepo = strings.TrimSpace(repo)
+			case "file":
+				var binPath string
+				err := runInitForm(huh.NewForm(huh.NewGroup(
+					huh.NewInput().
+						Title("请输入本地 dae 二进制文件路径").
+						Placeholder("/path/to/dae").
+						Value(&binPath).
+						Validate(func(s string) error {
+							s = strings.TrimSpace(s)
+							if s == "" {
+								return errors.New("路径不能为空")
+							}
+							st, err := os.Stat(s)
+							if err != nil {
+								return fmt.Errorf("无法读取: %v", err)
+							}
+							if st.IsDir() {
+								return errors.New("不能是目录")
+							}
+							return nil
+						}),
+				)))
+				if err != nil {
+					return initPlan{}, err
+				}
+				plan.DAEFromFile = strings.TrimSpace(binPath)
+			}
+		}
 		if filesExist(customDAEFile) && opts.DAESubURL == "" && opts.DAENodeURL == "" && opts.DAEConfigPath == "" {
 			keep := true
 			err := runInitForm(huh.NewForm(huh.NewGroup(
