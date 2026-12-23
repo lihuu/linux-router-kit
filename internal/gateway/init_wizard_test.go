@@ -156,3 +156,25 @@ func TestPromptInitInteractiveToggleAndConfigure(t *testing.T) {
 		t.Fatalf("expected detected interfaces in prompt output:\n%s", out.String())
 	}
 }
+
+func TestInitTUITagsAndBanner(t *testing.T) {
+	if got := initComponentTag(false, false); got != "未安装" {
+		t.Fatalf("unexpected tag: %q", got)
+	}
+	if got := initComponentTag(true, false); got != "已安装" {
+		t.Fatalf("unexpected tag: %q", got)
+	}
+	if got := initComponentTag(true, true); got != "运行中" {
+		t.Fatalf("unexpected tag: %q", got)
+	}
+	inv := router.Inventory{
+		Interfaces: []router.Interface{{Name: "eth0", Kind: "ether"}, {Name: "eth1", Kind: "ether"}},
+	}
+	banner := initBanner(inv, false)
+	if !strings.Contains(banner, "eth0, eth1") || !strings.Contains(banner, "初始化向导") {
+		t.Fatalf("unexpected banner:\n%s", banner)
+	}
+	if isInteractiveTTY(nil, nil) {
+		t.Fatal("expected nil files not to be TTY")
+	}
+}

@@ -121,14 +121,21 @@ func runInitCommand(args []string, out io.Writer) error {
 	curPlan, owned, _ := live()
 	statuses := collectComponentStatuses(curPlan)
 	installedMap := map[string]bool{}
+	enabledMap := map[string]bool{}
 	for _, st := range statuses {
 		installedMap[st.Name] = st.Installed
+		enabledMap[st.Name] = st.Enabled || st.Active
 	}
 	inv, _ := router.Discover(context.Background())
 
 	var plan initPlan
 	if opts.Yes || opts.ComponentsSet {
 		plan, err = buildInitPlanFromOpts(opts, installedMap, owned)
+		if err != nil {
+			return err
+		}
+	} else if isInteractiveTTY(os.Stdin, os.Stdout) {
+		plan, err = promptInitTUI(out, opts, inv, installedMap, enabledMap, owned)
 		if err != nil {
 			return err
 		}
@@ -304,10 +311,10 @@ func promptInitInteractive(in io.Reader, out io.Writer, opts initOpts, inv route
 	}
 
 	choices := []initComponentChoice{
-		{Key: "dae", Label: "dae", Description: "eBPF 透明分流与 DNS 去广告（推荐）", Selected: true, Installed: installed["dae"]},
-		{Key: "lrk-mitm", Label: "lrk-mitm", Description: "Rust MITM 去广告与 .sgmodule 改包（自动联动 DAE）", Selected: installed["lrk-mitm"], Installed: installed["lrk-mitm"]},
-		{Key: "tailscale", Label: "tailscale", Description: "Tailscale 异地组网与管理面/子网路由联动", Selected: installed["tailscale"], Installed: installed["tailscale"]},
-		{Key: "xray", Label: "xray", Description: "Xray 本地出站代理核心", Selected: installed["xray"], Installed: installed["xray"]},
+		{Key: "dae", Label: "dae", Description: "eBPF 透明分流 / DNS 去广告（推荐）", Selected: true, Installed: installed["dae"]},
+		{Key: "lrk-mitm", Label: "lrk-mitm", Description: "MITM 改写去广告（联动 DAE）", Selected: false, Installed: installed["lrk-mitm"]},
+		{Key: "tailscale", Label: "tailscale", Description: "异地组网与防火墙联动", Selected: installed["tailscale"], Installed: installed["tailscale"]},
+		{Key: "xray", Label: "xray", Description: "本地出站代理核心", Selected: installed["xray"], Installed: installed["xray"]},
 	}
 
 	for {
