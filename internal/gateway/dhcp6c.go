@@ -23,7 +23,6 @@ const dhcp6cService = "linux-router-kit-dhcp6c.service"
 
 var (
 	dhcp6cConfigPath = "/run/linux-router-kit-dhcp6c.conf"
-	dhcp6cDBDir      = "/var/lib/linux-router-kit/dhcp6c"
 	dhcp6cHookPath   = "/usr/lib/linux-router-kit/dhcp6c-hook"
 	ipv6StatePath    = "/run/linux-router-kit-ipv6-state.json"
 	dhcpcdBinary     = "/usr/sbin/dhcpcd"
@@ -141,12 +140,6 @@ func startDHCP6C(p Plan) error {
 		return stopDHCP6C()
 	}
 	if err := dhcpcdBinaryCheck(); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dhcp6cDBDir, 0700); err != nil {
-		return err
-	}
-	if err := os.Chmod(dhcp6cDBDir, 0700); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(dhcp6cConfigPath), 0755); err != nil {

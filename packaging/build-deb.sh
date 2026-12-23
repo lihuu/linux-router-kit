@@ -118,9 +118,10 @@ Priority: optional
 Architecture: amd64
 Maintainer: Linux Router Kit <maintainer@linux-router-kit.invalid>
 Depends: systemd, systemd-resolved, iproute2, netplan.io, nftables, dnsmasq-base, procps, tcpdump, iputils-ping, bind9-dnsutils, ppp, dhcpcd-base
-Description: Linux Router Kit IPv4 home router core
- Standalone Ubuntu Server 26.04 LTS IPv4 router core with Netlink telemetry,
- unified event-driven control daemon, LAN console, and optional addon hooks.
+Description: Linux Router Kit IPv4/IPv6 dual-stack home router core
+ Standalone Ubuntu Server 26.04 LTS IPv4/IPv6 dual-stack router core with
+ Netlink telemetry, unified event-driven control daemon, LAN console,
+ managed DHCPv6-PD, and optional addon hooks.
 EOF
 chmod 755 "$stage"
 dpkg-deb --root-owner-group -Zgzip -z2 --build "$stage" "$output/linux-router-kit_${version}_amd64.deb"

@@ -231,14 +231,12 @@ func TestRenderDHCP6CConfig(t *testing.T) {
 
 func TestStartAndStopDHCP6C(t *testing.T) {
 	origConf := dhcp6cConfigPath
-	origDB := dhcp6cDBDir
 	origState := ipv6StatePath
 	origBinCheck := dhcpcdBinaryCheck
 	origRun := dhcp6cRun
 	origDo := dhcp6cDo
 	t.Cleanup(func() {
 		dhcp6cConfigPath = origConf
-		dhcp6cDBDir = origDB
 		ipv6StatePath = origState
 		dhcpcdBinaryCheck = origBinCheck
 		dhcp6cRun = origRun
@@ -247,7 +245,6 @@ func TestStartAndStopDHCP6C(t *testing.T) {
 
 	tmp := t.TempDir()
 	dhcp6cConfigPath = filepath.Join(tmp, "run", "linux-router-kit-dhcp6c.conf")
-	dhcp6cDBDir = filepath.Join(tmp, "var", "lib", "linux-router-kit", "dhcp6c")
 	ipv6StatePath = filepath.Join(tmp, "run", "linux-router-kit-ipv6-state.json")
 	dhcpcdBinaryCheck = func() error { return nil }
 
@@ -281,10 +278,6 @@ func TestStartAndStopDHCP6C(t *testing.T) {
 	p := testIPv6Plan("dhcp", "auto", "slaac", nil, 60, []string{"eth1"})
 	if err := startDHCP6C(p); err != nil {
 		t.Fatalf("startDHCP6C failed: %v", err)
-	}
-	dbInfo, err := os.Stat(dhcp6cDBDir)
-	if err != nil || !dbInfo.IsDir() || dbInfo.Mode().Perm() != 0700 {
-		t.Fatalf("unexpected dbdir info: %v, err=%v", dbInfo, err)
 	}
 	confInfo, err := os.Stat(dhcp6cConfigPath)
 	if err != nil || confInfo.Mode().Perm() != 0600 {
