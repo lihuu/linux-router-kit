@@ -5,14 +5,14 @@
 [![CI](https://github.com/lihuu/linux-router-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/lihuu/linux-router-kit/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A standalone IPv4 soft-router toolkit for **Ubuntu Server 26.04 LTS (amd64)**, delivered as a single `.deb` package with a unified Go control daemon, Netlink telemetry, an embedded React + Tabler + ECharts web console, and an optional Rust MITM rewrite & ad-blocking proxy (`lrk-mitm`).
+A standalone IPv4/IPv6 dual-stack soft-router toolkit for **Ubuntu Server 26.04 LTS (amd64)**, delivered as a single `.deb` package with a unified Go control daemon, Netlink telemetry, an embedded React + Tabler + ECharts web console, and an optional Rust MITM rewrite & ad-blocking proxy (`lrk-mitm`).
 
 > [!WARNING]
 > Network takeover changes routing, firewall rules (`nftables`), DHCP/DNS, and interface bridges. Always validate in an isolated VM first and keep console access available.
 
 ## Why Linux Router Kit?
 
-- **One host, native Ubuntu**: Runs directly on standard Ubuntu Server 26.04 LTS using `systemd`, `netplan.io`, `nftables`, `dnsmasq-base`, and `ppp` — no custom firmware forks or locked-down appliances.
+- **One host, native Ubuntu**: Runs directly on standard Ubuntu Server 26.04 LTS using `systemd`, `netplan.io`, `nftables`, `dnsmasq-base`, `ppp`, and `dhcpcd-base` — no custom firmware forks or locked-down appliances.
 - **Safe by design**: Every network transition runs as a `plan -> configure -> confirm` transaction with a **120-second automatic rollback timer** and an early-boot guard (`linux-router-kit-guard.service`).
 - **Zero external runtime assets**: The management console (`web/`) is compiled into static assets and embedded inside the Go binary via `embed.FS` with strict CSP and no CDN requests.
 - **Modular extras**: Keep the core router lean, or opt into DAE transparent proxying, Tailscale, Xray, `home-dns`, and the standalone `lrk-mitm` engine.
@@ -25,7 +25,8 @@ flowchart LR
     subgraph Host
         Daemon["router-kit daemon<br/>(Go · Netlink · Conntrack)"]
         Guard["nftables (table inet lrk)<br/>+ early-boot guard"]
-        DNS["dnsmasq (DHCP / DNS)"]
+        DNS["dnsmasq (DHCP / DNS / RA)"]
+        DHCP6C["dhcpcd (IPv6-only PD)"]
         Web["Embedded Web Console<br/>(React · Tabler · ECharts)"]
         MITM["lrk-mitm (optional)<br/>Rust · QuickJS · Root CA"]
         Addons["Optional Addons<br/>DAE / Tailscale / Xray"]
@@ -33,6 +34,7 @@ flowchart LR
     Host --> LAN["LAN Bridge (br-lan)"]
     Daemon --- Guard
     Daemon --- DNS
+    Daemon --- DHCP6C
     Daemon --- Web
     Daemon --- Addons
     Addons -.-> MITM
@@ -41,24 +43,29 @@ flowchart LR
 ## Key Features
 
 ### Core Routing & Guardrails
-- **WAN Modes**: `dhcp`, `static`, and `pppoe` (`rp-pppoe.so`, isolated `0600` credential storage, automatic MSS clamping).
-- **LAN & Forwarding**: Multi-port bridge (`br-lan`), `dnsmasq` DHCP/DNS, static leases, static routes, and `nftables` port forwarding with live packet/byte counters.
+- **WAN Modes**: `dhcp`, `static`, and `pppoe` (`rp-pppoe.so`, isolated `0600` credential storage, automatic IPv4/IPv6 MSS clamping).
+- **IPv4/IPv6 Dual-Stack (Opt-In)**:
+  - Disabled by default for zero-impact IPv4 upgrades; decoupled WAN (`auto` / `static` / `disabled`) and LAN (`slaac` / `disabled` router-only + optional ULA) configuration.
+  - Managed IPv6-only `dhcpcd` (`linux-router-kit-dhcp6c.service`) for DHCPv6-PD and PPPoE IPv6CP, paired with `dnsmasq` `constructor:<lan>` SLAAC + stateless DHCPv6 (RDNSS) and graceful prefix deprecation on re-dial.
+  - Strict native stateful IPv6 firewall (no NAT66): default-drop WAN→LAN, RFC 4890 minimum ICMPv6, management ports isolated from WAN IPv6, and dynamic-prefix-resilient **IPv6 Pinhole** rules (`suffix` bitmask or `address` GUA).
+  - Fault isolation: IPv6 `dhcp6c` or upstream PD failures never roll back or disrupt the IPv4 core.
+- **LAN & Forwarding**: Multi-port bridge (`br-lan`), `dnsmasq` DHCP/DNS/RA, static leases, static routes, and `nftables` IPv4 port forwarding with live packet/byte counters.
 - **Transactional Rollback**: Explicit interface ownership checks, diff previews, and 120-second auto-rollback if new management access isn't confirmed.
 - **SSH Audit & Hardening**: `router-kit ssh audit` and `router-kit ssh harden --confirm-keys` (writes a `00-linux-router-kit.conf` drop-in that overrides cloud-init defaults).
 
 ### Telemetry & Control Daemon
-- Single `linux-router-kit.service` daemon with Netlink interface rate sampling, per-client traffic counters, and `conntrack` inspection/purging.
-- Event-driven firewall and route reconciliation on link or PPPoE state changes.
+- Single `linux-router-kit.service` daemon with Netlink interface rate sampling, per-client IPv4 traffic counters, IPv4/IPv6 routing & ARP/NDP neighbor tables, and `conntrack` inspection/purging (including IPv6 inbound conntrack purge on firewall self-heal).
+- Event-driven firewall and route reconciliation on link, PPPoE, or DHCPv6-PD state changes.
 
 ### Embedded Web Console (`web/`)
 - React 19 + TypeScript + Tabler + Apache ECharts, embedded via Go `//go:embed all:webdist`.
 - Light/dark theme, accent color presets, responsive sidebar layout, and SPA history routing.
-- Dedicated views for Overview, Traffic Monitoring, WAN/PPPoE, DHCP & Static Leases, Static Routes, Port Forwards, Security & SSH Audit, DAE, MITM, and Diagnostics.
+- Dedicated views for Overview, Traffic Monitoring, WAN/PPPoE & IPv6, DHCP & LAN IPv6 / NDP, Static Routes, Port Forwards & IPv6 Pinhole, Security & SSH Audit, DAE, MITM, and Dual-Stack Diagnostics (`ping`/`ping6`, `A`/`AAAA`, `dhcp6c` logs).
 
 ### Optional Modular Components
 - **Lifecycle CLI**: `router-kit init` interactive wizard and `router-kit components status|install|enable|disable|remove`.
-- **DAE**: Transparent proxy integration with rule/geo/subscription systemd timers (binary and geo assets supplied separately or installed via CLI).
-- **Tailscale**: On-demand WAN `udp/41641`, subnet routing, exit node forwarding, and NAT rules.
+- **DAE**: Transparent proxy integration with dual-stack LAN IPv6 support (`custom_dae`) and rule/geo/subscription systemd timers (binary and geo assets supplied separately or installed via CLI).
+- **Tailscale**: On-demand WAN `udp/41641` IPv4/IPv6 dual-stack direct traversal, subnet routing, exit node forwarding, and NAT rules.
 - **Xray / `home-dns` / `node-dns`**: Optional addon hooks for loopback proxy and split DNS (`home.arpa`).
 - **[`lrk-mitm`](tools/lrk-mitm/README.md)**: Standalone Rust HTTPS/HTTP rewrite and ad-blocking proxy with:
   - Unified HTTP/CONNECT + SOCKS5 ingress (default `127.0.0.1:8888`)
@@ -79,6 +86,7 @@ go build -o /tmp/router-kit ./cmd/router-kit
 /tmp/router-kit discover -inventory examples/inventory.synthetic.json
 /tmp/router-kit validate -config examples/static-single.json -inventory examples/inventory.synthetic.json
 /tmp/router-kit preview -config examples/dhcp-bridge.json -inventory examples/inventory.synthetic.json
+/tmp/router-kit validate -config examples/dual-stack-bridge.json -inventory examples/inventory.synthetic.json
 ```
 
 See [docs/usage/readonly-cli.md](docs/usage/readonly-cli.md) for exit codes and configuration fields.
@@ -89,10 +97,10 @@ Requires Go 1.25+, `dpkg-deb`, Node.js 20+ / `pnpm` (if rebuilding `web/`), and 
 
 ```sh
 # Build core + optional lrk-mitm
-sh packaging/build-deb.sh 0.3.9 output
+sh packaging/build-deb.sh 0.4.0 output
 
 # Skip optional lrk-mitm or reuse existing internal/gateway/webdist/
-ROUTER_KIT_SKIP_MITM=1 ROUTER_KIT_SKIP_WEB_BUILD=1 sh packaging/build-deb.sh 0.3.9 output
+ROUTER_KIT_SKIP_MITM=1 ROUTER_KIT_SKIP_WEB_BUILD=1 sh packaging/build-deb.sh 0.4.0 output
 ```
 
 Supported build variables: `ROUTER_KIT_BIN`, `ROUTER_KIT_MITM_BIN`, `ROUTER_KIT_MITM_TARGET`, `ROUTER_KIT_SKIP_MITM`, `ROUTER_KIT_SKIP_WEB_BUILD`, `ROUTER_KIT_DAE` + `ROUTER_KIT_DAE_ASSETS`, and `ROUTER_KIT_ADDONS`.
@@ -100,7 +108,7 @@ Supported build variables: `ROUTER_KIT_BIN`, `ROUTER_KIT_MITM_BIN`, `ROUTER_KIT_
 ### 3. Install & Bootstrap on Ubuntu Server 26.04 LTS
 
 ```sh
-sudo apt install ./linux-router-kit_0.3.9_amd64.deb
+sudo apt install ./linux-router-kit_0.4.0_amd64.deb
 sudo router-kit init       # Optional interactive component setup
 sudo router-kit bootstrap  # Detect WAN/LAN, preview plan, apply with 120s rollback
 ```
@@ -146,12 +154,18 @@ cargo test --manifest-path tools/lrk-mitm/Cargo.toml
 cargo clippy --manifest-path tools/lrk-mitm/Cargo.toml --all-targets -- -D warnings
 ```
 
-## Current Status & Known Limitations
+## Current Status & Phase 2 Roadmap
 
-- Verified on Ubuntu 26.04 LTS x86-64 soft-router hardware (DHCP WAN, multi-port `br-lan`, Web console, DAE, Tailscale, `lrk-mitm`, SSH hardening) and Hyper-V labs.
-- **PPPoE** has been verified against a simulated `pppoe-server` in Hyper-V; testing on a live ISP bridge-mode modem is still recommended before cutover.
-- **Fresh blank-VM end-to-end install** (`dpkg -i -> router-kit init -> bootstrap`) has unit tests and dry-run coverage; full cold-VM walkthrough is still on the checklist.
-- **IPv4-only** at this time.
+- Verified on Ubuntu 26.04 LTS x86-64 soft-router hardware (DHCP WAN, multi-port `br-lan`, Web console, DAE, Tailscale, `lrk-mitm`, SSH hardening) and Hyper-V labs (including IPv4/IPv6 dual-stack DHCPv6-PD, PPPoE IPv6CP, Pinhole rules, and lockdown/rollback checks).
+- **PPPoE & Live ISP PD**: Verified against a simulated `pppoe-server` + DHCPv6-PD upstream in Hyper-V; testing on a live ISP bridge-mode modem is still recommended before cutover.
+- **Fresh blank-VM end-to-end install** (`dpkg -i -> router-kit init -> bootstrap`) has unit tests and dry-run coverage; full cold-VM walkthrough remains on the verification checklist.
+- **Deferred to Phase 2**:
+  - Non-decrypting `tcpdump` `.pcap` capture download in the Diagnostics console
+  - MAC-aggregated per-client dual-stack IPv4/IPv6 traffic accounting charts
+  - `lrk-mitm` IPv6 interception & client allowlists
+  - Stateful DHCPv6 (IA_NA server) / IPv6 static leases, and NAT66 / NDP Proxy evaluation (when upstream provides no PD)
+  - Tailscale IPv6 subnet route advertisement & IPv6 Exit Node
+  - IPv6 listener support for the Web console (`:8443`)
 
 ## Security
 

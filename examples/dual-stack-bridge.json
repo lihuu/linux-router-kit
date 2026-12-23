@@ -1,0 +1,39 @@
+{
+  "wan": {"interface": "eth0", "mode": "dhcp"},
+  "lan": {
+    "interfaces": ["eth1", "eth2"],
+    "address_cidr": "10.77.0.1/24",
+    "dhcp_start": "10.77.0.20",
+    "dhcp_end": "10.77.0.200",
+    "management": [
+      {"protocol": "tcp", "port": 22},
+      {"protocol": "tcp", "port": 8443}
+    ]
+  },
+  "ipv6": {
+    "enabled": true,
+    "wan": {
+      "mode": "auto",
+      "request_pd": true,
+      "pd_hint_length": 60
+    },
+    "lan": {
+      "mode": "slaac",
+      "ula_enabled": false
+    }
+  },
+  "ipv6_rules": [
+    {
+      "name": "Lab HTTPS",
+      "protocol": "tcp",
+      "match_mode": "suffix",
+      "target": "::1234:5678:9abc:def0",
+      "port": 443
+    }
+  ],
+  "expected_mac": {
+    "eth0": "02:00:00:00:00:01",
+    "eth1": "02:00:00:00:00:02",
+    "eth2": "02:00:00:00:00:03"
+  }
+}

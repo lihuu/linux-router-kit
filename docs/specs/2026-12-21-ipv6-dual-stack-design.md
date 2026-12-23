@@ -1,6 +1,6 @@
 # Linux Router Kit IPv4/IPv6 双栈支持设计规格（2026-12-21）
 
-> 状态：**设计稿待审阅**（基于 [2026-12-21-ipv6-dual-stack-proposal.md](./2026-12-21-ipv6-dual-stack-proposal.md) 讨论收敛定稿，方案选型已确认：受管 `dhcpcd` IPv6-only PD + 现有 `dnsmasq` RA/无状态 DHCPv6）。
+> 状态：**一期已实现并合入（v0.4.0）**（基于 [2026-12-21-ipv6-dual-stack-proposal.md](./2026-12-21-ipv6-dual-stack-proposal.md) 讨论收敛定稿，方案选型：受管 `dhcpcd` IPv6-only PD + 现有 `dnsmasq` RA/无状态 DHCPv6；二期延后项统一归入后续版本）。
 
 ---
 
@@ -44,6 +44,7 @@
 - **`lrk-mitm` IPv6 劫持与客户端白名单**：二期同步改造。
 - **Tailscale IPv6 子网路由通告（`advertise-routes` IPv6）与 IPv6 Exit Node**：一期仅做 Tailscale 本机双栈直连打洞。
 - **双栈 Web 管理台（`:8443`）与公网 IPv6 SSH 暴露**：管理台继续稳定绑定 IPv4 LAN / Tailscale。
+- **诊断中心非解密 `.pcap` 抓包导出**：原 2026-12-17 架构规划项，已统一移至二期排期。
 
 ### 反目标（出现即视为失败）
 - 开启 IPv6 后，外网主机可未经 Pinhole 规则主动连接任意内网设备的 TCP/UDP 端口，或可经 WAN IPv6 访问路由器 `:8443`/SSH/DNS。
@@ -210,7 +211,7 @@
 
 #### 5.2.3 受管 `dhcpcd` 编排（新增 `internal/gateway/dhcp6c.go` 与 `packaging/linux-router-kit-dhcp6c.service`）
 - **运行条件**：`!p.LinkOnly && p.Config.IPv6Enabled() && p.Config.IPv6.WAN.Mode == "auto"`（即 `dhcp` 或 `pppoe` 模式）。其他情况一律 `stopDHCP6C()` 并清理运行态文件。
-- **DUID 持久化**：由 Go 确保 `/var/lib/linux-router-kit/dhcp6c.duid` 存在（权限 `0600`），通过 `dhcpcd` 的 `duid` 配置指向或软链稳定存储（具体命令行参数 `--dbdir /var/lib/linux-router-kit/dhcp6c` 隔离其全部租约与 DUID 状态，绝不污染系统 `/var/lib/dhcpcd`）。
+- **DUID 持久化**：`dhcpcd 10.3.0`（Ubuntu 26.04 `dhcpcd-base`）不支持命令行 `--dbdir` 参数，且不支持 `allowinterfaces` 与 `denyinterfaces *` 同时配置（会阻断全部接口）；实际实现采用 `dhcpcd` 默认状态目录保存 DUID/租约，并仅通过 `allowinterfaces <wanL3> [<lan>]` 限定接口边界。
 - **渲染配置 `/run/linux-router-kit-dhcp6c.conf`**（`0600` root-owned）：
   ```text
   # Managed by linux-router-kit
@@ -224,7 +225,6 @@
   nohook resolv.conf,hostname,ntp.conf,timezone,wpa_supplicant,lookup-hostname
   script /usr/lib/linux-router-kit/dhcp6c-hook
   allowinterfaces <wanL3> <lan>
-  denyinterfaces *
 
   interface <lan>
     noipv6rs
@@ -234,7 +234,7 @@
     iaid 1
     ia_na 1
     # 当 request_pd=true 且 ipv6.lan.mode != "disabled" 时输出：
-    ia_pd 1/<::>/<hintLen> <lan>/0/64
+    ia_pd 1/::/<hintLen> <lan>/0/64
   ```
   > 注：关于 `ia_na` 与部分运营商“只发 IA_PD 不发 IA_NA（IA_PD-only）”的兼容性：需在 Hyper-V 实验室同时验证两种上游（同时返回 `IA_NA + IA_PD` 以及仅返回 `IA_PD`、拒绝 `IA_NA` 时 `dhcpcd` 是否自动回退成功拿到 PD；若实测需要 `ia_pd` 独立重试或允许 `NoAddrsAvail`，在配置与单元测试中固定下来）。
 - **Systemd 单元 `packaging/linux-router-kit-dhcp6c.service`**：
@@ -247,7 +247,7 @@
   [Service]
   Type=simple
   ExecStartPre=/usr/bin/router-kit dhcp6c preflight
-  ExecStart=/usr/sbin/dhcpcd -B -6 -f /run/linux-router-kit-dhcp6c.conf --dbdir /var/lib/linux-router-kit/dhcp6c
+  ExecStart=/usr/sbin/dhcpcd -B -6 -f /run/linux-router-kit-dhcp6c.conf
   Restart=on-failure
   RestartSec=5
   ```

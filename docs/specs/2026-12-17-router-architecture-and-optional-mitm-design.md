@@ -16,7 +16,7 @@
 │   · internal/netstate（Netlink 只读采集、2s 采样、10m/24h 曲线、Conntrack）│
 │   · 事件驱动自愈（NFNLGRP_NFTABLES 63ms 恢复防火墙 + 清理 WAN 入站会话） │
 │   · 内置 :8443 TLS 1.3 LAN 管理台 + 事务防自锁回滚                      │
-│ - 诊断抓包（规划）：基于 tcpdump 的非解密 .pcap 排障抓包                │
+│ - 诊断抓包（二期规划）：基于 tcpdump 的非解密 .pcap 排障抓包            │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ 层级 2：流量增强单点（魔改 DAE，独立部署于 /usr/local，零多插件冲突）    │
 │ - 原则：全网数据面仅挂 1 个 eBPF 入口，避免多插件 TC/tcx 短路与 mark 撞位│
@@ -113,4 +113,5 @@
 | **Phase 1（Rust MITM 核心）** | 独立 Rust 仓库基于 `Hudsucker` 实现单二进制代理 + 本地 Root CA 生成/动态签发 + `gzip/br/zstd` 编解码 + 大包流式透传 + 原生 `URL Rewrite`（`reject-200`/`reject-dict`/`reject-tinygif`/`302`/正则 Body 替换） | 针对样例接口完成零 JS 的响应拦截与 Body 改写，内存 `< 25 MB`，大文件透传无 OOM |
 | **Phase 2（QuickJS 兼容桥）** | 集成 `rquickjs` + `fancy-regex`，实现 Surge/QX 最小运行时桥（`$request`、`$response.{status,headers,body,bodyBytes}`、`$done`、`$persistentStore`、`$argument`、`console.log`），加上 `100ms` 执行超时与异常直通保护 | 真实社区去广告 JS 脚本（含 ES2020 语法或字节流改写）在 Hyper-V / 本地实测跑通，脚本报错时自动回退原文 |
 | **Phase 3（规则拆解与路由集成）** | 实现 `.sgmodule` 规则导出器（自动拆分输出 DAE DNS `reject` 列表 + DAE 精确 `mitm_local` 分流规则）；在 `linux-router-kit` 侧补齐 `router-kit components install/enable/disable/remove` 与 Web UI CA 证书下载入口 | 端到端通过 DAE 透明引流验证，非目标设备与银行/视频流 100% 走原内核直连，随时一键停用恢复纯净态 |
-| **规划待评估（IPv6 双栈支持）** | 确定要支持，尚待评估方案与边界（见 [2026-12-21-ipv6-dual-stack-proposal.md](./2026-12-21-ipv6-dual-stack-proposal.md)）：WAN 接入与 PD 动态前缀、LAN SLAAC/DHCPv6、有状态 `nftables` 防火墙、DAE 防泄漏联动与实验环境验收 | 完成评估讨论并定稿独立 IPv6 设计规格后排期实施 |
+| **IPv6 双栈支持（一期 · 已完成 v0.4.0）** | 已按 [2026-12-21-ipv6-dual-stack-design.md](./2026-12-21-ipv6-dual-stack-design.md) 落地：WAN DHCP/PPPoE/Static 双栈与受管 `dhcpcd` PD、LAN SLAAC/无状态 DHCPv6、无 NAT66 有状态防火墙与动态前缀 Pinhole、DAE 底座双栈放开、双栈遥测与 Web UI、Tailscale UDP 41641 双栈直连 | 一期全部代码、单测与核心场景已落地 v0.4.0；其余扩展项与 `.pcap` 抓包导出移至二期 |
+| **二期规划（v0.5+）** | 非解密 `.pcap` 诊断抓包导出；按 MAC 聚合的客户端双栈流量图表；`lrk-mitm` IPv6 劫持与白名单；有状态 DHCPv6 / IPv6 静态租约及无 PD 场景 NAT66/NDP Proxy 评估；Tailscale IPv6 子网路由与 Exit Node；Web 管理台 IPv6 监听 | 按二期独立设计规格排期实施 |
