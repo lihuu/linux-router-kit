@@ -166,6 +166,8 @@ cargo clippy --manifest-path tools/lrk-mitm/Cargo.toml --all-targets -- -D warni
   - Stateful DHCPv6 (IA_NA server) / IPv6 static leases, and NAT66 / NDP Proxy evaluation (when upstream provides no PD)
   - Tailscale IPv6 subnet route advertisement & IPv6 Exit Node
   - IPv6 listener support for the Web console (`:8443`)
+  - Web UI management for DAE subscriptions and single nodes (masked display, `dae validate` check before atomic write & reload)
+  - AI-assisted configuration workflow (planned installable Agent Skill and guided setup flow for component init, DAE subscription/routing rules, and troubleshooting)
 
 ## Security
 

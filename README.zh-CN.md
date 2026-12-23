@@ -131,6 +131,8 @@ cargo clippy --manifest-path tools/lrk-mitm/Cargo.toml --all-targets -- -D warni
   - 有状态 DHCPv6（IA_NA 服务器）/ IPv6 静态租约，以及上游无 PD 场景下的 NAT66 / NDP Proxy 评估
   - Tailscale IPv6 子网路由通告与 IPv6 Exit Node
   - Web 管理台 `:8443` 监听 IPv6
+  - Web UI 支持 DAE 订阅与单节点管理（脱敏回显名称/状态、`dae validate` 校验后原子写入并热重载）
+  - AI 辅助配置能力（规划提供可安装的 Agent Skill 与受控引导流程，协助完成组件初始化、DAE 订阅/分流规则配置与排障）
 
 ## 安全提示
 
