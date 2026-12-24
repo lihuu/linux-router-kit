@@ -5,6 +5,7 @@ Wants=network-online.target
 ConditionPathExists=/etc/dae/update-geoip.sh
 
 [Service]
+Slice=linux-router-kit.slice
 Type=oneshot
 ExecCondition=/usr/bin/systemctl is-active --quiet linux-router-kit-dae.service
 ExecStart=/bin/bash /etc/dae/update-geoip.sh

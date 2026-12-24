@@ -2,6 +2,7 @@
 Description=Router Kit optional xray
 After=network.target
 [Service]
+Slice=linux-router-kit.slice
 DynamicUser=yes
 User=lrk-xray
 LoadCredential=config.json:/etc/linux-router-kit/addons/xray.json

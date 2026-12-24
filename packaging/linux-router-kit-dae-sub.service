@@ -6,6 +6,7 @@ ConditionPathExists=/etc/dae/update-subscriptions.sh
 ConditionPathExists=/etc/dae/subscription-sources.env
 
 [Service]
+Slice=linux-router-kit.slice
 Type=oneshot
 ExecCondition=/usr/bin/systemctl is-active --quiet linux-router-kit-dae.service
 ExecStart=/bin/bash /etc/dae/update-subscriptions.sh

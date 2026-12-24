@@ -3,6 +3,7 @@ Description=Router Kit LAN DHCP and DNS
 Requires=linux-router-kit-guard.service
 After=linux-router-kit-guard.service systemd-networkd.service
 [Service]
+Slice=linux-router-kit.slice
 Type=simple
 ExecStartPre=/usr/sbin/dnsmasq --test --conf-file=/run/linux-router-kit.conf
 ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/run/linux-router-kit.conf

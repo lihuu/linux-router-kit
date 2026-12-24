@@ -5,6 +5,7 @@ After=linux-router-kit-guard.service systemd-networkd.service
 StartLimitIntervalSec=0
 
 [Service]
+Slice=linux-router-kit.slice
 Type=simple
 ExecStartPre=/usr/bin/router-kit pppoe preflight
 ExecStart=/usr/sbin/pppd call linux-router-kit

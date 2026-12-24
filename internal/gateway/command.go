@@ -48,6 +48,8 @@ func Run(args []string, out io.Writer) error {
 		return addonCommand(args, out)
 	case "components":
 		return componentsCommand(args, out)
+	case "timers":
+		return timersCommand(args, out)
 	case "dhcp6c":
 		return dhcp6cCommand(args, out)
 	case "mitm":

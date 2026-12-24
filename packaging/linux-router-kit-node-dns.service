@@ -3,6 +3,7 @@ Description=Router Kit optional node-dns
 After=network.target linux-router-kit-xray.service
 Wants=linux-router-kit-xray.service
 [Service]
+Slice=linux-router-kit.slice
 DynamicUser=yes
 User=lrk-node-dns
 LoadCredential=config.json:/etc/linux-router-kit/addons/node-dns.json

@@ -4,6 +4,7 @@ Requires=linux-router-kit-guard.service
 After=linux-router-kit-guard.service systemd-networkd.service
 
 [Service]
+Slice=linux-router-kit.slice
 Type=simple
 ExecStartPre=/usr/bin/router-kit dhcp6c preflight
 ExecStart=/usr/sbin/dhcpcd -B -6 -f /run/linux-router-kit-dhcp6c.conf

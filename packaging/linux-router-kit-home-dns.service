@@ -2,6 +2,7 @@
 Description=Router Kit optional home-dns
 After=network.target
 [Service]
+Slice=linux-router-kit.slice
 DynamicUser=yes
 User=lrk-home-dns
 LoadCredential=config:/etc/linux-router-kit/addons/etc/dnsmasq.d/home-arpa.conf
