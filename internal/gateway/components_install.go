@@ -345,7 +345,11 @@ func installDAEComponent(opts componentActionOpts, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "Installed dae binary from %s -> %s\n", opts.FromFile, targetBin)
 	} else if resolveDAEExecutable() != "" {
-		fmt.Fprintf(out, "dae binary already installed at %s\n", resolveDAEExecutable())
+		if strings.TrimSpace(opts.Repo) != "" || strings.TrimSpace(opts.Version) != "" {
+			fmt.Fprintf(out, "dae binary already installed at %s (skipping --repo/--version; run `router-kit components remove dae` first to switch)\n", resolveDAEExecutable())
+		} else {
+			fmt.Fprintf(out, "dae binary already installed at %s\n", resolveDAEExecutable())
+		}
 	} else {
 		archName, err := daeReleaseArch(goruntime.GOARCH)
 		if err != nil {
@@ -355,13 +359,24 @@ func installDAEComponent(opts componentActionOpts, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		assetPrefix := fmt.Sprintf("dae-linux-%s.zip", archName)
 		tag, assets, err := fetchGitHubRelease(owner, repo, opts.Version)
-		if err != nil {
+		var zipAsset, dgstAsset ghReleaseAsset
+		var hasZip, hasDgst bool
+		if err == nil {
+			zipAsset, hasZip = findReleaseAsset(assets, func(n string) bool { return n == assetPrefix })
+			dgstAsset, hasDgst = findReleaseAsset(assets, func(n string) bool { return n == assetPrefix+".dgst" })
+		} else if resolvedTag, rErr := resolveGitHubReleaseTag(owner, repo, opts.Version); rErr == nil {
+			fmt.Fprintf(out, "GitHub API unavailable (%v); falling back to direct release download %s/%s@%s...\n", err, owner, repo, resolvedTag)
+			tag = resolvedTag
+			base := fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/%s", owner, repo, tag, assetPrefix)
+			zipAsset = ghReleaseAsset{Name: assetPrefix, BrowserDownloadURL: base}
+			dgstAsset = ghReleaseAsset{Name: assetPrefix + ".dgst", BrowserDownloadURL: base + ".dgst"}
+			hasZip, hasDgst = true, true
+		} else {
 			return fmt.Errorf("fetch dae release from %s/%s: %w (you can pass --from-file /path/to/dae offline)", owner, repo, err)
 		}
-		assetPrefix := fmt.Sprintf("dae-linux-%s.zip", archName)
-		zipAsset, ok := findReleaseAsset(assets, func(n string) bool { return n == assetPrefix })
-		if !ok {
+		if !hasZip {
 			return fmt.Errorf("dae release %s/%s@%s missing asset %s", owner, repo, tag, assetPrefix)
 		}
 		fmt.Fprintf(out, "Downloading dae %s/%s %s (%s)...\n", owner, repo, tag, zipAsset.Name)
@@ -369,7 +384,7 @@ func installDAEComponent(opts componentActionOpts, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if dgstAsset, ok := findReleaseAsset(assets, func(n string) bool { return n == assetPrefix+".dgst" }); ok {
+		if hasDgst {
 			if dgstRaw, err := httpDownloadBytes(dgstAsset.BrowserDownloadURL, 64<<10); err == nil {
 				if err := verifyDigestFile(zipBytes, string(dgstRaw)); err != nil {
 					return fmt.Errorf("dae checksum verification failed: %w", err)
@@ -727,6 +742,11 @@ func fetchGitHubRelease(owner, repo, tag string) (string, []ghReleaseAsset, erro
 		return "", nil, err
 	}
 	req.Header.Set("User-Agent", "linux-router-kit")
+	if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	} else if tok := strings.TrimSpace(os.Getenv("GH_TOKEN")); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -744,6 +764,48 @@ func fetchGitHubRelease(owner, repo, tag string) (string, []ghReleaseAsset, erro
 		return "", nil, err
 	}
 	return payload.TagName, payload.Assets, nil
+}
+
+func parseGitHubReleaseRedirectTag(location string) (string, error) {
+	loc := strings.TrimSpace(location)
+	const marker = "/releases/tag/"
+	_, rest, ok := strings.Cut(loc, marker)
+	if !ok || rest == "" {
+		return "", fmt.Errorf("unexpected release redirect location %q", location)
+	}
+	tag := strings.Split(strings.Split(rest, "?")[0], "#")[0]
+	tag = strings.Trim(tag, "/")
+	if tag == "" || strings.Contains(tag, "/") || tag == "." || tag == ".." {
+		return "", fmt.Errorf("invalid release tag %q in redirect", tag)
+	}
+	return tag, nil
+}
+
+func resolveGitHubReleaseTag(owner, repo, tag string) (string, error) {
+	if t := strings.TrimSpace(tag); t != "" {
+		return t, nil
+	}
+	latestURL := fmt.Sprintf("https://github.com/%s/%s/releases/latest", owner, repo)
+	req, err := http.NewRequest(http.MethodHead, latestURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "linux-router-kit")
+	client := &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return "", fmt.Errorf("GET %s returned HTTP %d", latestURL, resp.StatusCode)
+	}
+	return parseGitHubReleaseRedirectTag(resp.Header.Get("Location"))
 }
 
 func findReleaseAsset(assets []ghReleaseAsset, match func(string) bool) (ghReleaseAsset, bool) {

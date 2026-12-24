@@ -348,6 +348,26 @@ export interface DAEStatusPayload {
   logs: string;
 }
 
+export interface DAESourceEntry {
+  kind: "subscription" | "node";
+  name: string;
+  scheme: string;
+  host: string;
+  masked_url: string;
+  in_proxy_group: boolean;
+}
+
+export interface DAESourcesPayload {
+  config_path: string;
+  editable: boolean;
+  read_only_reason?: string;
+  legacy_sub_script: boolean;
+  dae_installed: boolean;
+  dae_active: boolean;
+  entries: DAESourceEntry[];
+  message?: string;
+}
+
 export interface MITMConfig {
   listen: string;
   inspect_listen: string;

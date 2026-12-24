@@ -201,4 +201,10 @@ func TestParseDAEReleaseRepoAndFlag(t *testing.T) {
 	if err != nil || plan.DAERepo != "lihuu/dae" {
 		t.Fatalf("unexpected DAERepo: %q err=%v", plan.DAERepo, err)
 	}
+	if tag, err := parseGitHubReleaseRedirectTag("https://github.com/lihuu/dae/releases/tag/v2.2.0-gateway.1"); err != nil || tag != "v2.2.0-gateway.1" {
+		t.Fatalf("unexpected redirect tag: %q err=%v", tag, err)
+	}
+	if _, err := parseGitHubReleaseRedirectTag("https://github.com/lihuu/dae/releases"); err == nil {
+		t.Fatal("expected rejection for redirect without tag")
+	}
 }

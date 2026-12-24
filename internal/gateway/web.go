@@ -546,6 +546,10 @@ type request struct {
 	DiagMode          string      `json:"diag_mode"`
 	DiagHost          string      `json:"diag_host"`
 	DAEAction         string      `json:"dae_action"`
+	DAESourceOp       string      `json:"dae_source_op"`
+	DAESourceKind     string      `json:"dae_source_kind"`
+	DAESourceName     string      `json:"dae_source_name"`
+	DAESourceURL      string      `json:"dae_source_url"`
 	TSAction          string      `json:"ts_action"`
 	AddonAction       string      `json:"addon_action"`
 	PPPoEAction       string      `json:"pppoe_action"`
@@ -1618,6 +1622,10 @@ func api(q request) (any, error) {
 		return trafficPayload()
 	case "dae_op":
 		return handleDAEOp(q)
+	case "dae_sources":
+		return daeSourcesPayload()
+	case "dae_source_op":
+		return handleDAESourceOp(q)
 	case "mitm_status":
 		return mitmStatusPayload()
 	case "mitm_op":
