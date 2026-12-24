@@ -8,9 +8,23 @@ import (
 	"linux-router-kit/internal/nettxn"
 	"linux-router-kit/internal/router"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 )
+
+var needrestartDropIn = "/etc/needrestart/conf.d/90-linux-router-kit.conf"
+
+func needrestartProtected() bool {
+	raw, err := os.ReadFile(needrestartDropIn)
+	if err != nil {
+		return false
+	}
+	s := string(raw)
+	return strings.Contains(s, "qr(^linux-router-kit)") &&
+		strings.Contains(s, "qr(^systemd-networkd)") &&
+		strings.Contains(s, "qr(^systemd-resolved)")
+}
 
 func Run(args []string, out io.Writer) error {
 	if os.Geteuid() != 0 {
@@ -82,6 +96,7 @@ func Run(args []string, out io.Writer) error {
 		}
 		result := map[string]any{"owned": owned, "plan": p, "forwarding": textFile("/proc/sys/net/ipv4/ip_forward"), "forwarding6": textFile("/proc/sys/net/ipv6/conf/all/forwarding"), "dns": active(dnsService)}
 		result["dae_active"] = active(daeService)
+		result["needrestart_protected"] = needrestartProtected()
 		result["pppoe"] = readPPPoEStatus(p)
 		result["ipv6"] = readIPv6Status(p)
 		result["ssh_audit"] = auditSSH()

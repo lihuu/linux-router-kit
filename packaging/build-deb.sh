@@ -105,6 +105,7 @@ if [ -n "${ROUTER_KIT_ADDONS:-}" ]; then
 fi
 
 install -Dm755 packaging/dhcp6c-hook "$stage/usr/lib/linux-router-kit/dhcp6c-hook"
+install -Dm644 packaging/needrestart-linux-router-kit.conf "$stage/etc/needrestart/conf.d/90-linux-router-kit.conf"
 install -Dm755 packaging/ppp-ip-up "$stage/etc/ppp/ip-up.d/90-linux-router-kit"
 install -Dm755 packaging/ppp-ip-down "$stage/etc/ppp/ip-down.d/90-linux-router-kit"
 install -Dm755 packaging/ppp-ipv6-up "$stage/etc/ppp/ipv6-up.d/90-linux-router-kit"

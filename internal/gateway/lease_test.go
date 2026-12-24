@@ -182,3 +182,29 @@ func TestReconcileIntegrityErrorsStillLockdown(t *testing.T) {
 		t.Fatalf("expected lockdown on tampered netplan: err=%v locked=%v reason=%q", err, locked, gotReason)
 	}
 }
+
+func TestNeedrestartProtected(t *testing.T) {
+	origPath := needrestartDropIn
+	t.Cleanup(func() { needrestartDropIn = origPath })
+
+	// Shipped packaging drop-in must satisfy the runtime check.
+	needrestartDropIn = filepath.Join("..", "..", "packaging", "needrestart-linux-router-kit.conf")
+	if !needrestartProtected() {
+		t.Fatal("packaging/needrestart-linux-router-kit.conf must satisfy needrestartProtected()")
+	}
+
+	tmp := t.TempDir()
+	needrestartDropIn = filepath.Join(tmp, "missing.conf")
+	if needrestartProtected() {
+		t.Fatal("missing drop-in must return false")
+	}
+
+	partial := filepath.Join(tmp, "partial.conf")
+	if err := os.WriteFile(partial, []byte("$nrconf{override_rc}{qr(^linux-router-kit)} = 0;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	needrestartDropIn = partial
+	if needrestartProtected() {
+		t.Fatal("incomplete drop-in must return false")
+	}
+}
