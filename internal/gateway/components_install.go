@@ -360,21 +360,22 @@ func installDAEComponent(opts componentActionOpts, out io.Writer) error {
 			return err
 		}
 		assetPrefix := fmt.Sprintf("dae-linux-%s.zip", archName)
-		tag, assets, err := fetchGitHubRelease(owner, repo, opts.Version)
+		var tag string
 		var zipAsset, dgstAsset ghReleaseAsset
 		var hasZip, hasDgst bool
-		if err == nil {
-			zipAsset, hasZip = findReleaseAsset(assets, func(n string) bool { return n == assetPrefix })
-			dgstAsset, hasDgst = findReleaseAsset(assets, func(n string) bool { return n == assetPrefix+".dgst" })
-		} else if resolvedTag, rErr := resolveGitHubReleaseTag(owner, repo, opts.Version); rErr == nil {
-			fmt.Fprintf(out, "GitHub API unavailable (%v); falling back to direct release download %s/%s@%s...\n", err, owner, repo, resolvedTag)
+		// Prefer quota-free direct release redirect over api.github.com (60/hr unauth limit).
+		if resolvedTag, rErr := resolveGitHubReleaseTag(owner, repo, opts.Version); rErr == nil {
 			tag = resolvedTag
 			base := fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/%s", owner, repo, tag, assetPrefix)
 			zipAsset = ghReleaseAsset{Name: assetPrefix, BrowserDownloadURL: base}
 			dgstAsset = ghReleaseAsset{Name: assetPrefix + ".dgst", BrowserDownloadURL: base + ".dgst"}
 			hasZip, hasDgst = true, true
+		} else if apiTag, assets, err := fetchGitHubRelease(owner, repo, opts.Version); err == nil {
+			tag = apiTag
+			zipAsset, hasZip = findReleaseAsset(assets, func(n string) bool { return n == assetPrefix })
+			dgstAsset, hasDgst = findReleaseAsset(assets, func(n string) bool { return n == assetPrefix+".dgst" })
 		} else {
-			return fmt.Errorf("fetch dae release from %s/%s: %w (you can pass --from-file /path/to/dae offline)", owner, repo, err)
+			return fmt.Errorf("fetch dae release from %s/%s: %v (API fallback: %w; you can pass --from-file /path/to/dae offline)", owner, repo, rErr, err)
 		}
 		if !hasZip {
 			return fmt.Errorf("dae release %s/%s@%s missing asset %s", owner, repo, tag, assetPrefix)
@@ -490,12 +491,23 @@ func installXrayComponent(opts componentActionOpts, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		tag, assets, err := fetchGitHubRelease("XTLS", "Xray-core", opts.Version)
-		if err != nil {
-			return fmt.Errorf("fetch Xray-core release: %w (pass --from-file /path/to/xray offline)", err)
-		}
 		zipName := fmt.Sprintf("Xray-linux-%s.zip", archName)
-		zipAsset, ok := findReleaseAsset(assets, func(n string) bool { return n == zipName })
+		var tag string
+		var zipAsset ghReleaseAsset
+		var ok bool
+		if resolvedTag, rErr := resolveGitHubReleaseTag("XTLS", "Xray-core", opts.Version); rErr == nil {
+			tag = resolvedTag
+			zipAsset = ghReleaseAsset{
+				Name:               zipName,
+				BrowserDownloadURL: fmt.Sprintf("https://github.com/XTLS/Xray-core/releases/download/%s/%s", tag, zipName),
+			}
+			ok = true
+		} else if apiTag, assets, err := fetchGitHubRelease("XTLS", "Xray-core", opts.Version); err == nil {
+			tag = apiTag
+			zipAsset, ok = findReleaseAsset(assets, func(n string) bool { return n == zipName })
+		} else {
+			return fmt.Errorf("fetch Xray-core release: %v (API fallback: %w; pass --from-file /path/to/xray offline)", rErr, err)
+		}
 		if !ok {
 			return fmt.Errorf("xray release %s missing asset %s", tag, zipName)
 		}
