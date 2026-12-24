@@ -52,7 +52,9 @@ func reconcile() error {
 		return failClosedLockdown("unable to stat journal.json: "+e.Error(), wanHint)
 	}
 	var lockdownReason string
+	var callbackEntered bool
 	err := store.Inspect(func(files nettxn.Snapshot, pending bool) error {
+		callbackEntered = true
 		f, ok := files[nettxn.Managed]
 		if !ok {
 			return nil
@@ -161,8 +163,11 @@ func reconcile() error {
 		if lockdownReason != "" {
 			return failClosedLockdown(lockdownReason, wanHint)
 		}
-		// Inspect-level failure (corrupt journal, stopped manual recovery, or Netplan tampering) must also lock down.
-		if hasManagedArtifacts() {
+		// Only Inspect-level failures (before callback runs: corrupt journal, stopped manual recovery,
+		// or Netplan tampering) indicate compromised journal integrity. Runtime/transient errors inside
+		// the callback (e.g. "no upstream DNS" or a child systemctl SIGHUP during needrestart) must NOT
+		// lock down and bring WAN down — leave the firewall intact and let the next event/timer recover.
+		if !callbackEntered && hasManagedArtifacts() {
 			return failClosedLockdown("journal integrity error: "+err.Error(), wanHint)
 		}
 	}
