@@ -394,6 +394,23 @@ export function DaePage({
           <span className="badge bg-azure-lt font-mono-num">
             订阅 {subCount} · 节点 {nodeCount}
           </span>
+          {daeSources.routing_mode && (
+            <span
+              className={`badge ${
+                daeSources.routing_mode === "smart_split"
+                  ? "bg-green-lt"
+                  : daeSources.routing_mode === "direct_skeleton"
+                    ? "bg-secondary-lt"
+                    : "bg-blue-lt"
+              }`}
+            >
+              {daeSources.routing_mode === "smart_split"
+                ? "智能分流"
+                : daeSources.routing_mode === "direct_skeleton"
+                  ? "纯净直连"
+                  : "自定义规则"}
+            </span>
+          )}
         </div>
         <button
           type="button"
@@ -476,7 +493,11 @@ export function DaePage({
             {!daeSources.entries?.length ? (
               <tr>
                 <td colSpan={6} className="text-secondary text-center py-4 small">
-                  {sourcesLoading ? "正在加载订阅与节点…" : "暂无已配置的订阅或节点"}
+                  {sourcesLoading
+                    ? "正在加载订阅与节点…"
+                    : daeSources.routing_mode === "direct_skeleton"
+                      ? "当前未配置订阅或节点，处于纯净直连模式（全流量直连，不影响正常上网）；添加首条订阅或节点后会自动切换为「国内直连 · 海外代理」分流。"
+                      : "暂无已配置的订阅或节点"}
                 </td>
               </tr>
             ) : (

@@ -611,4 +611,65 @@ func TestDAESourceWebAPIWiring(t *testing.T) {
 	if len(resp.Entries) != 1 || resp.Entries[0].MaskedURL != "https://api.example.com/***" {
 		t.Fatalf("unexpected add response: %+v", resp)
 	}
+	if resp.RoutingMode != "smart_split" {
+		t.Fatalf("expected auto-switch to smart_split after first source, got %q", resp.RoutingMode)
+	}
+}
+
+func TestDAESourceAutoSwitchRoutingMode(t *testing.T) {
+	directStarter, err := renderStarterDAEConfig("br-lan", "", "")
+	if err != nil {
+		t.Fatalf("renderStarterDAEConfig failed: %v", err)
+	}
+	cfgPath := setupDAESourceTestEnv(t, directStarter)
+
+	if detectDAERoutingMode(directStarter) != "direct_skeleton" {
+		t.Fatalf("expected direct_skeleton, got %q", detectDAERoutingMode(directStarter))
+	}
+
+	// 0 -> 1 auto-switches direct_skeleton to smart_split.
+	resAny, err := handleDAESourceOp(request{
+		DAESourceOp:   "add",
+		DAESourceKind: "subscription",
+		DAESourceName: "main_sub",
+		DAESourceURL:  "https://sub.example.com/feed?token=SECRET",
+	})
+	if err != nil {
+		t.Fatalf("add failed: %v", err)
+	}
+	res := resAny.(*daeSourcesResponse)
+	if res.RoutingMode != "smart_split" || !strings.Contains(res.Message, "智能分流") {
+		t.Fatalf("expected smart_split auto-switch, got mode=%q msg=%q", res.RoutingMode, res.Message)
+	}
+	rawAfterAdd, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(rawAfterAdd), "fallback: proxy") || !strings.Contains(string(rawAfterAdd), "foreign: 'udp://1.1.1.1:53'") {
+		t.Fatalf("expected smart_split dns & routing after add:\n%s", rawAfterAdd)
+	}
+
+	// 1 -> 0 auto-falls back to direct_skeleton.
+	resAny, err = handleDAESourceOp(request{
+		DAESourceOp:   "delete",
+		DAESourceKind: "subscription",
+		DAESourceName: "main_sub",
+	})
+	if err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
+	res = resAny.(*daeSourcesResponse)
+	if res.RoutingMode != "direct_skeleton" || !strings.Contains(res.Message, "纯净直连") {
+		t.Fatalf("expected direct_skeleton fallback, got mode=%q msg=%q", res.RoutingMode, res.Message)
+	}
+	rawAfterDel, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(rawAfterDel), "fallback: direct") || strings.Contains(string(rawAfterDel), "foreign:") {
+		t.Fatalf("expected direct_skeleton dns & routing after delete:\n%s", rawAfterDel)
+	}
+
+	// Custom routing block must never be overwritten.
+	customCfg := strings.Replace(directStarter, "fallback: direct", "dip(8.8.8.8) -> proxy\n  fallback: direct", 1)
+	if detectDAERoutingMode(customCfg) != "custom" {
+		t.Fatalf("expected custom mode, got %q", detectDAERoutingMode(customCfg))
+	}
+	if out, note := syncStarterRoutingAndDNS(customCfg, true); out != customCfg || note != "" {
+		t.Fatalf("expected custom config untouched, got note=%q", note)
+	}
 }

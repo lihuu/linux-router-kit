@@ -364,6 +364,7 @@ export interface DAESourcesPayload {
   legacy_sub_script: boolean;
   dae_installed: boolean;
   dae_active: boolean;
+  routing_mode?: "direct_skeleton" | "smart_split" | "custom" | string;
   entries: DAESourceEntry[];
   message?: string;
 }

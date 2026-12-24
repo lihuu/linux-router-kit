@@ -33,9 +33,53 @@ type daeSourcesResponse struct {
 	LegacySubScript bool             `json:"legacy_sub_script"`
 	DAEInstalled    bool             `json:"dae_installed"`
 	DAEActive       bool             `json:"dae_active"`
+	RoutingMode     string           `json:"routing_mode,omitempty"`
 	Entries         []daeSourceEntry `json:"entries"`
 	Message         string           `json:"message,omitempty"`
 }
+
+const (
+	daeStarterDirectDNSBlock = `dns {
+  bind: 'tcp+udp://127.0.0.1:15353'
+  upstream {
+    localdns: 'tcp+udp://127.0.0.1:5354'
+    cn: 'udp://223.5.5.5:53'
+  }
+  routing {
+    request {
+      qname(suffix: home.arpa, suffix: local) -> localdns
+      fallback: cn
+    }
+  }
+}`
+	daeStarterSmartDNSBlock = `dns {
+  bind: 'tcp+udp://127.0.0.1:15353'
+  upstream {
+    localdns: 'tcp+udp://127.0.0.1:5354'
+    cn: 'udp://223.5.5.5:53'
+    foreign: 'udp://1.1.1.1:53'
+  }
+  routing {
+    request {
+      qname(suffix: home.arpa, suffix: local) -> localdns
+      qname(geosite:cn) -> cn
+      fallback: foreign
+    }
+  }
+}`
+	daeStarterDirectRoutingBlock = `routing {
+  dip(127.0.0.1) -> direct
+  dip(geoip:private) -> direct
+  fallback: direct
+}`
+	daeStarterSmartRoutingBlock = `routing {
+  dip(127.0.0.1) -> direct
+  dip(geoip:private) -> direct
+  dip(geoip:cn) -> direct
+  domain(geosite:cn) -> direct
+  fallback: proxy
+}`
+)
 
 var (
 	daeSourceNamePattern      = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}$`)
@@ -338,11 +382,92 @@ func buildDAESourcesResponse(message string) (*daeSourcesResponse, error) {
 	}
 
 	resp.Entries = parseDAESources(string(raw))
+	resp.RoutingMode = detectDAERoutingMode(string(raw))
 	if legacy {
 		resp.Editable = false
 		resp.ReadOnlyReason = daeLegacySubScriptMsg
 	}
 	return resp, nil
+}
+
+func detectDAERoutingMode(src string) string {
+	blk := findTopDAEBlock(scanDAEBlocks(src), "routing")
+	if blk == nil {
+		return "custom"
+	}
+	inner := src[blk.openBrace+1 : blk.closeBrace]
+	hasFallbackDirect := false
+	hasFallbackProxy := false
+	hasGeoCN := false
+	hasCustomProxy := false
+	for _, raw := range strings.Split(inner, "\n") {
+		line := strings.TrimSpace(stripDAEComment(strings.TrimSuffix(raw, "\r")))
+		if line == "" {
+			continue
+		}
+		switch line {
+		case "fallback: direct":
+			hasFallbackDirect = true
+		case "fallback: proxy":
+			hasFallbackProxy = true
+		case "dip(geoip:cn) -> direct", "domain(geosite:cn) -> direct":
+			hasGeoCN = true
+		default:
+			if strings.Contains(line, "-> proxy") || strings.Contains(line, "geoip:cn") || strings.Contains(line, "geosite:cn") {
+				hasCustomProxy = true
+			}
+		}
+	}
+	switch {
+	case hasFallbackDirect && !hasGeoCN && !hasCustomProxy && !hasFallbackProxy:
+		return "direct_skeleton"
+	case hasFallbackProxy && hasGeoCN && !hasFallbackDirect:
+		return "smart_split"
+	default:
+		return "custom"
+	}
+}
+
+func daeBlockStart(src string, blk *daeBlockSpan) int {
+	if idx := strings.LastIndexByte(src[:blk.openBrace], '\n'); idx >= 0 {
+		return idx + 1
+	}
+	return 0
+}
+
+func syncStarterRoutingAndDNS(src string, hasSources bool) (string, string) {
+	mode := detectDAERoutingMode(src)
+	if hasSources && mode == "direct_skeleton" {
+		if blk := findTopDAEBlock(scanDAEBlocks(src), "dns"); blk != nil {
+			start := daeBlockStart(src, blk)
+			if strings.TrimSpace(src[start:blk.closeBrace+1]) == daeStarterDirectDNSBlock {
+				src = src[:start] + daeStarterSmartDNSBlock + src[blk.closeBrace+1:]
+			}
+		}
+		if blk := findTopDAEBlock(scanDAEBlocks(src), "routing"); blk != nil {
+			start := daeBlockStart(src, blk)
+			if strings.TrimSpace(src[start:blk.closeBrace+1]) == daeStarterDirectRoutingBlock {
+				src = src[:start] + daeStarterSmartRoutingBlock + src[blk.closeBrace+1:]
+				return src, "已自动切换为智能分流（国内直连 · 海外代理）"
+			}
+		}
+	}
+	if !hasSources && mode == "smart_split" {
+		if blk := findTopDAEBlock(scanDAEBlocks(src), "dns"); blk != nil {
+			start := daeBlockStart(src, blk)
+			if strings.TrimSpace(src[start:blk.closeBrace+1]) == daeStarterSmartDNSBlock {
+				src = src[:start] + daeStarterDirectDNSBlock + src[blk.closeBrace+1:]
+			}
+		}
+		if blk := findTopDAEBlock(scanDAEBlocks(src), "routing"); blk != nil {
+			start := daeBlockStart(src, blk)
+			if strings.TrimSpace(src[start:blk.closeBrace+1]) == daeStarterSmartRoutingBlock {
+				src = src[:start] + daeStarterDirectRoutingBlock + src[blk.closeBrace+1:]
+				return src, "已无节点，已自动回退为纯净直连模式"
+			}
+		}
+	}
+	return src, ""
 }
 
 func validateDAESourceKindAndName(kind, name string) (string, string, error) {
@@ -739,6 +864,7 @@ func handleDAESourceOp(q request) (any, error) {
 			return nil, err
 		}
 		next := upsertDAESourceInConfig(string(origBytes), kind, name, rawURL)
+		next, modeNote := syncStarterRoutingAndDNS(next, true)
 		if next == string(origBytes) {
 			return buildDAESourcesResponse("配置无变化")
 		}
@@ -746,10 +872,14 @@ func handleDAESourceOp(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if reloaded {
-			return buildDAESourcesResponse("已保存并通过校验，DAE 已完成热重载")
+		msg := "已保存并通过校验，DAE 已完成热重载"
+		if !reloaded {
+			msg = "已保存并通过校验（DAE 服务未运行，启动后生效）"
 		}
-		return buildDAESourcesResponse("已保存并通过校验（DAE 服务未运行，启动后生效）")
+		if modeNote != "" {
+			msg += "；" + modeNote
+		}
+		return buildDAESourcesResponse(msg)
 
 	case "delete":
 		kind, name, err := validateDAESourceKindAndName(q.DAESourceKind, q.DAESourceName)
@@ -760,14 +890,19 @@ func handleDAESourceOp(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		next, modeNote := syncStarterRoutingAndDNS(next, len(parseDAESources(next)) > 0)
 		reloaded, err := applyDAESourceConfig(cfgPath, origBytes, next, "")
 		if err != nil {
 			return nil, err
 		}
-		if reloaded {
-			return buildDAESourcesResponse("已删除并通过校验，DAE 已完成热重载")
+		msg := "已删除并通过校验，DAE 已完成热重载"
+		if !reloaded {
+			msg = "已删除并通过校验（DAE 服务未运行，启动后生效）"
 		}
-		return buildDAESourcesResponse("已删除并通过校验（DAE 服务未运行，启动后生效）")
+		if modeNote != "" {
+			msg += "；" + modeNote
+		}
+		return buildDAESourcesResponse(msg)
 
 	default:
 		return nil, errors.New("unsupported DAE source operation")

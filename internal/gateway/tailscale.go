@@ -66,7 +66,12 @@ func tailscaleInstalled() bool {
 }
 
 func unitEnabled(unit string) bool {
-	return do("systemctl", "is-enabled", "--quiet", unit) == nil
+	out, err := run("", "systemctl", "is-enabled", unit)
+	if err != nil {
+		return false
+	}
+	state := strings.TrimSpace(out)
+	return state == "enabled" || state == "enabled-runtime"
 }
 
 func desiredTailscalePrefs(c router.Config) (routes []string, exitNode bool) {
