@@ -42,6 +42,38 @@ const INSTALL_COMMANDS = [
   },
 ];
 
+const ROUTING_PRESETS = [
+  {
+    key: "smart",
+    label: "国内直连 · 海外代理",
+    body: [
+      "dip(127.0.0.1) -> direct",
+      "dip(geoip:private) -> direct",
+      "dip(geoip:cn) -> direct",
+      "domain(geosite:cn) -> direct",
+      "fallback: proxy",
+    ].join("\n"),
+  },
+  {
+    key: "direct",
+    label: "全局直连",
+    body: [
+      "dip(127.0.0.1) -> direct",
+      "dip(geoip:private) -> direct",
+      "fallback: direct",
+    ].join("\n"),
+  },
+  {
+    key: "proxy",
+    label: "全局代理",
+    body: [
+      "dip(127.0.0.1) -> direct",
+      "dip(geoip:private) -> direct",
+      "fallback: proxy",
+    ].join("\n"),
+  },
+];
+
 export function DaePage({
   status,
   traffic,
@@ -79,6 +111,13 @@ export function DaePage({
   const [formError, setFormError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<DAESourceEntry | null>(null);
   const [copiedCmd, setCopiedCmd] = useState("");
+
+  const [routingDraft, setRoutingDraft] = useState("");
+  const [routingDirty, setRoutingDirty] = useState(false);
+  const [routingFeedback, setRoutingFeedback] = useState<{
+    kind: "success" | "danger";
+    text: string;
+  } | null>(null);
 
   const [proxyOn, setProxyOn] = useState(Boolean(status.plan.Proxy));
   const [policyText, setPolicyText] = useState(() =>
@@ -124,6 +163,9 @@ export function DaePage({
     try {
       const s = await api<DAESourcesPayload>("dae_sources");
       setDaeSources(s);
+      if (!routingDirty && typeof s.routing_body === "string") {
+        setRoutingDraft(s.routing_body);
+      }
     } catch (err) {
       setSourcesError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -223,6 +265,9 @@ export function DaePage({
         dae_source_url: url,
       });
       setDaeSources(res);
+      if (!routingDirty && typeof res.routing_body === "string") {
+        setRoutingDraft(res.routing_body);
+      }
       setSourceUrl("");
       setSourceName("");
       setShowUrl(false);
@@ -258,6 +303,9 @@ export function DaePage({
         dae_source_name: target.name,
       });
       setDaeSources(res);
+      if (!routingDirty && typeof res.routing_body === "string") {
+        setRoutingDraft(res.routing_body);
+      }
       const msg =
         res.message ||
         `已删除${target.kind === "subscription" ? "订阅" : "节点"} ${target.name}`;
@@ -275,6 +323,195 @@ export function DaePage({
       setBusy("");
     }
   };
+
+  const handleSaveRouting = async () => {
+    setRoutingFeedback(null);
+    setBusy("save_routing");
+    onNotice("");
+    try {
+      const res = await api<DAESourcesPayload>("dae_source_op", {
+        dae_source_op: "save_routing",
+        dae_routing_body: routingDraft,
+      });
+      setDaeSources(res);
+      setRoutingDraft(res.routing_body ?? routingDraft);
+      setRoutingDirty(false);
+      const msg = res.message || "分流规则已保存并通过校验";
+      setRoutingFeedback({ kind: "success", text: msg });
+      onNotice(msg);
+      if (isCustom) {
+        loadDAE().catch(() => {});
+      }
+      onRefreshStatus().catch(() => {});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRoutingFeedback({ kind: "danger", text: msg });
+      onNotice(msg);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const routingCard =
+    daeSources &&
+    (isCustom ||
+      Boolean(daeSources.routing_editable) ||
+      Boolean(daeSources.routing_body)) ? (
+      <div className="card">
+        <div className="card-header d-flex align-items-center justify-content-between flex-wrap gap-2">
+          <div className="d-flex align-items-center gap-2 flex-wrap">
+            <h3 className="card-title m-0">分流规则（routing）</h3>
+            {daeSources.routing_mode && (
+              <span
+                className={`badge ${
+                  daeSources.routing_mode === "smart_split"
+                    ? "bg-green-lt"
+                    : daeSources.routing_mode === "direct_skeleton"
+                      ? "bg-secondary-lt"
+                      : "bg-blue-lt"
+                }`}
+              >
+                {daeSources.routing_mode === "smart_split"
+                  ? "智能分流"
+                  : daeSources.routing_mode === "direct_skeleton"
+                    ? "纯净直连"
+                    : "自定义规则"}
+              </span>
+            )}
+            {routingDirty && <span className="badge bg-yellow-lt">未保存</span>}
+          </div>
+          <button
+            type="button"
+            className="btn btn-icon btn-sm btn-outline-secondary"
+            title="从配置文件重新读取分流规则"
+            aria-label="从配置文件重新读取分流规则"
+            disabled={sourcesLoading || busy !== ""}
+            onClick={() => {
+              setRoutingDirty(false);
+              setRoutingFeedback(null);
+              loadSources();
+            }}
+          >
+            <IconRefresh size={15} />
+          </button>
+        </div>
+
+        <div className="card-body">
+          <div className="d-flex align-items-center gap-2 text-secondary small mb-3">
+            <IconLock size={14} className="flex-shrink-0" />
+            <span>
+              仅读取和编辑 <code>routing &#123; ... &#125;</code> 区块（不回传订阅/节点密钥与其它配置）；保存前经{" "}
+              <code>dae validate</code> 校验，重载失败自动回滚。
+            </span>
+          </div>
+
+          {!daeSources.routing_editable && (
+            <div
+              className={`alert ${daeSources.legacy_rules_script ? "alert-warning" : "alert-info"} py-2 px-3 small d-flex align-items-start gap-2 mb-3`}
+              role="alert"
+            >
+              {daeSources.legacy_rules_script ? (
+                <IconAlertTriangle size={16} className="flex-shrink-0 mt-1" />
+              ) : (
+                <IconInfoCircle size={16} className="flex-shrink-0 mt-1" />
+              )}
+              <div>
+                <div className="fw-semibold">
+                  {daeSources.legacy_rules_script
+                    ? "只读保护：旧版规则构建脚本托管"
+                    : "当前分流规则为只读"}
+                </div>
+                <div>
+                  {daeSources.routing_read_only_reason ||
+                    "当前环境不允许通过面板修改 routing 规则。"}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {routingFeedback && (
+            <div
+              className={`alert ${routingFeedback.kind === "success" ? "alert-success" : "alert-danger"} alert-dismissible py-2 px-3 small mb-3`}
+              role="alert"
+            >
+              <div>{routingFeedback.text}</div>
+              <button
+                type="button"
+                className="btn-close"
+                aria-label="关闭提示"
+                onClick={() => setRoutingFeedback(null)}
+              />
+            </div>
+          )}
+
+          {daeSources.routing_editable && (
+            <div className="d-flex align-items-center gap-2 flex-wrap mb-2">
+              <span className="small text-secondary">预置模板（点击填入编辑区）：</span>
+              {ROUTING_PRESETS.map((preset) => (
+                <button
+                  key={preset.key}
+                  type="button"
+                  className="btn btn-sm btn-outline-secondary"
+                  disabled={busy !== ""}
+                  onClick={() => {
+                    setRoutingDraft(preset.body);
+                    setRoutingDirty(preset.body !== (daeSources.routing_body || ""));
+                    setRoutingFeedback(null);
+                  }}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <textarea
+            className="form-control font-mono-num"
+            rows={8}
+            spellCheck={false}
+            readOnly={!daeSources.routing_editable}
+            value={routingDraft}
+            onChange={(e) => {
+              const val = e.target.value;
+              setRoutingDraft(val);
+              setRoutingDirty(val !== (daeSources.routing_body || ""));
+              if (routingFeedback) setRoutingFeedback(null);
+            }}
+            placeholder={"dip(127.0.0.1) -> direct\ndip(geoip:private) -> direct\nfallback: direct"}
+          />
+          <div className="form-hint small">
+            直接填写 <code>routing &#123; ... &#125;</code> 内部规则（不含外层花括号）；例如把最后一行改为{" "}
+            <code>fallback: proxy</code> 或 <code>fallback: direct</code>。
+          </div>
+        </div>
+
+        {daeSources.routing_editable && (
+          <div className="card-footer d-flex align-items-center justify-content-end gap-2">
+            <button
+              type="button"
+              className="btn btn-outline-secondary"
+              disabled={!routingDirty || busy !== ""}
+              onClick={() => {
+                setRoutingDraft(daeSources.routing_body || "");
+                setRoutingDirty(false);
+                setRoutingFeedback(null);
+              }}
+            >
+              还原
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy !== "" || (!routingDirty && Boolean(daeSources.routing_body))}
+              onClick={handleSaveRouting}
+            >
+              <IconCheck size={15} className="me-1" />
+              {busy === "save_routing" ? "校验保存中…" : "校验并保存规则"}
+            </button>
+          </div>
+        )}
+      </div>
+    ) : null;
 
   const subCount = daeSources?.entries?.filter((e) => e.kind === "subscription").length || 0;
   const nodeCount = daeSources?.entries?.filter((e) => e.kind === "node").length || 0;
@@ -691,6 +928,7 @@ export function DaePage({
         {ipv6AdvisoryCard && <div className="col-12">{ipv6AdvisoryCard}</div>}
         {componentGuidanceCard && <div className="col-12">{componentGuidanceCard}</div>}
         {sourcesCard && <div className="col-12">{sourcesCard}</div>}
+        {routingCard && <div className="col-12">{routingCard}</div>}
         <div className="col-12">
           <div className="card">
             <div className="card-header">
@@ -858,6 +1096,9 @@ export function DaePage({
 
       {/* Subscription & Node Management Card */}
       {sourcesCard && <div className="col-12">{sourcesCard}</div>}
+
+      {/* Routing Rules Editor Card */}
+      {routingCard && <div className="col-12">{routingCard}</div>}
 
       {/* Timers Table */}
       <div className="col-xl-7">

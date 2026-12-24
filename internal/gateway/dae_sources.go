@@ -13,8 +13,10 @@ import (
 )
 
 const (
-	daeLegacySubScriptMsg = "检测到旧版订阅脚本（subscription-sources.env），请在命令行脚本中维护以免误覆盖"
-	daeMissingConfigMsg   = "尚未生成 /etc/dae/config.dae（请先运行 sudo router-kit init）"
+	daeLegacySubScriptMsg   = "检测到旧版订阅脚本（subscription-sources.env），请在命令行脚本中维护以免误覆盖"
+	daeLegacyRulesScriptMsg = "检测到旧版规则构建脚本（apply-routing-rules.sh），请在脚本或规则源文件中维护以免误覆盖"
+	daeMissingConfigMsg     = "尚未生成 /etc/dae/config.dae（请先运行 sudo router-kit init）"
+	maxDAERoutingBodyBytes  = 64 << 10
 )
 
 type daeSourceEntry struct {
@@ -27,15 +29,19 @@ type daeSourceEntry struct {
 }
 
 type daeSourcesResponse struct {
-	ConfigPath      string           `json:"config_path"`
-	Editable        bool             `json:"editable"`
-	ReadOnlyReason  string           `json:"read_only_reason,omitempty"`
-	LegacySubScript bool             `json:"legacy_sub_script"`
-	DAEInstalled    bool             `json:"dae_installed"`
-	DAEActive       bool             `json:"dae_active"`
-	RoutingMode     string           `json:"routing_mode,omitempty"`
-	Entries         []daeSourceEntry `json:"entries"`
-	Message         string           `json:"message,omitempty"`
+	ConfigPath            string           `json:"config_path"`
+	Editable              bool             `json:"editable"`
+	ReadOnlyReason        string           `json:"read_only_reason,omitempty"`
+	LegacySubScript       bool             `json:"legacy_sub_script"`
+	LegacyRulesScript     bool             `json:"legacy_rules_script"`
+	DAEInstalled          bool             `json:"dae_installed"`
+	DAEActive             bool             `json:"dae_active"`
+	RoutingMode           string           `json:"routing_mode,omitempty"`
+	RoutingBody           string           `json:"routing_body,omitempty"`
+	RoutingEditable       bool             `json:"routing_editable"`
+	RoutingReadOnlyReason string           `json:"routing_read_only_reason,omitempty"`
+	Entries               []daeSourceEntry `json:"entries"`
+	Message               string           `json:"message,omitempty"`
 }
 
 const (
@@ -111,6 +117,9 @@ var (
 	daeSourcesIsActive    = func() bool { return active(daeService) }
 	daeSourcesLegacyCheck = func() bool {
 		return filesExist("/etc/dae/update-subscriptions.sh", "/etc/dae/subscription-sources.env")
+	}
+	daeSourcesLegacyRulesCheck = func() bool {
+		return filesExist("/etc/dae/tools/apply-routing-rules.sh", "/etc/dae/rules-src/remote-rule-sources.conf")
 	}
 	daeSourcesChown = func(path string) {
 		chownSystemGroup(path, "dae")
@@ -358,17 +367,20 @@ func daeSourcesPayload() (any, error) {
 func buildDAESourcesResponse(message string) (*daeSourcesResponse, error) {
 	cfgPath := daeSourcesConfigPath()
 	legacy := daeSourcesLegacyCheck()
+	legacyRules := daeSourcesLegacyRulesCheck()
 	installed := daeSourcesResolveBin() != ""
 	isActive := daeSourcesIsActive()
 
 	resp := &daeSourcesResponse{
-		ConfigPath:      cfgPath,
-		Editable:        true,
-		LegacySubScript: legacy,
-		DAEInstalled:    installed,
-		DAEActive:       isActive,
-		Entries:         []daeSourceEntry{},
-		Message:         message,
+		ConfigPath:        cfgPath,
+		Editable:          true,
+		LegacySubScript:   legacy,
+		LegacyRulesScript: legacyRules,
+		DAEInstalled:      installed,
+		DAEActive:         isActive,
+		RoutingEditable:   true,
+		Entries:           []daeSourceEntry{},
+		Message:           message,
 	}
 
 	raw, err := os.ReadFile(cfgPath)
@@ -376,16 +388,24 @@ func buildDAESourcesResponse(message string) (*daeSourcesResponse, error) {
 		if os.IsNotExist(err) {
 			resp.Editable = false
 			resp.ReadOnlyReason = daeMissingConfigMsg
+			resp.RoutingEditable = false
+			resp.RoutingReadOnlyReason = daeMissingConfigMsg
 			return resp, nil
 		}
 		return nil, errors.New("无法读取 DAE 配置文件")
 	}
 
-	resp.Entries = parseDAESources(string(raw))
-	resp.RoutingMode = detectDAERoutingMode(string(raw))
+	text := string(raw)
+	resp.Entries = parseDAESources(text)
+	resp.RoutingMode = detectDAERoutingMode(text)
+	resp.RoutingBody = extractDAERoutingBody(text)
 	if legacy {
 		resp.Editable = false
 		resp.ReadOnlyReason = daeLegacySubScriptMsg
+	}
+	if legacyRules {
+		resp.RoutingEditable = false
+		resp.RoutingReadOnlyReason = daeLegacyRulesScriptMsg
 	}
 	return resp, nil
 }
@@ -839,10 +859,131 @@ func applyDAESourceConfig(cfgPath string, orig []byte, candidate, rawURL string)
 	return false, nil
 }
 
-func handleDAESourceOp(q request) (any, error) {
-	if daeSourcesLegacyCheck() {
-		return nil, errors.New(daeLegacySubScriptMsg)
+func extractDAERoutingBody(src string) string {
+	blk := findTopDAEBlock(scanDAEBlocks(src), "routing")
+	if blk == nil {
+		return ""
 	}
+	inner := strings.ReplaceAll(src[blk.openBrace+1:blk.closeBrace], "\r\n", "\n")
+	lines := strings.Split(inner, "\n")
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	// Strip a uniform leading indent (e.g. 2 spaces) so the textarea reads cleanly.
+	minIndent := -1
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		n := len(lineIndent(l))
+		if minIndent == -1 || n < minIndent {
+			minIndent = n
+		}
+	}
+	if minIndent > 0 {
+		for i, l := range lines {
+			if len(l) >= minIndent && strings.TrimSpace(l[:minIndent]) == "" {
+				lines[i] = l[minIndent:]
+			}
+		}
+	}
+	return redactDAESourceSecrets(strings.Join(lines, "\n"), "")
+}
+
+func validateDAERoutingBody(raw string) (string, error) {
+	if len(raw) > maxDAERoutingBodyBytes {
+		return "", errors.New("分流规则内容过长（上限 64 KB）")
+	}
+	if strings.ContainsRune(raw, '\x00') {
+		return "", errors.New("分流规则包含非法空字符")
+	}
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	// Verify brace balance outside quotes and # comments.
+	depth := 0
+	for _, line := range lines {
+		clean := stripDAEComment(line)
+		inSingle, inDouble, escaped := false, false, false
+		for i := 0; i < len(clean); i++ {
+			ch := clean[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if (inSingle || inDouble) && ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '\'' && !inDouble {
+				inSingle = !inSingle
+				continue
+			}
+			if ch == '"' && !inSingle {
+				inDouble = !inDouble
+				continue
+			}
+			if inSingle || inDouble {
+				continue
+			}
+			if ch == '{' {
+				depth++
+			} else if ch == '}' {
+				depth--
+				if depth < 0 {
+					return "", errors.New("分流规则花括号不匹配（多余的 }）")
+				}
+			}
+		}
+		if inSingle || inDouble {
+			return "", errors.New("分流规则引号未闭合")
+		}
+	}
+	if depth != 0 {
+		return "", errors.New("分流规则花括号未闭合")
+	}
+	var formatted []string
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			formatted = append(formatted, "")
+		} else {
+			formatted = append(formatted, "  "+strings.TrimRight(l, " \t"))
+		}
+	}
+	if len(formatted) == 0 {
+		return "routing {\n}", nil
+	}
+	return "routing {\n" + strings.Join(formatted, "\n") + "\n}", nil
+}
+
+func replaceDAERoutingBlock(src, body string) (string, error) {
+	newBlock, err := validateDAERoutingBody(body)
+	if err != nil {
+		return "", err
+	}
+	if blk := findTopDAEBlock(scanDAEBlocks(src), "routing"); blk != nil {
+		start := daeBlockStart(src, blk)
+		return src[:start] + newBlock + src[blk.closeBrace+1:], nil
+	}
+	if src != "" && !strings.HasSuffix(src, "\n") {
+		src += "\n"
+	}
+	if src != "" && !strings.HasSuffix(src, "\n\n") {
+		src += "\n"
+	}
+	return src + newBlock + "\n", nil
+}
+
+func handleDAESourceOp(q request) (any, error) {
+	op := strings.TrimSpace(q.DAESourceOp)
 	cfgPath := daeSourcesConfigPath()
 	origBytes, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -852,7 +993,31 @@ func handleDAESourceOp(q request) (any, error) {
 		return nil, errors.New("无法读取 DAE 配置文件")
 	}
 
-	op := strings.TrimSpace(q.DAESourceOp)
+	if op == "save_routing" {
+		if daeSourcesLegacyRulesCheck() {
+			return nil, errors.New(daeLegacyRulesScriptMsg)
+		}
+		next, err := replaceDAERoutingBlock(string(origBytes), q.DAERoutingBody)
+		if err != nil {
+			return nil, err
+		}
+		if next == string(origBytes) {
+			return buildDAESourcesResponse("分流规则无变化")
+		}
+		reloaded, err := applyDAESourceConfig(cfgPath, origBytes, next, "")
+		if err != nil {
+			return nil, err
+		}
+		if reloaded {
+			return buildDAESourcesResponse("分流规则已保存并通过校验，DAE 已完成热重载")
+		}
+		return buildDAESourcesResponse("分流规则已保存并通过校验（DAE 服务未运行，启动后生效）")
+	}
+
+	if daeSourcesLegacyCheck() {
+		return nil, errors.New(daeLegacySubScriptMsg)
+	}
+
 	switch op {
 	case "add":
 		kind, name, err := validateDAESourceKindAndName(q.DAESourceKind, q.DAESourceName)

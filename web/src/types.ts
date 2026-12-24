@@ -362,9 +362,13 @@ export interface DAESourcesPayload {
   editable: boolean;
   read_only_reason?: string;
   legacy_sub_script: boolean;
+  legacy_rules_script?: boolean;
   dae_installed: boolean;
   dae_active: boolean;
   routing_mode?: "direct_skeleton" | "smart_split" | "custom" | string;
+  routing_body?: string;
+  routing_editable?: boolean;
+  routing_read_only_reason?: string;
   entries: DAESourceEntry[];
   message?: string;
 }

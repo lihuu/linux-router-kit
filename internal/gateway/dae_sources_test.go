@@ -673,3 +673,56 @@ func TestDAESourceAutoSwitchRoutingMode(t *testing.T) {
 		t.Fatalf("expected custom config untouched, got note=%q", note)
 	}
 }
+
+func TestDAESourceRoutingEditor(t *testing.T) {
+	directStarter, err := renderStarterDAEConfig("br-lan", "", "")
+	if err != nil {
+		t.Fatalf("renderStarterDAEConfig failed: %v", err)
+	}
+	cfgPath := setupDAESourceTestEnv(t, directStarter)
+
+	resp, err := buildDAESourcesResponse("")
+	if err != nil {
+		t.Fatalf("buildDAESourcesResponse failed: %v", err)
+	}
+	if !resp.RoutingEditable || !strings.Contains(resp.RoutingBody, "fallback: direct") {
+		t.Fatalf("unexpected routing payload: editable=%v body=%q", resp.RoutingEditable, resp.RoutingBody)
+	}
+
+	// Save custom routing rules and confirm other blocks remain untouched.
+	newBody := "dip(127.0.0.1) -> direct\ndip(geoip:private) -> direct\ndomain(suffix:example.org) -> proxy\nfallback: direct"
+	resAny, err := handleDAESourceOp(request{
+		DAESourceOp:    "save_routing",
+		DAERoutingBody: newBody,
+	})
+	if err != nil {
+		t.Fatalf("save_routing failed: %v", err)
+	}
+	res := resAny.(*daeSourcesResponse)
+	if res.RoutingMode != "custom" || !strings.Contains(res.RoutingBody, "domain(suffix:example.org) -> proxy") {
+		t.Fatalf("unexpected save_routing response: mode=%q body=%q", res.RoutingMode, res.RoutingBody)
+	}
+	raw, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(raw), "lan_interface: br-lan") || !strings.Contains(string(raw), "  domain(suffix:example.org) -> proxy") {
+		t.Fatalf("expected global preserved and routing updated:\n%s", raw)
+	}
+
+	// Reject unbalanced braces and unclosed quotes.
+	for _, bad := range []string{"dip(1.1.1.1) -> direct }", "dip(1.1.1.1 -> 'open"} {
+		if _, err := handleDAESourceOp(request{DAESourceOp: "save_routing", DAERoutingBody: bad}); err == nil {
+			t.Fatalf("expected rejection for invalid routing body %q", bad)
+		}
+	}
+
+	// Legacy rules script blocks save_routing while keeping routing readable.
+	prevRules := daeSourcesLegacyRulesCheck
+	daeSourcesLegacyRulesCheck = func() bool { return true }
+	defer func() { daeSourcesLegacyRulesCheck = prevRules }()
+	if _, err := handleDAESourceOp(request{DAESourceOp: "save_routing", DAERoutingBody: "fallback: proxy"}); err == nil {
+		t.Fatal("expected legacy rules script guard to reject save_routing")
+	}
+	roResp, err := buildDAESourcesResponse("")
+	if err != nil || roResp.RoutingEditable || !roResp.LegacyRulesScript {
+		t.Fatalf("expected read-only routing response when legacyRules=true: %+v err=%v", roResp, err)
+	}
+}
