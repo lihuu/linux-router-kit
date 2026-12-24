@@ -125,3 +125,28 @@ func TestTimersCommandListRunAndAllowlist(t *testing.T) {
 		t.Fatalf("unexpected slice unit:\n%s", sliceRaw)
 	}
 }
+
+func TestAllRuntimeUnitsUseRouterSlice(t *testing.T) {
+	if !strings.Contains(daeServiceUnitContent, "Slice=linux-router-kit.slice") {
+		t.Fatal("embedded daeServiceUnitContent missing Slice=linux-router-kit.slice")
+	}
+	if !strings.Contains(xrayServiceUnitContent, "Slice=linux-router-kit.slice") {
+		t.Fatal("embedded xrayServiceUnitContent missing Slice=linux-router-kit.slice")
+	}
+	matches, err := filepath.Glob(filepath.Join("..", "..", "packaging", "linux-router-kit*.service"))
+	if err != nil || len(matches) == 0 {
+		t.Fatalf("failed to list packaging service units: %v (count=%d)", err, len(matches))
+	}
+	for _, path := range matches {
+		if filepath.Base(path) == "linux-router-kit-guard.service" {
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "Slice=linux-router-kit.slice") {
+			t.Fatalf("%s missing Slice=linux-router-kit.slice", path)
+		}
+	}
+}
