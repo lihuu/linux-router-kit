@@ -357,6 +357,12 @@ export interface DAESourceEntry {
   in_proxy_group: boolean;
 }
 
+export interface DAERulesProfile {
+  rules: string[];
+  rule_sets: string[];
+  fallback: string;
+}
+
 export interface DAESourcesPayload {
   config_path: string;
   editable: boolean;
@@ -369,6 +375,8 @@ export interface DAESourcesPayload {
   routing_body?: string;
   routing_editable?: boolean;
   routing_read_only_reason?: string;
+  rules_profile?: DAERulesProfile;
+  rules_profile_path?: string;
   entries: DAESourceEntry[];
   message?: string;
 }

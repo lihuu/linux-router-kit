@@ -550,7 +550,8 @@ type request struct {
 	DAESourceKind     string      `json:"dae_source_kind"`
 	DAESourceName     string      `json:"dae_source_name"`
 	DAESourceURL      string      `json:"dae_source_url"`
-	DAERoutingBody    string      `json:"dae_routing_body"`
+	DAERoutingBody    string           `json:"dae_routing_body"`
+	DAERulesProfile   *DAERulesProfile `json:"dae_rules_profile,omitempty"`
 	TSAction          string      `json:"ts_action"`
 	AddonAction       string      `json:"addon_action"`
 	PPPoEAction       string      `json:"pppoe_action"`

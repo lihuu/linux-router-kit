@@ -40,6 +40,8 @@ type daeSourcesResponse struct {
 	RoutingBody           string           `json:"routing_body,omitempty"`
 	RoutingEditable       bool             `json:"routing_editable"`
 	RoutingReadOnlyReason string           `json:"routing_read_only_reason,omitempty"`
+	RulesProfile          *DAERulesProfile `json:"rules_profile,omitempty"`
+	RulesProfilePath      string           `json:"rules_profile_path,omitempty"`
 	Entries               []daeSourceEntry `json:"entries"`
 	Message               string           `json:"message,omitempty"`
 }
@@ -399,6 +401,12 @@ func buildDAESourcesResponse(message string) (*daeSourcesResponse, error) {
 	resp.Entries = parseDAESources(text)
 	resp.RoutingMode = detectDAERoutingMode(text)
 	resp.RoutingBody = extractDAERoutingBody(text)
+	resp.RulesProfilePath = daeRulesJSONPath
+	if prof, ok := loadDAERulesProfile(); ok {
+		resp.RulesProfile = prof
+	} else {
+		resp.RulesProfile = deriveDAERulesProfileFromRoutingBody(resp.RoutingBody)
+	}
 	if legacy {
 		resp.Editable = false
 		resp.ReadOnlyReason = daeLegacySubScriptMsg
@@ -1012,6 +1020,60 @@ func handleDAESourceOp(q request) (any, error) {
 			return buildDAESourcesResponse("分流规则已保存并通过校验，DAE 已完成热重载")
 		}
 		return buildDAESourcesResponse("分流规则已保存并通过校验（DAE 服务未运行，启动后生效）")
+	}
+
+	if op == "save_rules_profile" {
+		if daeSourcesLegacyRulesCheck() {
+			return nil, errors.New(daeLegacyRulesScriptMsg)
+		}
+		if q.DAERulesProfile == nil {
+			return nil, errors.New("缺少规则配置 dae_rules_profile")
+		}
+		norm, err := normalizeDAERulesProfile(*q.DAERulesProfile)
+		if err != nil {
+			return nil, err
+		}
+		fetched := map[string]string{}
+		var fetchWarns []string
+		for _, rs := range norm.RuleSets {
+			u, _, perr := parseDAERuleSetLine(rs)
+			if perr != nil || u == "" {
+				continue
+			}
+			body, ferr := daeRuleSetFetcherFn(u)
+			if ferr != nil {
+				_, _, masked := maskDAESourceURL(u)
+				fetchWarns = append(fetchWarns, fmt.Sprintf("拉取规则集失败（%s）: %s", masked, redactDAESourceSecrets(ferr.Error(), u)))
+				continue
+			}
+			fetched[u] = body
+		}
+		compiledBody, ruleCount, compileWarns, err := compileDAERulesProfile(norm, fetched)
+		if err != nil {
+			return nil, err
+		}
+		next, err := replaceDAERoutingBlock(string(origBytes), compiledBody)
+		if err != nil {
+			return nil, err
+		}
+		reloaded, err := applyDAESourceConfig(cfgPath, origBytes, next, "")
+		if err != nil {
+			return nil, err
+		}
+		if err := saveDAERulesProfileFile(norm); err != nil {
+			return nil, fmt.Errorf("DAE 已生效，但写入 %s 失败: %v", daeRulesJSONPath, err)
+		}
+		msg := fmt.Sprintf("已编译保存 %d 条规则并通过校验", ruleCount)
+		if reloaded {
+			msg += "，DAE 已完成热重载"
+		} else {
+			msg += "（DAE 服务未运行，启动后生效）"
+		}
+		allWarns := append(fetchWarns, compileWarns...)
+		if len(allWarns) > 0 {
+			msg += "；提示：" + strings.Join(allWarns, "；")
+		}
+		return buildDAESourcesResponse(msg)
 	}
 
 	if daeSourcesLegacyCheck() {

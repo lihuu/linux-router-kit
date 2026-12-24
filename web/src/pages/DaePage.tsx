@@ -21,6 +21,7 @@ import { DaeDailyChart } from "../components/DaeDailyChart";
 import { api } from "../api/client";
 import { copyText } from "../lib/format";
 import type {
+  DAERulesProfile,
   DAESourceEntry,
   DAESourcesPayload,
   DAEStatusPayload,
@@ -42,7 +43,12 @@ const INSTALL_COMMANDS = [
   },
 ];
 
-const ROUTING_PRESETS = [
+const ROUTING_PRESETS: Array<{
+  key: string;
+  label: string;
+  body: string;
+  profile: DAERulesProfile;
+}> = [
   {
     key: "smart",
     label: "国内直连 · 海外代理",
@@ -53,6 +59,16 @@ const ROUTING_PRESETS = [
       "domain(geosite:cn) -> direct",
       "fallback: proxy",
     ].join("\n"),
+    profile: {
+      rules: [
+        "IP-CIDR,127.0.0.1,direct",
+        "GEOIP,private,direct",
+        "GEOIP,cn,direct",
+        "GEOSITE,cn,direct",
+      ],
+      rule_sets: [],
+      fallback: "proxy",
+    },
   },
   {
     key: "direct",
@@ -62,6 +78,11 @@ const ROUTING_PRESETS = [
       "dip(geoip:private) -> direct",
       "fallback: direct",
     ].join("\n"),
+    profile: {
+      rules: ["IP-CIDR,127.0.0.1,direct", "GEOIP,private,direct"],
+      rule_sets: [],
+      fallback: "direct",
+    },
   },
   {
     key: "proxy",
@@ -71,8 +92,31 @@ const ROUTING_PRESETS = [
       "dip(geoip:private) -> direct",
       "fallback: proxy",
     ].join("\n"),
+    profile: {
+      rules: ["IP-CIDR,127.0.0.1,direct", "GEOIP,private,direct"],
+      rule_sets: [],
+      fallback: "proxy",
+    },
   },
 ];
+
+function splitLastComma(line: string): [string, string] {
+  if (line.includes("->")) {
+    const idx = line.lastIndexOf("->");
+    return [line.slice(0, idx).trim(), line.slice(idx + 2).trim()];
+  }
+  const idx = line.lastIndexOf(",");
+  if (idx <= 0) return [line, "proxy"];
+  return [line.slice(0, idx), line.slice(idx + 1)];
+}
+
+function cloneProfile(p?: DAERulesProfile | null): DAERulesProfile {
+  return {
+    rules: [...(p?.rules || [])],
+    rule_sets: [...(p?.rule_sets || [])],
+    fallback: p?.fallback || "direct",
+  };
+}
 
 export function DaePage({
   status,
@@ -112,8 +156,15 @@ export function DaePage({
   const [deleteTarget, setDeleteTarget] = useState<DAESourceEntry | null>(null);
   const [copiedCmd, setCopiedCmd] = useState("");
 
+  const [routingModeTab, setRoutingModeTab] = useState<"json" | "raw">("json");
   const [routingDraft, setRoutingDraft] = useState("");
   const [routingDirty, setRoutingDirty] = useState(false);
+  const [profileDraft, setProfileDraft] = useState<DAERulesProfile>({
+    rules: [],
+    rule_sets: [],
+    fallback: "direct",
+  });
+  const [profileDirty, setProfileDirty] = useState(false);
   const [routingFeedback, setRoutingFeedback] = useState<{
     kind: "success" | "danger";
     text: string;
@@ -165,6 +216,9 @@ export function DaePage({
       setDaeSources(s);
       if (!routingDirty && typeof s.routing_body === "string") {
         setRoutingDraft(s.routing_body);
+      }
+      if (!profileDirty && s.rules_profile) {
+        setProfileDraft(cloneProfile(s.rules_profile));
       }
     } catch (err) {
       setSourcesError(err instanceof Error ? err.message : String(err));
@@ -335,8 +389,45 @@ export function DaePage({
       });
       setDaeSources(res);
       setRoutingDraft(res.routing_body ?? routingDraft);
+      if (res.rules_profile) setProfileDraft(cloneProfile(res.rules_profile));
       setRoutingDirty(false);
+      setProfileDirty(false);
       const msg = res.message || "分流规则已保存并通过校验";
+      setRoutingFeedback({ kind: "success", text: msg });
+      onNotice(msg);
+      if (isCustom) {
+        loadDAE().catch(() => {});
+      }
+      onRefreshStatus().catch(() => {});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRoutingFeedback({ kind: "danger", text: msg });
+      onNotice(msg);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleSaveProfile = async () => {
+    setRoutingFeedback(null);
+    setBusy("save_rules_profile");
+    onNotice("");
+    try {
+      const payload: DAERulesProfile = {
+        rules: profileDraft.rules.map((r) => r.trim()).filter(Boolean),
+        rule_sets: profileDraft.rule_sets.map((r) => r.trim()).filter(Boolean),
+        fallback: profileDraft.fallback.trim() || "direct",
+      };
+      const res = await api<DAESourcesPayload>("dae_source_op", {
+        dae_source_op: "save_rules_profile",
+        dae_rules_profile: payload,
+      });
+      setDaeSources(res);
+      if (res.rules_profile) setProfileDraft(cloneProfile(res.rules_profile));
+      if (typeof res.routing_body === "string") setRoutingDraft(res.routing_body);
+      setProfileDirty(false);
+      setRoutingDirty(false);
+      const msg = res.message || "已编译保存并通过校验";
       setRoutingFeedback({ kind: "success", text: msg });
       onNotice(msg);
       if (isCustom) {
@@ -378,30 +469,56 @@ export function DaePage({
                     : "自定义规则"}
               </span>
             )}
-            {routingDirty && <span className="badge bg-yellow-lt">未保存</span>}
+            {(routingDirty || profileDirty) && <span className="badge bg-yellow-lt">未保存</span>}
           </div>
-          <button
-            type="button"
-            className="btn btn-icon btn-sm btn-outline-secondary"
-            title="从配置文件重新读取分流规则"
-            aria-label="从配置文件重新读取分流规则"
-            disabled={sourcesLoading || busy !== ""}
-            onClick={() => {
-              setRoutingDirty(false);
-              setRoutingFeedback(null);
-              loadSources();
-            }}
-          >
-            <IconRefresh size={15} />
-          </button>
+          <div className="d-flex align-items-center gap-2">
+            <div className="btn-group btn-group-sm" role="group" aria-label="规则编辑模式">
+              <button
+                type="button"
+                className={`btn ${routingModeTab === "json" ? "btn-primary" : "btn-outline-secondary"}`}
+                onClick={() => setRoutingModeTab("json")}
+              >
+                简洁规则（JSON）
+              </button>
+              <button
+                type="button"
+                className={`btn ${routingModeTab === "raw" ? "btn-primary" : "btn-outline-secondary"}`}
+                onClick={() => setRoutingModeTab("raw")}
+              >
+                原生文本
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn btn-icon btn-sm btn-outline-secondary"
+              title="从配置文件重新读取分流规则"
+              aria-label="从配置文件重新读取分流规则"
+              disabled={sourcesLoading || busy !== ""}
+              onClick={() => {
+                setRoutingDirty(false);
+                setProfileDirty(false);
+                setRoutingFeedback(null);
+                loadSources();
+              }}
+            >
+              <IconRefresh size={15} />
+            </button>
+          </div>
         </div>
 
         <div className="card-body">
           <div className="d-flex align-items-center gap-2 text-secondary small mb-3">
             <IconLock size={14} className="flex-shrink-0" />
             <span>
-              仅读取和编辑 <code>routing &#123; ... &#125;</code> 区块（不回传订阅/节点密钥与其它配置）；保存前经{" "}
-              <code>dae validate</code> 校验，重载失败自动回滚。
+              {routingModeTab === "json" ? (
+                <>
+                  扁平 JSON 存储于 <code>{daeSources.rules_profile_path || "/etc/linux-router-kit/dae-rules.json"}</code>（规则与规则集均按最后一个逗号拆分出口），保存时编译为 <code>routing &#123; ... &#125;</code> 并经 <code>dae validate</code> 校验，失败自动回滚。
+                </>
+              ) : (
+                <>
+                  仅读取和编辑 <code>routing &#123; ... &#125;</code> 区块（不回传订阅/节点密钥与其它配置）；保存前经 <code>dae validate</code> 校验，重载失败自动回滚。
+                </>
+              )}
             </span>
           </div>
 
@@ -445,7 +562,7 @@ export function DaePage({
           )}
 
           {daeSources.routing_editable && (
-            <div className="d-flex align-items-center gap-2 flex-wrap mb-2">
+            <div className="d-flex align-items-center gap-2 flex-wrap mb-3">
               <span className="small text-secondary">预置模板（点击填入编辑区）：</span>
               {ROUTING_PRESETS.map((preset) => (
                 <button
@@ -454,8 +571,13 @@ export function DaePage({
                   className="btn btn-sm btn-outline-secondary"
                   disabled={busy !== ""}
                   onClick={() => {
-                    setRoutingDraft(preset.body);
-                    setRoutingDirty(preset.body !== (daeSources.routing_body || ""));
+                    if (routingModeTab === "json") {
+                      setProfileDraft(cloneProfile(preset.profile));
+                      setProfileDirty(true);
+                    } else {
+                      setRoutingDraft(preset.body);
+                      setRoutingDirty(preset.body !== (daeSources.routing_body || ""));
+                    }
                     setRoutingFeedback(null);
                   }}
                 >
@@ -465,24 +587,247 @@ export function DaePage({
             </div>
           )}
 
-          <textarea
-            className="form-control font-mono-num"
-            rows={8}
-            spellCheck={false}
-            readOnly={!daeSources.routing_editable}
-            value={routingDraft}
-            onChange={(e) => {
-              const val = e.target.value;
-              setRoutingDraft(val);
-              setRoutingDirty(val !== (daeSources.routing_body || ""));
-              if (routingFeedback) setRoutingFeedback(null);
-            }}
-            placeholder={"dip(127.0.0.1) -> direct\ndip(geoip:private) -> direct\nfallback: direct"}
-          />
-          <div className="form-hint small">
-            直接填写 <code>routing &#123; ... &#125;</code> 内部规则（不含外层花括号）；例如把最后一行改为{" "}
-            <code>fallback: proxy</code> 或 <code>fallback: direct</code>。
-          </div>
+          {routingModeTab === "json" ? (
+            <div className="d-flex flex-column gap-3">
+              <datalist id="lrk-dae-outbound-hints">
+                <option value="direct" />
+                <option value="proxy" />
+              </datalist>
+
+              <div>
+                <div className="d-flex align-items-center justify-content-between mb-2">
+                  <span className="fw-semibold small">
+                    普通规则（<code>rules</code>，一行一条：<code>规则,出口</code>）
+                  </span>
+                  {daeSources.routing_editable && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline-primary"
+                      disabled={busy !== ""}
+                      onClick={() => {
+                        setProfileDraft((p) => ({
+                          ...p,
+                          rules: [...p.rules, "DOMAIN-SUFFIX,,proxy"],
+                        }));
+                        setProfileDirty(true);
+                      }}
+                    >
+                      <IconPlus size={14} className="me-1" />
+                      添加规则
+                    </button>
+                  )}
+                </div>
+                {!profileDraft.rules.length ? (
+                  <div className="text-secondary small border rounded p-3 text-center">
+                    暂无普通规则
+                  </div>
+                ) : (
+                  <div className="d-flex flex-column gap-2">
+                    {profileDraft.rules.map((line, idx) => {
+                      const [expr, outbound] = splitLastComma(line);
+                      return (
+                        <div key={`r-${idx}`} className="row g-2 align-items-center">
+                          <div className="col">
+                            <input
+                              type="text"
+                              className="form-control form-control-sm font-mono-num"
+                              readOnly={!daeSources.routing_editable}
+                              value={expr}
+                              placeholder="DOMAIN-SUFFIX,openai.com 或 GEOSITE,cn"
+                              onChange={(e) => {
+                                const next = `${e.target.value},${outbound}`;
+                                setProfileDraft((p) => {
+                                  const rules = [...p.rules];
+                                  rules[idx] = next;
+                                  return { ...p, rules };
+                                });
+                                setProfileDirty(true);
+                              }}
+                            />
+                          </div>
+                          <div className="col-sm-3 col-4">
+                            <input
+                              type="text"
+                              list="lrk-dae-outbound-hints"
+                              className="form-control form-control-sm font-mono-num"
+                              readOnly={!daeSources.routing_editable}
+                              value={outbound}
+                              placeholder="proxy / direct"
+                              onChange={(e) => {
+                                const next = `${expr},${e.target.value}`;
+                                setProfileDraft((p) => {
+                                  const rules = [...p.rules];
+                                  rules[idx] = next;
+                                  return { ...p, rules };
+                                });
+                                setProfileDirty(true);
+                              }}
+                            />
+                          </div>
+                          {daeSources.routing_editable && (
+                            <div className="col-auto">
+                              <button
+                                type="button"
+                                className="btn btn-icon btn-sm btn-outline-danger"
+                                aria-label="删除规则"
+                                onClick={() => {
+                                  setProfileDraft((p) => ({
+                                    ...p,
+                                    rules: p.rules.filter((_, i) => i !== idx),
+                                  }));
+                                  setProfileDirty(true);
+                                }}
+                              >
+                                <IconTrash size={14} />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="d-flex align-items-center justify-content-between mb-2">
+                  <span className="fw-semibold small">
+                    规则集（<code>rule_sets</code>，一行一条：<code>https://...,出口</code>）
+                  </span>
+                  {daeSources.routing_editable && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline-primary"
+                      disabled={busy !== ""}
+                      onClick={() => {
+                        setProfileDraft((p) => ({
+                          ...p,
+                          rule_sets: [...p.rule_sets, "https://,proxy"],
+                        }));
+                        setProfileDirty(true);
+                      }}
+                    >
+                      <IconPlus size={14} className="me-1" />
+                      添加规则集
+                    </button>
+                  )}
+                </div>
+                {!profileDraft.rule_sets.length ? (
+                  <div className="text-secondary small border rounded p-3 text-center">
+                    暂无远程规则集
+                  </div>
+                ) : (
+                  <div className="d-flex flex-column gap-2">
+                    {profileDraft.rule_sets.map((line, idx) => {
+                      const [urlPart, outbound] = splitLastComma(line);
+                      return (
+                        <div key={`rs-${idx}`} className="row g-2 align-items-center">
+                          <div className="col">
+                            <input
+                              type="text"
+                              className="form-control form-control-sm font-mono-num"
+                              readOnly={!daeSources.routing_editable}
+                              value={urlPart}
+                              placeholder="https://example.com/openai.list"
+                              onChange={(e) => {
+                                const next = `${e.target.value},${outbound}`;
+                                setProfileDraft((p) => {
+                                  const rule_sets = [...p.rule_sets];
+                                  rule_sets[idx] = next;
+                                  return { ...p, rule_sets };
+                                });
+                                setProfileDirty(true);
+                              }}
+                            />
+                          </div>
+                          <div className="col-sm-3 col-4">
+                            <input
+                              type="text"
+                              list="lrk-dae-outbound-hints"
+                              className="form-control form-control-sm font-mono-num"
+                              readOnly={!daeSources.routing_editable}
+                              value={outbound}
+                              placeholder="proxy / direct"
+                              onChange={(e) => {
+                                const next = `${urlPart},${e.target.value}`;
+                                setProfileDraft((p) => {
+                                  const rule_sets = [...p.rule_sets];
+                                  rule_sets[idx] = next;
+                                  return { ...p, rule_sets };
+                                });
+                                setProfileDirty(true);
+                              }}
+                            />
+                          </div>
+                          {daeSources.routing_editable && (
+                            <div className="col-auto">
+                              <button
+                                type="button"
+                                className="btn btn-icon btn-sm btn-outline-danger"
+                                aria-label="删除规则集"
+                                onClick={() => {
+                                  setProfileDraft((p) => ({
+                                    ...p,
+                                    rule_sets: p.rule_sets.filter((_, i) => i !== idx),
+                                  }));
+                                  setProfileDirty(true);
+                                }}
+                              >
+                                <IconTrash size={14} />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="row g-2 align-items-center">
+                <div className="col-auto">
+                  <label className="col-form-label col-form-label-sm fw-semibold">
+                    默认出口（<code>fallback</code>）
+                  </label>
+                </div>
+                <div className="col-sm-4 col-6">
+                  <input
+                    type="text"
+                    list="lrk-dae-outbound-hints"
+                    className="form-control form-control-sm font-mono-num"
+                    readOnly={!daeSources.routing_editable}
+                    value={profileDraft.fallback}
+                    placeholder="direct / proxy"
+                    onChange={(e) => {
+                      setProfileDraft((p) => ({ ...p, fallback: e.target.value }));
+                      setProfileDirty(true);
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              <textarea
+                className="form-control font-mono-num"
+                rows={8}
+                spellCheck={false}
+                readOnly={!daeSources.routing_editable}
+                value={routingDraft}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setRoutingDraft(val);
+                  setRoutingDirty(val !== (daeSources.routing_body || ""));
+                  if (routingFeedback) setRoutingFeedback(null);
+                }}
+                placeholder={"dip(127.0.0.1) -> direct\ndip(geoip:private) -> direct\nfallback: direct"}
+              />
+              <div className="form-hint small">
+                直接填写 <code>routing &#123; ... &#125;</code> 内部规则（不含外层花括号）；例如把最后一行改为{" "}
+                <code>fallback: proxy</code> 或 <code>fallback: direct</code>。
+              </div>
+            </>
+          )}
         </div>
 
         {daeSources.routing_editable && (
@@ -490,10 +835,15 @@ export function DaePage({
             <button
               type="button"
               className="btn btn-outline-secondary"
-              disabled={!routingDirty || busy !== ""}
+              disabled={(routingModeTab === "json" ? !profileDirty : !routingDirty) || busy !== ""}
               onClick={() => {
-                setRoutingDraft(daeSources.routing_body || "");
-                setRoutingDirty(false);
+                if (routingModeTab === "json") {
+                  setProfileDraft(cloneProfile(daeSources.rules_profile));
+                  setProfileDirty(false);
+                } else {
+                  setRoutingDraft(daeSources.routing_body || "");
+                  setRoutingDirty(false);
+                }
                 setRoutingFeedback(null);
               }}
             >
@@ -502,11 +852,22 @@ export function DaePage({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy !== "" || (!routingDirty && Boolean(daeSources.routing_body))}
-              onClick={handleSaveRouting}
+              disabled={
+                busy !== "" ||
+                (routingModeTab === "json"
+                  ? !profileDirty && Boolean(daeSources.rules_profile)
+                  : !routingDirty && Boolean(daeSources.routing_body))
+              }
+              onClick={routingModeTab === "json" ? handleSaveProfile : handleSaveRouting}
             >
               <IconCheck size={15} className="me-1" />
-              {busy === "save_routing" ? "校验保存中…" : "校验并保存规则"}
+              {busy === "save_rules_profile"
+                ? "编译校验中…"
+                : busy === "save_routing"
+                  ? "校验保存中…"
+                  : routingModeTab === "json"
+                    ? "编译校验并保存"
+                    : "校验并保存规则"}
             </button>
           </div>
         )}
