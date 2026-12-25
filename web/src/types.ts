@@ -335,6 +335,11 @@ export interface ClientTraffic {
   tx_packets: number;
   rx_bps?: number;
   tx_bps?: number;
+  ipv4_rx_bytes?: number;
+  ipv4_tx_bytes?: number;
+  ipv6_rx_bytes?: number;
+  ipv6_tx_bytes?: number;
+  ipv6_addrs?: string[];
   conns?: number;
   tcp_conns?: number;
   udp_conns?: number;

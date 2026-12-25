@@ -436,19 +436,53 @@ func TestDualStackDHCPFirewallAndDNS(t *testing.T) {
 		t.Fatalf("unexpected rule ordering (dns=%d spoof=%d v6out=%d) in:\n%s", idxDNSDrop, idxSpoofDrop, idxV6Out, forwardChain)
 	}
 
-	// Tailscale forward rules must remain IPv4-only.
+	// Tailscale IPv6 forward rules must remain strictly scoped to fd7a:115c:a1e0::/48.
 	for _, line := range strings.Split(forwardChain, "\n") {
-		if strings.Contains(line, `"tailscale0"`) {
-			if strings.Contains(line, "ip6") || strings.Contains(line, "ipv6") || (!strings.Contains(line, "ip saddr") && !strings.Contains(line, "ip daddr")) {
-				t.Fatalf("tailscale0 forward rule must be IPv4-only: %s", line)
+		if strings.Contains(line, `"tailscale0"`) && (strings.Contains(line, "ip6") || strings.Contains(line, "ipv6")) {
+			if !strings.Contains(line, "fd7a:115c:a1e0::/48") {
+				t.Fatalf("tailscale0 IPv6 forward rule must be scoped to fd7a:115c:a1e0::/48: %s", line)
 			}
 		}
 	}
 
-	// NAT & accounting chains must stay strictly IPv4-only (no NAT66).
+	// Tailscale IPv6 management input rules must remain strictly scoped to tailscale0 + fd7a:115c:a1e0::/48.
+	for _, want := range []string{
+		`iifname "tailscale0" ip6 saddr fd7a:115c:a1e0::/48 icmpv6 type echo-request accept`,
+		`iifname "tailscale0" ip6 saddr fd7a:115c:a1e0::/48 tcp dport 22 counter accept`,
+		`iifname "tailscale0" ip6 saddr fd7a:115c:a1e0::/48 tcp dport 8443 counter accept`,
+	} {
+		if !strings.Contains(inputChain, want) {
+			t.Fatalf("missing Tailscale IPv6 input rule %q in:\n%s", want, inputChain)
+		}
+	}
+
+	// NAT66 must never apply to LAN traffic; only Tailscale Exit Node ULA is masqueraded.
 	postrouting := extractChain(rules, "postrouting")
-	if strings.Contains(postrouting, "ip6") || strings.Contains(postrouting, "ipv6") {
-		t.Fatalf("postrouting must not contain NAT66:\n%s", postrouting)
+	for _, line := range strings.Split(postrouting, "\n") {
+		if strings.Contains(line, "ip6") || strings.Contains(line, "ipv6") {
+			if !strings.Contains(line, `oifname "enp1s0" ip6 saddr fd7a:115c:a1e0::/48 counter masquerade`) {
+				t.Fatalf("unexpected NAT66 rule in postrouting:\n%s", line)
+			}
+		}
+	}
+	noExit := p
+	tsNoExit := *p.Config.Tailscale
+	tsNoExit.ExitNode = false
+	noExit.Config.Tailscale = &tsNoExit
+	if pr := extractChain(noExit.rules(), "postrouting"); strings.Contains(pr, "ip6") || strings.Contains(pr, "ipv6") {
+		t.Fatalf("postrouting without ExitNode must not contain NAT66:\n%s", pr)
+	}
+
+	// Dual-stack per-client accounting sets and chains.
+	for _, want := range []string{
+		"set client_up6 {\n  type ipv6_addr\n  size 1024\n  flags dynamic,timeout\n  timeout 7d\n }",
+		"set client_down6 {\n  type ipv6_addr\n  size 1024\n  flags dynamic,timeout\n  timeout 7d\n }",
+		`iifname "br-lan" meta nfproto ipv6 ip6 saddr != { fe80::/10, ::/128, ::1/128, ff00::/8 } ip6 daddr != { fe80::/10, ff00::/8 } update @client_up6 { ip6 saddr counter }`,
+		`oifname "br-lan" meta nfproto ipv6 ip6 daddr != { fe80::/10, ::/128, ::1/128, ff00::/8 } ip6 saddr != { fe80::/10, ff00::/8 } update @client_down6 { ip6 daddr counter }`,
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("missing IPv6 accounting rule %q in:\n%s", want, rules)
+		}
 	}
 
 	// dnsmasq RA + stateless DHCPv6 + CustomDAE coexistence.
@@ -467,7 +501,7 @@ func TestDualStackDHCPFirewallAndDNS(t *testing.T) {
 		}
 	}
 
-	// LinkOnly must suppress DHCPv6, LAN IPv6 DNS, IPv6 forward rules, Pinholes, and dnsmasq RA.
+	// LinkOnly must suppress DHCPv6, LAN IPv6 DNS, IPv6 forward rules, Pinholes, IPv6 accounting, and dnsmasq RA.
 	p.LinkOnly = true
 	linkRules := p.rules()
 	for _, forbidden := range []string{
@@ -477,6 +511,9 @@ func TestDualStackDHCPFirewallAndDNS(t *testing.T) {
 		"udp dport 41641",
 		"meta nfproto ipv6 counter accept",
 		"::1:ab",
+		"client_up6",
+		"client_down6",
+		"ip6 saddr fd7a:115c:a1e0::/48 counter masquerade",
 	} {
 		if strings.Contains(linkRules, forbidden) {
 			t.Fatalf("LinkOnly must not emit %q:\n%s", forbidden, linkRules)
@@ -601,6 +638,9 @@ func TestRouterOnlyAndStaticDisabledWANIPv6(t *testing.T) {
 	if strings.Contains(routerOnly.dns(), "enable-ra") || strings.Contains(routerOnly.dns(), "option6:dns-server") {
 		t.Fatalf("router-only dns() must omit RA and stateless DHCPv6:\n%s", routerOnly.dns())
 	}
+	if strings.Contains(rules, "client_up6") || strings.Contains(rules, "client_down6") {
+		t.Fatalf("router-only IPv6 must not emit client_up6/client_down6:\n%s", rules)
+	}
 
 	// Static WAN IPv6: allows WAN NDP/RA, omits DHCPv6 client port 546.
 	staticWAN := Plan{
@@ -703,5 +743,105 @@ func TestLANIPv6ManagementInputRules(t *testing.T) {
 	}
 	if r := extractChain(routerOnly.rules(), "input"); strings.Contains(r, "fib daddr type local") {
 		t.Fatalf("router-only IPv6 config must not emit LAN IPv6 management rules:\n%s", r)
+	}
+}
+
+func TestTailscaleIPv6PolicyRules(t *testing.T) {
+	p := Plan{
+		Config: router.Config{
+			WAN: router.WAN{Interface: "enp1s0", Mode: "dhcp"},
+			LAN: router.LAN{
+				Interfaces:          []string{"enp2s0"},
+				AddressCIDR:         "192.168.2.1/24",
+				DHCPStart:           "192.168.2.100",
+				DHCPEnd:             "192.168.2.199",
+				Management:          []router.Service{{Protocol: "tcp", Port: 22}, {Protocol: "tcp", Port: 8443}},
+				TailscaleManagement: true,
+			},
+			IPv6: &router.IPv6Config{
+				Enabled: true,
+				WAN:     router.IPv6WAN{Mode: "auto"},
+				LAN: router.IPv6LAN{
+					Mode:         "slaac",
+					StaticPrefix: "2001:db8:2::/64",
+					ULAEnabled:   true,
+					ULAPrefix:    "fd12:3456:789a::/64",
+				},
+			},
+			Tailscale: &router.TailscaleConfig{
+				Enabled:         true,
+				AllowWANDirect:  true,
+				AdvertiseLAN:    true,
+				AdvertiseRoutes: []string{"2001:0db8:2::/64", "2001:db8:50::/48"},
+				ExitNode:        true,
+			},
+		},
+	}
+
+	rules := p.rules()
+	input := extractChain(rules, "input")
+	forward := extractChain(rules, "forward")
+	postrouting := extractChain(rules, "postrouting")
+
+	for _, want := range []string{
+		`iifname "tailscale0" ip6 saddr fd7a:115c:a1e0::/48 icmpv6 type echo-request accept`,
+		`iifname "tailscale0" ip6 saddr fd7a:115c:a1e0::/48 tcp dport 22 counter accept`,
+		`iifname "tailscale0" ip6 saddr fd7a:115c:a1e0::/48 tcp dport 8443 counter accept`,
+	} {
+		if !strings.Contains(input, want) {
+			t.Fatalf("missing Tailscale IPv6 input rule %q in:\n%s", want, input)
+		}
+	}
+	for _, want := range []string{
+		`iifname "tailscale0" oifname "enp2s0" ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr 2001:db8:2::/64 counter accept`,
+		`iifname "enp2s0" oifname "tailscale0" ip6 saddr 2001:db8:2::/64 ip6 daddr fd7a:115c:a1e0::/48 counter accept`,
+		`iifname "tailscale0" oifname "enp2s0" ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr fd12:3456:789a::/64 counter accept`,
+		`iifname "enp2s0" oifname "tailscale0" ip6 saddr fd12:3456:789a::/64 ip6 daddr fd7a:115c:a1e0::/48 counter accept`,
+		`iifname "tailscale0" oifname "enp2s0" ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr 2001:db8:50::/48 counter accept`,
+		`iifname "enp2s0" oifname "tailscale0" ip6 saddr 2001:db8:50::/48 ip6 daddr fd7a:115c:a1e0::/48 counter accept`,
+		`iifname "tailscale0" oifname "enp1s0" ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr != { fe80::/10, fc00::/7, ::1/128, ff00::/8 } counter accept`,
+		`iifname "enp1s0" oifname "tailscale0" ip6 daddr fd7a:115c:a1e0::/48 ct state established,related counter accept`,
+	} {
+		if !strings.Contains(forward, want) {
+			t.Fatalf("missing Tailscale IPv6 forward rule %q in:\n%s", want, forward)
+		}
+	}
+	if count := strings.Count(forward, `ip6 daddr 2001:db8:2::/64 counter accept`); count != 1 {
+		t.Fatalf("expected deduplicated static IPv6 LAN route rule, got count=%d:\n%s", count, forward)
+	}
+	if !strings.Contains(postrouting, `oifname "enp1s0" ip6 saddr fd7a:115c:a1e0::/48 counter masquerade`) {
+		t.Fatalf("missing Tailscale IPv6 Exit Node masquerade in:\n%s", postrouting)
+	}
+	for _, line := range strings.Split(postrouting, "\n") {
+		if strings.Contains(line, "2001:db8:2::/64") || strings.Contains(line, "fd12:3456:789a::/64") {
+			t.Fatalf("LAN IPv6 must never be NAT66-masqueraded:\n%s", line)
+		}
+	}
+
+	// ULA disabled -> ULA prefix must not be advertised/forwarded even if string is saved.
+	p.Config.IPv6.LAN.ULAEnabled = false
+	noULA := p.rules()
+	if strings.Contains(noULA, "fd12:3456:789a::/64") {
+		t.Fatalf("disabled ULA prefix must not appear in Tailscale rules:\n%s", noULA)
+	}
+
+	// IPv6 disabled -> no client_up6/client_down6 or Tailscale IPv6 rules.
+	p.Config.IPv6.Enabled = false
+	v4Only := p.rules()
+	for _, forbidden := range []string{"client_up6", "client_down6", "fd7a:115c:a1e0::/48", "2001:db8:2::/64", "2001:db8:50::/48"} {
+		if strings.Contains(v4Only, forbidden) {
+			t.Fatalf("IPv4-only config must not emit %q:\n%s", forbidden, v4Only)
+		}
+	}
+
+	// Re-enable IPv6 and disable Tailscale -> all Tailscale IPv6 rules reclaimed.
+	p.Config.IPv6.Enabled = true
+	p.Config.Tailscale.Enabled = false
+	p.Config.LAN.TailscaleManagement = false
+	reclaimed := p.rules()
+	for _, forbidden := range []string{"tailscale0", "fd7a:115c:a1e0::/48", "2001:db8:50::/48"} {
+		if strings.Contains(reclaimed, forbidden) {
+			t.Fatalf("disabled Tailscale must reclaim %q:\n%s", forbidden, reclaimed)
+		}
 	}
 }

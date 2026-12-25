@@ -350,6 +350,104 @@ func TestTailscaleValidation(t *testing.T) {
 			t.Errorf("%s: expected tailscale error, got %+v", tc.name, rep.Errors)
 		}
 	}
+
+	// IPv6 advertise_routes validation
+	dualBase := base
+	dualBase.IPv6 = &IPv6Config{
+		Enabled: true,
+		WAN:     IPv6WAN{Mode: "auto"},
+		LAN:     IPv6LAN{Mode: "slaac"},
+	}
+	validV6 := dualBase
+	validV6.LAN.TailscaleManagement = true
+	validV6.Tailscale = &TailscaleConfig{
+		Enabled:         true,
+		AllowWANDirect:  true,
+		AdvertiseLAN:    true,
+		AdvertiseRoutes: []string{"192.168.50.0/24", "2001:db8:50::/48", "fd12:3456:789a:1::/64"},
+		ExitNode:        true,
+	}
+	if rep := Validate(validV6, inv); len(rep.Errors) != 0 {
+		t.Fatalf("expected valid dual-stack tailscale config, got %+v", rep.Errors)
+	}
+
+	disabledV6Saved := base
+	disabledV6Saved.Tailscale = &TailscaleConfig{
+		Enabled:         false,
+		AdvertiseRoutes: []string{"2001:db8:50::/48"},
+	}
+	if rep := Validate(disabledV6Saved, inv); len(rep.Errors) != 0 {
+		t.Fatalf("expected disabled tailscale with saved IPv6 route valid, got %+v", rep.Errors)
+	}
+
+	v6Cases := []struct {
+		name string
+		code string
+		cfg  Config
+	}{
+		{"default ipv6 route", "tailscale_route", func() Config {
+			c := dualBase
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"::/0"}}
+			return c
+		}()},
+		{"non-canonical ipv6 cidr", "tailscale_route", func() Config {
+			c := dualBase
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"2001:db8:50::1/48"}}
+			return c
+		}()},
+		{"tailscale ula exact", "tailscale_ipv6_ula", func() Config {
+			c := dualBase
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"fd7a:115c:a1e0::/48"}}
+			return c
+		}()},
+		{"tailscale ula subnet", "tailscale_ipv6_ula", func() Config {
+			c := dualBase
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"fd7a:115c:a1e0:1::/64"}}
+			return c
+		}()},
+		{"link-local overlap", "tailscale_ipv6_reserved", func() Config {
+			c := dualBase
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"fe80::/64"}}
+			return c
+		}()},
+		{"loopback overlap", "tailscale_ipv6_reserved", func() Config {
+			c := dualBase
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"::1/128"}}
+			return c
+		}()},
+		{"multicast overlap", "tailscale_ipv6_reserved", func() Config {
+			c := dualBase
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"ff00::/8"}}
+			return c
+		}()},
+		{"unspecified overlap", "tailscale_ipv6_reserved", func() Config {
+			c := dualBase
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"::/128"}}
+			return c
+		}()},
+		{"duplicate ipv6 canonicalized", "tailscale_route_duplicate", func() Config {
+			c := dualBase
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"2001:db8:50::/48", "2001:0db8:50::/48"}}
+			return c
+		}()},
+		{"ipv6 disabled while enabled", "tailscale_ipv6_disabled", func() Config {
+			c := base
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"2001:db8:50::/48"}}
+			return c
+		}()},
+		{"lan ipv6 disabled while enabled", "tailscale_ipv6_disabled", func() Config {
+			c := base
+			c.IPv6 = &IPv6Config{Enabled: true, WAN: IPv6WAN{Mode: "auto"}, LAN: IPv6LAN{Mode: "disabled"}}
+			c.Tailscale = &TailscaleConfig{Enabled: true, AdvertiseRoutes: []string{"2001:db8:50::/48"}}
+			return c
+		}()},
+	}
+	for _, tc := range v6Cases {
+		rep := Validate(tc.cfg, inv)
+		if !slices.ContainsFunc(rep.Errors, func(i Issue) bool { return strings.HasPrefix(i.Field, "tailscale.") && i.Code == tc.code }) {
+			t.Errorf("%s: expected tailscale error code %q, got %+v", tc.name, tc.code, rep.Errors)
+		}
+	}
 }
 
 func TestPPPoEValidation(t *testing.T) {

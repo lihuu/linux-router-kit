@@ -237,7 +237,7 @@ func (r *linuxReader) Read(ctx context.Context, opts ReadOptions) (Snapshot, err
 	}
 
 	// nftables counters (gracefully empty if table/sets/chain are absent).
-	snap.ClientUp, snap.ClientDown, snap.PortForwardCounters = readNFTCounters()
+	snap.ClientUp, snap.ClientDown, snap.ClientUp6, snap.ClientDown6, snap.PortForwardCounters = readNFTCounters()
 
 	// Conntrack summary + per-client aggregation.
 	snap.Conntrack = readConntrackSummary(opts.LanPrefix)
@@ -333,10 +333,10 @@ func nudStateString(state int) string {
 	return strings.Join(parts, ",")
 }
 
-func readNFTCounters() (up, down map[string]CounterPair, pf map[string][2]uint64) {
+func readNFTCounters() (up, down, up6, down6 map[string]CounterPair, pf map[string][2]uint64) {
 	conn, err := nftables.New()
 	if err != nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	tbl := &nftables.Table{
 		Name:   "lrk",
@@ -352,10 +352,20 @@ func readNFTCounters() (up, down map[string]CounterPair, pf map[string][2]uint64
 			down = ParseNFTSetCounters(elems)
 		}
 	}
+	if set, err := conn.GetSetByName(tbl, "client_up6"); err == nil && set != nil {
+		if elems, err := conn.GetSetElements(set); err == nil {
+			up6 = ParseNFTSetCounters6(elems)
+		}
+	}
+	if set, err := conn.GetSetByName(tbl, "client_down6"); err == nil && set != nil {
+		if elems, err := conn.GetSetElements(set); err == nil {
+			down6 = ParseNFTSetCounters6(elems)
+		}
+	}
 	if rules, err := conn.GetRules(tbl, &nftables.Chain{Name: "prerouting_nat", Table: tbl}); err == nil {
 		pf = ParsePreroutingRuleCounters(rules)
 	}
-	return up, down, pf
+	return up, down, up6, down6, pf
 }
 
 func readIntFile(path string) (int, bool) {

@@ -55,6 +55,7 @@ func hasActivePortForward(list []router.PortForward) bool {
 type tailscaleForwardTarget struct {
 	cidr  string
 	outIf string
+	ipv6  bool
 }
 
 func (p Plan) tailscaleAdvertiseTargets() []tailscaleForwardTarget {
@@ -74,19 +75,44 @@ func (p Plan) tailscaleAdvertiseTargets() []tailscaleForwardTarget {
 	var out []tailscaleForwardTarget
 	seen := map[string]bool{}
 	add := func(cidr, outIf string) {
-		if cidr == "" || seen[cidr] {
+		if cidr == "" {
 			return
 		}
-		seen[cidr] = true
-		out = append(out, tailscaleForwardTarget{cidr: cidr, outIf: outIf})
+		pfx, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			return
+		}
+		pfx = pfx.Masked()
+		canon := pfx.String()
+		if seen[canon] {
+			return
+		}
+		seen[canon] = true
+		out = append(out, tailscaleForwardTarget{
+			cidr:  canon,
+			outIf: outIf,
+			ipv6:  pfx.Addr().Is6() && !pfx.Addr().Is4In6(),
+		})
 	}
 	if c.Tailscale.AdvertiseLAN {
 		add(lanSubnet, p.lan())
+		if c.LANIPv6Active() {
+			if c.IPv6.LAN.StaticPrefix != "" {
+				add(c.IPv6.LAN.StaticPrefix, p.lan())
+			}
+			if c.IPv6.LAN.ULAEnabled && c.IPv6.LAN.ULAPrefix != "" {
+				add(c.IPv6.LAN.ULAPrefix, p.lan())
+			}
+		}
 	}
 	for _, raw := range c.Tailscale.AdvertiseRoutes {
 		outIf := p.lan()
 		if iface, ok := routeOut[raw]; ok {
 			outIf = iface
+		} else if pfx, err := netip.ParsePrefix(raw); err == nil {
+			if iface, ok := routeOut[pfx.Masked().String()]; ok {
+				outIf = iface
+			}
 		}
 		add(raw, outIf)
 	}
@@ -113,6 +139,9 @@ func (p Plan) rulesWithProxyState(daeActive bool) string {
 	b.WriteString("destroy table inet lrk\ntable inet lrk {\n")
 	if !p.LinkOnly {
 		b.WriteString(" set client_up {\n  type ipv4_addr\n  size 1024\n  flags dynamic,timeout\n  timeout 7d\n }\n set client_down {\n  type ipv4_addr\n  size 1024\n  flags dynamic,timeout\n  timeout 7d\n }\n")
+		if lanIPv6Active {
+			b.WriteString(" set client_up6 {\n  type ipv6_addr\n  size 1024\n  flags dynamic,timeout\n  timeout 7d\n }\n set client_down6 {\n  type ipv6_addr\n  size 1024\n  flags dynamic,timeout\n  timeout 7d\n }\n")
+		}
 	}
 	b.WriteString(" chain input {\n type filter hook input priority filter; policy drop;\n iifname \"lo\" accept\n")
 	if !ipv6Enabled {
@@ -156,6 +185,12 @@ func (p Plan) rulesWithProxyState(daeActive bool) string {
 		b.WriteString(" iifname \"tailscale0\" ip saddr 100.64.0.0/10 ip protocol icmp accept\n")
 		for _, svc := range c.LAN.Management {
 			fmt.Fprintf(&b, " iifname \"tailscale0\" ip saddr 100.64.0.0/10 %s dport %d counter accept\n", svc.Protocol, svc.Port)
+		}
+		if lanIPv6Active {
+			b.WriteString(" iifname \"tailscale0\" ip6 saddr fd7a:115c:a1e0::/48 icmpv6 type echo-request accept\n")
+			for _, svc := range c.LAN.Management {
+				fmt.Fprintf(&b, " iifname \"tailscale0\" ip6 saddr fd7a:115c:a1e0::/48 %s dport %d counter accept\n", svc.Protocol, svc.Port)
+			}
 		}
 	}
 	tsEnabled := c.Tailscale != nil && c.Tailscale.Enabled
@@ -212,10 +247,19 @@ func (p Plan) rulesWithProxyState(daeActive bool) string {
 		}
 		if tsEnabled {
 			for _, tgt := range p.tailscaleAdvertiseTargets() {
-				fmt.Fprintf(&b, " iifname \"tailscale0\" oifname %q ip saddr 100.64.0.0/10 ip daddr %s counter accept\n iifname %q oifname \"tailscale0\" ip saddr %s ip daddr 100.64.0.0/10 counter accept\n", tgt.outIf, tgt.cidr, tgt.outIf, tgt.cidr)
+				if tgt.ipv6 {
+					if lanIPv6Active {
+						fmt.Fprintf(&b, " iifname \"tailscale0\" oifname %q ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr %s counter accept\n iifname %q oifname \"tailscale0\" ip6 saddr %s ip6 daddr fd7a:115c:a1e0::/48 counter accept\n", tgt.outIf, tgt.cidr, tgt.outIf, tgt.cidr)
+					}
+				} else {
+					fmt.Fprintf(&b, " iifname \"tailscale0\" oifname %q ip saddr 100.64.0.0/10 ip daddr %s counter accept\n iifname %q oifname \"tailscale0\" ip saddr %s ip daddr 100.64.0.0/10 counter accept\n", tgt.outIf, tgt.cidr, tgt.outIf, tgt.cidr)
+				}
 			}
 			if c.Tailscale.ExitNode {
 				fmt.Fprintf(&b, " iifname \"tailscale0\" oifname %q ip saddr 100.64.0.0/10 ip daddr != %s counter accept\n iifname %q oifname \"tailscale0\" ip daddr 100.64.0.0/10 ct state established,related counter accept\n", w, subnet, w)
+				if lanIPv6Active {
+					fmt.Fprintf(&b, " iifname \"tailscale0\" oifname %q ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr != { fe80::/10, fc00::/7, ::1/128, ff00::/8 } counter accept\n iifname %q oifname \"tailscale0\" ip6 daddr fd7a:115c:a1e0::/48 ct state established,related counter accept\n", w, w)
+				}
 			}
 		}
 		if lanIPv6Active {
@@ -259,10 +303,21 @@ func (p Plan) rulesWithProxyState(daeActive bool) string {
 		fmt.Fprintf(&b, " chain postrouting {\n type nat hook postrouting priority srcnat; policy accept;\n oifname %q ip saddr %s counter masquerade\n", w, subnet)
 		if tsEnabled && c.Tailscale.ExitNode {
 			fmt.Fprintf(&b, " oifname %q ip saddr 100.64.0.0/10 counter masquerade\n", w)
+			if lanIPv6Active {
+				fmt.Fprintf(&b, " oifname %q ip6 saddr fd7a:115c:a1e0::/48 counter masquerade\n", w)
+			}
 		}
 		b.WriteString(" }\n")
-		fmt.Fprintf(&b, " chain acct_up {\n type filter hook prerouting priority mangle; policy accept;\n iifname %q ip saddr %s ip saddr != %s ip daddr != %s ip daddr != 224.0.0.0/3 update @client_up { ip saddr counter }\n }\n", l, subnet, ip, subnet)
-		fmt.Fprintf(&b, " chain acct_down {\n type filter hook postrouting priority filter; policy accept;\n oifname %q ip daddr %s ip daddr != %s ip saddr != %s ip saddr != 224.0.0.0/3 update @client_down { ip daddr counter }\n }\n", l, subnet, ip, subnet)
+		fmt.Fprintf(&b, " chain acct_up {\n type filter hook prerouting priority mangle; policy accept;\n iifname %q ip saddr %s ip saddr != %s ip daddr != %s ip daddr != 224.0.0.0/3 update @client_up { ip saddr counter }\n", l, subnet, ip, subnet)
+		if lanIPv6Active {
+			fmt.Fprintf(&b, " iifname %q meta nfproto ipv6 ip6 saddr != { fe80::/10, ::/128, ::1/128, ff00::/8 } ip6 daddr != { fe80::/10, ff00::/8 } update @client_up6 { ip6 saddr counter }\n", l)
+		}
+		b.WriteString(" }\n")
+		fmt.Fprintf(&b, " chain acct_down {\n type filter hook postrouting priority filter; policy accept;\n oifname %q ip daddr %s ip daddr != %s ip saddr != %s ip saddr != 224.0.0.0/3 update @client_down { ip daddr counter }\n", l, subnet, ip, subnet)
+		if lanIPv6Active {
+			fmt.Fprintf(&b, " oifname %q meta nfproto ipv6 ip6 daddr != { fe80::/10, ::/128, ::1/128, ff00::/8 } ip6 saddr != { fe80::/10, ff00::/8 } update @client_down6 { ip6 daddr counter }\n", l)
+		}
+		b.WriteString(" }\n")
 	}
 	if p.Proxy != nil {
 		fmt.Fprintf(&b, " chain protect_output {\n type filter hook output priority filter; policy accept;\n oifname %q ip daddr { %s } counter drop\n }\n", w, strings.Join(p.Proxy.Forced, ", "))

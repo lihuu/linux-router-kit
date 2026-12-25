@@ -4,6 +4,7 @@ package netstate
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 
@@ -25,6 +26,80 @@ func ParseNFTSetCounters(elems []nftables.SetElement) map[string]CounterPair {
 		out[addr.String()] = CounterPair{
 			Packets: el.Counter.Packets,
 			Bytes:   el.Counter.Bytes,
+		}
+	}
+	return out
+}
+
+// ParseNFTSetCounters6 extracts IPv6 address -> CounterPair entries from nftables set elements.
+func ParseNFTSetCounters6(elems []nftables.SetElement) map[string]CounterPair {
+	out := make(map[string]CounterPair, len(elems))
+	for _, el := range elems {
+		if len(el.Key) != 16 || el.Counter == nil {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(el.Key)
+		if !ok || !isUsableClientIPv6(addr) {
+			continue
+		}
+		out[addr.String()] = CounterPair{
+			Packets: el.Counter.Packets,
+			Bytes:   el.Counter.Bytes,
+		}
+	}
+	return out
+}
+
+func isUsableClientIPv6(addr netip.Addr) bool {
+	return addr.Is6() && !addr.Is4In6() && !addr.IsUnspecified() && !addr.IsLoopback() && !addr.IsMulticast()
+}
+
+// ParseNFTSetCountersJSON extracts IPv4 or IPv6 address -> CounterPair entries
+// from `nft -j list set inet lrk <set>` JSON output.
+// Missing/empty/malformed inputs return an empty map without error.
+func ParseNFTSetCountersJSON(raw string, wantIPv6 bool) map[string]CounterPair {
+	out := map[string]CounterPair{}
+	var doc struct {
+		NFTables []struct {
+			Set *struct {
+				Elem []struct {
+					Elem *struct {
+						Val     string `json:"val"`
+						Counter *struct {
+							Packets uint64 `json:"packets"`
+							Bytes   uint64 `json:"bytes"`
+						} `json:"counter"`
+					} `json:"elem"`
+				} `json:"elem"`
+			} `json:"set"`
+		} `json:"nftables"`
+	}
+	if json.Unmarshal([]byte(raw), &doc) != nil {
+		return out
+	}
+	for _, entry := range doc.NFTables {
+		if entry.Set == nil {
+			continue
+		}
+		for _, el := range entry.Set.Elem {
+			if el.Elem == nil || el.Elem.Counter == nil {
+				continue
+			}
+			addr, err := netip.ParseAddr(el.Elem.Val)
+			if err != nil {
+				continue
+			}
+			if wantIPv6 {
+				if !isUsableClientIPv6(addr) {
+					continue
+				}
+			} else if !addr.Is4() {
+				continue
+			}
+			out[addr.String()] = CounterPair{
+				Packets: el.Elem.Counter.Packets,
+				Bytes:   el.Elem.Counter.Bytes,
+			}
 		}
 	}
 	return out

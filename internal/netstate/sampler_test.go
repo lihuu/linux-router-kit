@@ -210,3 +210,63 @@ func TestAggregateConntrackAndFormatters(t *testing.T) {
 		t.Fatalf("unexpected formatted routes:\n%s", routes)
 	}
 }
+
+func TestSamplerDualStackRatesAndClone(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+	fr := &fakeReader{
+		snaps: []Snapshot{
+			{
+				Timestamp:   t0,
+				ClientDown:  map[string]CounterPair{"192.168.2.10": {Packets: 10, Bytes: 1000}},
+				ClientUp:    map[string]CounterPair{"192.168.2.10": {Packets: 5, Bytes: 500}},
+				ClientDown6: map[string]CounterPair{"2001:db8:2::10": {Packets: 20, Bytes: 4000}},
+				ClientUp6:   map[string]CounterPair{"2001:db8:2::10": {Packets: 8, Bytes: 800}},
+			},
+			{
+				Timestamp:   t0.Add(2 * time.Second),
+				ClientDown:  map[string]CounterPair{"192.168.2.10": {Packets: 14, Bytes: 3000}},   // +2000/2s = 1000
+				ClientUp:    map[string]CounterPair{"192.168.2.10": {Packets: 7, Bytes: 900}},     // +400/2s = 200
+				ClientDown6: map[string]CounterPair{"2001:db8:2::10": {Packets: 30, Bytes: 10000}}, // +6000/2s = 3000
+				ClientUp6:   map[string]CounterPair{"2001:db8:2::10": {Packets: 12, Bytes: 1800}},  // +1000/2s = 500
+			},
+			{
+				Timestamp:   t0.Add(4 * time.Second),
+				ClientDown:  map[string]CounterPair{"192.168.2.10": {Packets: 16, Bytes: 5000}},
+				ClientUp:    map[string]CounterPair{"192.168.2.10": {Packets: 8, Bytes: 1100}},
+				ClientDown6: map[string]CounterPair{"2001:db8:2::10": {Packets: 1, Bytes: 200}}, // reset -> 0
+				ClientUp6:   map[string]CounterPair{"2001:db8:2::10": {Packets: 1, Bytes: 100}}, // reset -> 0
+			},
+		},
+	}
+
+	s := NewSampler(fr, func() Target { return Target{LanIf: "br-lan"} }, 2*time.Second)
+	if err := s.SampleOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SampleOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	tel := s.Telemetry()
+	if got := tel.ClientRates["192.168.2.10"]; math.Abs(got.RxBps-1000) > 1e-6 || math.Abs(got.TxBps-200) > 1e-6 {
+		t.Fatalf("unexpected IPv4 client rate: %+v", got)
+	}
+	if got := tel.ClientRates["2001:db8:2::10"]; math.Abs(got.RxBps-3000) > 1e-6 || math.Abs(got.TxBps-500) > 1e-6 {
+		t.Fatalf("unexpected IPv6 client rate: %+v", got)
+	}
+	// Mutating cloned Snapshot maps must not affect Sampler state.
+	tel.Snapshot.ClientDown6["2001:db8:2::10"] = CounterPair{Bytes: 999999}
+	if s.Telemetry().Snapshot.ClientDown6["2001:db8:2::10"].Bytes != 10000 {
+		t.Fatalf("expected cloned ClientDown6 map")
+	}
+
+	if err := s.SampleOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	tel = s.Telemetry()
+	if got := tel.ClientRates["2001:db8:2::10"]; got.RxBps != 0 || got.TxBps != 0 {
+		t.Fatalf("IPv6 counter reset must clamp to 0, got %+v", got)
+	}
+	if got := tel.ClientRates["192.168.2.10"]; math.Abs(got.RxBps-1000) > 1e-6 {
+		t.Fatalf("IPv4 rate must remain smooth during IPv6 reset, got %+v", got)
+	}
+}

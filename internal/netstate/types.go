@@ -89,6 +89,8 @@ type Snapshot struct {
 	Neighbors           []NeighborState        `json:"neighbors"`
 	ClientUp            map[string]CounterPair `json:"client_up,omitempty"`
 	ClientDown          map[string]CounterPair `json:"client_down,omitempty"`
+	ClientUp6           map[string]CounterPair `json:"client_up6,omitempty"`
+	ClientDown6         map[string]CounterPair `json:"client_down6,omitempty"`
 	PortForwardCounters map[string][2]uint64   `json:"port_forward_counters,omitempty"`
 	Conntrack           ConntrackSummary       `json:"conntrack"`
 }

@@ -130,4 +130,33 @@ func TestDualStackTypesJSONCompatibility(t *testing.T) {
 	if !strings.Contains(string(rawCT), `"count_v6":35`) {
 		t.Fatalf("expected count_v6 in JSON, got %s", rawCT)
 	}
+
+	// Snapshot IPv6 counter maps should omit when empty and round-trip when set.
+	emptySnap := Snapshot{ClientUp: map[string]CounterPair{"192.168.2.10": {Packets: 1, Bytes: 64}}}
+	rawEmptySnap, err := json.Marshal(emptySnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawEmptySnap), "client_up6") || strings.Contains(string(rawEmptySnap), "client_down6") {
+		t.Fatalf("expected omitempty for empty IPv6 counters, got %s", rawEmptySnap)
+	}
+	v6Snap := Snapshot{
+		ClientUp:    map[string]CounterPair{"192.168.2.10": {Packets: 2, Bytes: 128}},
+		ClientDown:  map[string]CounterPair{"192.168.2.10": {Packets: 4, Bytes: 512}},
+		ClientUp6:   map[string]CounterPair{"2001:db8:2::10": {Packets: 3, Bytes: 300}},
+		ClientDown6: map[string]CounterPair{"2001:db8:2::10": {Packets: 5, Bytes: 1500}},
+	}
+	rawV6Snap, err := json.Marshal(v6Snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedSnap Snapshot
+	if err := json.Unmarshal(rawV6Snap, &decodedSnap); err != nil {
+		t.Fatal(err)
+	}
+	if decodedSnap.ClientUp6["2001:db8:2::10"] != (CounterPair{Packets: 3, Bytes: 300}) ||
+		decodedSnap.ClientDown6["2001:db8:2::10"] != (CounterPair{Packets: 5, Bytes: 1500}) ||
+		decodedSnap.ClientDown["192.168.2.10"] != (CounterPair{Packets: 4, Bytes: 512}) {
+		t.Fatalf("round-trip Snapshot mismatch: %+v", decodedSnap)
+	}
 }

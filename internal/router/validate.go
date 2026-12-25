@@ -282,18 +282,47 @@ func Validate(c Config, inv Inventory) Report {
 			invalid("tailscale.enabled", "tailscale_conflict", "disable tailscale_management before disabling Tailscale component")
 		}
 		tsCGNAT := netip.MustParsePrefix("100.64.0.0/10")
+		tsULA := netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+		tsLinkLocal := netip.MustParsePrefix("fe80::/10")
+		tsLoopback := netip.MustParsePrefix("::1/128")
+		tsMulticast := netip.MustParsePrefix("ff00::/8")
+		tsUnspecified := netip.MustParsePrefix("::/128")
 		seenTS := map[netip.Prefix]bool{}
 		for i, raw := range ts.AdvertiseRoutes {
 			field := fmt.Sprintf("tailscale.advertise_routes[%d]", i)
-			p := v4Prefix(raw)
-			if !p.IsValid() || p.Bits() == 0 || p.Masked() != p {
-				invalid(field, "tailscale_route", "must be a canonical non-default IPv4 CIDR")
-			} else if p.Overlaps(tsCGNAT) {
-				invalid(field, "tailscale_cgnat", "advertised route must not overlap 100.64.0.0/10")
-			} else if seenTS[p] {
-				invalid(field, "tailscale_route_duplicate", "duplicate advertised Tailscale route")
+			if p := v4Prefix(raw); p.IsValid() {
+				if p.Bits() == 0 || p.Masked() != p {
+					invalid(field, "tailscale_route", "must be a canonical non-default IPv4 or IPv6 CIDR")
+				} else if p.Overlaps(tsCGNAT) {
+					invalid(field, "tailscale_cgnat", "advertised route must not overlap 100.64.0.0/10")
+				} else if seenTS[p] {
+					invalid(field, "tailscale_route_duplicate", "duplicate advertised Tailscale route")
+				} else {
+					seenTS[p] = true
+				}
+			} else if p := v6Prefix(raw); p.IsValid() {
+				switch {
+				case p.Bits() == 0 || p.Masked() != p:
+					invalid(field, "tailscale_route", "must be a canonical non-default IPv4 or IPv6 CIDR")
+				case p.Overlaps(tsULA):
+					invalid(field, "tailscale_ipv6_ula", "advertised IPv6 route must not overlap fd7a:115c:a1e0::/48")
+				case p.Overlaps(tsLinkLocal):
+					invalid(field, "tailscale_ipv6_reserved", "advertised IPv6 route must not overlap fe80::/10")
+				case p.Overlaps(tsLoopback):
+					invalid(field, "tailscale_ipv6_reserved", "advertised IPv6 route must not overlap ::1/128")
+				case p.Overlaps(tsMulticast):
+					invalid(field, "tailscale_ipv6_reserved", "advertised IPv6 route must not overlap ff00::/8")
+				case p.Overlaps(tsUnspecified):
+					invalid(field, "tailscale_ipv6_reserved", "advertised IPv6 route must not overlap ::/128")
+				case ts.Enabled && !c.LANIPv6Active():
+					invalid(field, "tailscale_ipv6_disabled", "IPv6 advertised route requires IPv6 enabled with LAN IPv6 active")
+				case seenTS[p]:
+					invalid(field, "tailscale_route_duplicate", "duplicate advertised Tailscale route")
+				default:
+					seenTS[p] = true
+				}
 			} else {
-				seenTS[p] = true
+				invalid(field, "tailscale_route", "must be a canonical non-default IPv4 or IPv6 CIDR")
 			}
 		}
 	}

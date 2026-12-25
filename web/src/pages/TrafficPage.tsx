@@ -18,6 +18,28 @@ const SRC_LABEL: Record<string, string> = {
   traffic: "已转发流量",
 };
 
+function clientKey(c: ClientTraffic): string {
+  return (c.mac || "").toLowerCase() || c.ip;
+}
+
+function clientStackBytes(
+  c: ClientTraffic,
+  mode: "all" | "v4" | "v6",
+): { rx: number; tx: number } {
+  const v6Rx = c.ipv6_rx_bytes || 0;
+  const v6Tx = c.ipv6_tx_bytes || 0;
+  const hasBreakdown =
+    typeof c.ipv4_rx_bytes === "number" ||
+    typeof c.ipv4_tx_bytes === "number" ||
+    typeof c.ipv6_rx_bytes === "number" ||
+    typeof c.ipv6_tx_bytes === "number";
+  const v4Rx = hasBreakdown ? c.ipv4_rx_bytes || 0 : c.rx_bytes;
+  const v4Tx = hasBreakdown ? c.ipv4_tx_bytes || 0 : c.tx_bytes;
+  if (mode === "v4") return { rx: v4Rx, tx: v4Tx };
+  if (mode === "v6") return { rx: v6Rx, tx: v6Tx };
+  return { rx: c.rx_bytes, tx: c.tx_bytes };
+}
+
 export function TrafficPage({
   traffic,
   prevTraffic,
@@ -38,6 +60,7 @@ export function TrafficPage({
   const [bwIf, setBwIf] = useState<"wan" | "lan">("wan");
   const [bwWin, setBwWin] = useState<"2s" | "1m">("2s");
   const [source, setSource] = useState<string>("all");
+  const [stackFilter, setStackFilter] = useState<"all" | "v4" | "v6">("all");
   const [query, setQuery] = useState("");
   const [sortMode, setSortMode] = useState<"total" | "rxrate" | "conns" | "ip">("total");
 
@@ -57,32 +80,55 @@ export function TrafficPage({
     });
   }, [traffic, prevTraffic, dtSec]);
 
+  const hasAnyIPv6 = useMemo(
+    () =>
+      (traffic?.clients || []).some(
+        (c) =>
+          (c.ipv6_rx_bytes || 0) + (c.ipv6_tx_bytes || 0) > 0 ||
+          (c.ipv6_addrs?.length || 0) > 0,
+      ),
+    [traffic],
+  );
+
   const clients = useMemo(() => {
     const all = traffic?.clients || [];
-    const prevMap = new Map((prevTraffic?.clients || []).map((c) => [c.ip, c]));
+    const prevMap = new Map((prevTraffic?.clients || []).map((c) => [clientKey(c), c]));
     const q = query.trim().toLowerCase();
     const list = all
       .filter((c) => {
         if (source !== "all" && c.source !== source) return false;
+        if (stackFilter === "v6") {
+          const hasV6 =
+            (c.ipv6_rx_bytes || 0) + (c.ipv6_tx_bytes || 0) > 0 ||
+            (c.ipv6_addrs?.length || 0) > 0;
+          if (!hasV6) return false;
+        } else if (stackFilter === "v4") {
+          const v4 = clientStackBytes(c, "v4");
+          if (v4.rx + v4.tx === 0 && c.ip.includes(":")) return false;
+        }
         if (!q) return true;
         return (
           (c.name || "").toLowerCase().includes(q) ||
           (c.ip || "").toLowerCase().includes(q) ||
-          (c.mac || "").toLowerCase().includes(q)
+          (c.mac || "").toLowerCase().includes(q) ||
+          (c.ipv6_addrs || []).some((addr) => addr.toLowerCase().includes(q))
         );
       })
       .map((c) => {
         let rxRate: number | null = typeof c.rx_bps === "number" ? c.rx_bps : null;
         let txRate: number | null = typeof c.tx_bps === "number" ? c.tx_bps : null;
-        const prev = prevMap.get(c.ip);
+        const prev = prevMap.get(clientKey(c));
         if (rxRate === null && dtSec > 0.2 && prev) {
           if (c.rx_bytes >= prev.rx_bytes) rxRate = (c.rx_bytes - prev.rx_bytes) / dtSec;
           if (c.tx_bytes >= prev.tx_bytes) txRate = (c.tx_bytes - prev.tx_bytes) / dtSec;
         }
-        return { ...c, rxRate, txRate };
+        const shown = clientStackBytes(c, stackFilter);
+        return { ...c, rxRate, txRate, shownRx: shown.rx, shownTx: shown.tx };
       });
 
-    if (sortMode === "rxrate") {
+    if (sortMode === "total") {
+      list.sort((a, b) => b.shownRx + b.shownTx - (a.shownRx + a.shownTx));
+    } else if (sortMode === "rxrate") {
       list.sort((a, b) => (b.rxRate || 0) - (a.rxRate || 0));
     } else if (sortMode === "conns") {
       list.sort((a, b) => (b.conns || 0) - (a.conns || 0));
@@ -90,11 +136,11 @@ export function TrafficPage({
       list.sort((a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true }));
     }
     return list;
-  }, [traffic, prevTraffic, dtSec, source, query, sortMode]);
+  }, [traffic, prevTraffic, dtSec, source, stackFilter, query, sortMode]);
 
   const maxClientBytes = Math.max(
     1,
-    ...clients.map((c) => c.rx_bytes + c.tx_bytes),
+    ...clients.map((c) => c.shownRx + c.shownTx),
   );
   const ct = traffic?.conntrack;
   const ctPct = ct?.available && ct?.max ? Math.min(100, Math.round((ct.count / ct.max) * 100)) : 0;
@@ -293,6 +339,27 @@ export function TrafficPage({
                 ))}
               </div>
 
+              {hasAnyIPv6 && (
+                <div className="btn-group btn-group-sm" role="group" aria-label="协议栈筛选">
+                  {[
+                    { id: "all" as const, label: "全部" },
+                    { id: "v4" as const, label: "IPv4" },
+                    { id: "v6" as const, label: "IPv6" },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`btn ${
+                        stackFilter === opt.id ? "btn-primary" : "btn-outline-secondary"
+                      }`}
+                      onClick={() => setStackFilter(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <select
                 className="form-select form-select-sm ms-auto"
                 style={{ width: "auto" }}
@@ -328,8 +395,12 @@ export function TrafficPage({
                 </thead>
                 <tbody>
                   {clients.map((c) => {
-                    const total = c.rx_bytes + c.tx_bytes;
+                    const total = c.shownRx + c.shownTx;
                     const pct = Math.max(4, Math.round((total / maxClientBytes) * 100));
+                    const v4 = clientStackBytes(c, "v4");
+                    const v6 = clientStackBytes(c, "v6");
+                    const hasV6Bytes = v6.rx + v6.tx > 0;
+                    const v6Addrs = c.ipv6_addrs || [];
                     let stTxt = SRC_LABEL[c.source] || c.source;
                     if (c.source === "dhcp" && c.expiry) stTxt += ` · 剩 ${fmtExpiry(c.expiry)}`;
                     else if (c.neigh_state) stTxt += ` · ${c.neigh_state}`;
@@ -341,7 +412,7 @@ export function TrafficPage({
                           : "status-secondary";
                     const init = (c.name || c.ip).slice(0, 1).toUpperCase();
                     return (
-                      <tr key={c.ip}>
+                      <tr key={clientKey(c)}>
                         <td>
                           <div className="d-flex align-items-center gap-2">
                             <span
@@ -352,7 +423,18 @@ export function TrafficPage({
                               {init}
                             </span>
                             <div>
-                              <div className="fw-medium">{c.name || "未命名设备"}</div>
+                              <div className="fw-medium d-flex align-items-center gap-1 flex-wrap">
+                                <span>{c.name || "未命名设备"}</span>
+                                {v6Addrs.length > 0 && (
+                                  <span
+                                    className="badge bg-azure-lt font-mono-num"
+                                    style={{ fontSize: "0.65rem" }}
+                                    title={v6Addrs.join("\n")}
+                                  >
+                                    IPv6{v6Addrs.length > 1 ? ` ×${v6Addrs.length}` : ""}
+                                  </span>
+                                )}
+                              </div>
                               <div className="text-secondary small font-mono-num">
                                 {c.ip} {c.mac ? `· ${c.mac}` : ""}
                               </div>
@@ -391,14 +473,24 @@ export function TrafficPage({
                           <div className="progressbg">
                             <div className="progress progressbg-progress">
                               <div
-                                className="progress-bar bg-primary-lt"
+                                className={`progress-bar ${
+                                  stackFilter === "v6" ? "bg-azure-lt" : "bg-primary-lt"
+                                }`}
                                 style={{ width: `${pct}%` }}
                               />
                             </div>
                             <div className="progressbg-text font-mono-num small">
-                              ↓ {fmtBytes(c.rx_bytes)} / ↑ {fmtBytes(c.tx_bytes)}
+                              ↓ {fmtBytes(c.shownRx)} / ↑ {fmtBytes(c.shownTx)}
                             </div>
                           </div>
+                          {stackFilter === "all" && hasV6Bytes && (
+                            <div
+                              className="text-secondary font-mono-num mt-1"
+                              style={{ fontSize: "0.7rem" }}
+                            >
+                              v4 ↓{fmtBytes(v4.rx)} ↑{fmtBytes(v4.tx)} · v6 ↓{fmtBytes(v6.rx)} ↑{fmtBytes(v6.tx)}
+                            </div>
+                          )}
                         </td>
                         <td>
                           <div className="btn-list flex-nowrap">
@@ -411,13 +503,15 @@ export function TrafficPage({
                                 <IconPin size={13} className="me-1" /> 固定
                               </button>
                             )}
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-outline-primary"
-                              onClick={() => onPrefillForward(c)}
-                            >
-                              <IconArrowsLeftRight size={13} className="me-1" /> 映射
-                            </button>
+                            {!c.ip.includes(":") && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-outline-primary"
+                                onClick={() => onPrefillForward(c)}
+                              >
+                                <IconArrowsLeftRight size={13} className="me-1" /> 映射
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>

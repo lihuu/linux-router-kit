@@ -133,11 +133,11 @@ cargo clippy --manifest-path tools/lrk-mitm/Cargo.toml --all-targets -- -D warni
 - **`main` 已完成（`v0.5.0` 之后）**：
   - 诊断中心基于 `tcpdump` 的非解密 `.pcap` 抓包导出（白名单网卡/协议/端口过滤，上限 15 秒 / 2000 包 / 4 MB）
   - Web 管理台 `:8443` 仅 LAN 侧 IPv6 监听（逐地址绑定，绝不绑 `[::]` 或暴露 WAN IPv6，支持前缀变动热重载与 LAN 作用域防火墙放行）
+  - 按 MAC 聚合的客户端双栈（IPv4/IPv6）流量统计（`client_up6` / `client_down6` 动态集合、总量与分项拆分及流量页协议切换）
+  - Tailscale IPv6 子网路由通告与 IPv6 Exit Node（严格限定 `fd7a:115c:a1e0::/48`，LAN IPv6 保持无 NAT66）
 - **已移至二期的规划项**：
-  - 按 MAC 聚合的客户端双栈（IPv4/IPv6）细粒度流量统计图表
   - `lrk-mitm` IPv6 劫持与客户端白名单
   - 有状态 DHCPv6（IA_NA 服务器）/ IPv6 静态租约，以及上游无 PD 场景下的 NAT66 / NDP Proxy 评估
-  - Tailscale IPv6 子网路由通告与 IPv6 Exit Node
   - AI 辅助配置二期能力（在现有可安装 Agent Skill `skills/linux-router-kit-config` 基础上继续扩展引导流程）
 
 ## 安全提示

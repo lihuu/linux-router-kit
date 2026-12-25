@@ -178,25 +178,37 @@ func (s *Sampler) record(snap Snapshot, tgt Target, now time.Time) {
 	}
 	snap.Links = linksCopy
 
-	// Per-client rates from nftables client_down (rx) and client_up (tx).
-	clientIPs := map[string]struct{}{}
-	for ip := range snap.ClientUp {
-		clientIPs[ip] = struct{}{}
+	// Per-client rates from nftables client_down/client_down6 (rx) and client_up/client_up6 (tx).
+	clientTotals := map[string]byteBaseline{}
+	for ip, c := range snap.ClientUp {
+		b := clientTotals[ip]
+		b.tx = c.Bytes
+		clientTotals[ip] = b
 	}
-	for ip := range snap.ClientDown {
-		clientIPs[ip] = struct{}{}
+	for ip, c := range snap.ClientDown {
+		b := clientTotals[ip]
+		b.rx = c.Bytes
+		clientTotals[ip] = b
 	}
-	nextClientPrev := make(map[string]byteBaseline, len(clientIPs))
-	nextClientRates := make(map[string]ClientRate, len(clientIPs))
-	for ip := range clientIPs {
-		rx := snap.ClientDown[ip].Bytes
-		tx := snap.ClientUp[ip].Bytes
+	for ip, c := range snap.ClientUp6 {
+		b := clientTotals[ip]
+		b.tx = c.Bytes
+		clientTotals[ip] = b
+	}
+	for ip, c := range snap.ClientDown6 {
+		b := clientTotals[ip]
+		b.rx = c.Bytes
+		clientTotals[ip] = b
+	}
+	nextClientPrev := make(map[string]byteBaseline, len(clientTotals))
+	nextClientRates := make(map[string]ClientRate, len(clientTotals))
+	for ip, curr := range clientTotals {
 		var rate ClientRate
 		if prev, ok := s.clientPrev[ip]; ok && dtSec > 0 {
-			rate.RxBps = safeRate(rx, prev.rx, dtSec)
-			rate.TxBps = safeRate(tx, prev.tx, dtSec)
+			rate.RxBps = safeRate(curr.rx, prev.rx, dtSec)
+			rate.TxBps = safeRate(curr.tx, prev.tx, dtSec)
 		}
-		nextClientPrev[ip] = byteBaseline{rx: rx, tx: tx}
+		nextClientPrev[ip] = curr
 		nextClientRates[ip] = rate
 	}
 
@@ -329,6 +341,18 @@ func cloneSnapshot(in Snapshot) Snapshot {
 		out.ClientDown = make(map[string]CounterPair, len(in.ClientDown))
 		for k, v := range in.ClientDown {
 			out.ClientDown[k] = v
+		}
+	}
+	if len(in.ClientUp6) > 0 {
+		out.ClientUp6 = make(map[string]CounterPair, len(in.ClientUp6))
+		for k, v := range in.ClientUp6 {
+			out.ClientUp6[k] = v
+		}
+	}
+	if len(in.ClientDown6) > 0 {
+		out.ClientDown6 = make(map[string]CounterPair, len(in.ClientDown6))
+		for k, v := range in.ClientDown6 {
+			out.ClientDown6[k] = v
 		}
 	}
 	if len(in.PortForwardCounters) > 0 {

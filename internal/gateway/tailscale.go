@@ -149,7 +149,7 @@ func parseTailscaleStatusJSON(statusRaw, prefsRaw []byte, st *tailscaleStatus) {
 					}
 					continue
 				}
-				if pfx, err := netip.ParsePrefix(r); err == nil && pfx.Addr().Is4() {
+				if pfx, err := netip.ParsePrefix(r); err == nil && !pfx.Addr().Is4In6() && pfx.Bits() > 0 {
 					subnets = append(subnets, pfx.Masked().String())
 				}
 			}

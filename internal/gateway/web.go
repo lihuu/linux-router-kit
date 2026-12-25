@@ -625,21 +625,26 @@ type neighEntry struct {
 }
 
 type clientTraffic struct {
-	IP         string  `json:"ip"`
-	MAC        string  `json:"mac"`
-	Name       string  `json:"name"`
-	Source     string  `json:"source"`
-	NeighState string  `json:"neigh_state,omitempty"`
-	RxBytes    uint64  `json:"rx_bytes"`
-	TxBytes    uint64  `json:"tx_bytes"`
-	RxPackets  uint64  `json:"rx_packets"`
-	TxPackets  uint64  `json:"tx_packets"`
-	RxBps      float64 `json:"rx_bps,omitempty"`
-	TxBps      float64 `json:"tx_bps,omitempty"`
-	Conns      int     `json:"conns,omitempty"`
-	TCPConns   int     `json:"tcp_conns,omitempty"`
-	UDPConns   int     `json:"udp_conns,omitempty"`
-	Expiry     int64   `json:"expiry"`
+	IP          string   `json:"ip"`
+	MAC         string   `json:"mac"`
+	Name        string   `json:"name"`
+	Source      string   `json:"source"`
+	NeighState  string   `json:"neigh_state,omitempty"`
+	RxBytes     uint64   `json:"rx_bytes"`
+	TxBytes     uint64   `json:"tx_bytes"`
+	RxPackets   uint64   `json:"rx_packets"`
+	TxPackets   uint64   `json:"tx_packets"`
+	RxBps       float64  `json:"rx_bps,omitempty"`
+	TxBps       float64  `json:"tx_bps,omitempty"`
+	IPv4RxBytes uint64   `json:"ipv4_rx_bytes,omitempty"`
+	IPv4TxBytes uint64   `json:"ipv4_tx_bytes,omitempty"`
+	IPv6RxBytes uint64   `json:"ipv6_rx_bytes,omitempty"`
+	IPv6TxBytes uint64   `json:"ipv6_tx_bytes,omitempty"`
+	IPv6Addrs   []string `json:"ipv6_addrs,omitempty"`
+	Conns       int      `json:"conns,omitempty"`
+	TCPConns    int      `json:"tcp_conns,omitempty"`
+	UDPConns    int      `json:"udp_conns,omitempty"`
+	Expiry      int64    `json:"expiry"`
 }
 
 type daeDailyStat struct {
@@ -1287,7 +1292,69 @@ func parseIPNeigh(raw string) []neighEntry {
 	return out
 }
 
+func normalizeTrafficMAC(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	m, err := net.ParseMAC(s)
+	if err != nil {
+		return ""
+	}
+	allZero := true
+	for _, b := range m {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return ""
+	}
+	return strings.ToLower(m.String())
+}
+
+func parseIP6Neigh(raw string) []neighEntry {
+	var items []struct {
+		Dst    string   `json:"dst"`
+		LLAddr string   `json:"lladdr"`
+		State  []string `json:"state"`
+	}
+	if json.Unmarshal([]byte(raw), &items) != nil {
+		return nil
+	}
+	out := make([]neighEntry, 0, len(items))
+	for _, it := range items {
+		a, err := netip.ParseAddr(strings.TrimSpace(it.Dst))
+		if err != nil || !a.Is6() || a.Is4In6() || a.IsUnspecified() || a.IsLoopback() || a.IsMulticast() {
+			continue
+		}
+		mac := normalizeTrafficMAC(it.LLAddr)
+		if mac == "" {
+			continue
+		}
+		state := strings.Join(it.State, ",")
+		if strings.Contains(state, "NOARP") {
+			continue
+		}
+		out = append(out, neighEntry{
+			IP:    a.String(),
+			MAC:   mac,
+			State: state,
+		})
+	}
+	return out
+}
+
 func parseNFTSetCounters(raw string) map[string][2]uint64 {
+	return parseNFTSetCountersFamily(raw, false)
+}
+
+func parseNFTSetCounters6(raw string) map[string][2]uint64 {
+	return parseNFTSetCountersFamily(raw, true)
+}
+
+func parseNFTSetCountersFamily(raw string, wantIPv6 bool) map[string][2]uint64 {
 	res := map[string][2]uint64{}
 	var doc struct {
 		NFTables []struct {
@@ -1315,9 +1382,18 @@ func parseNFTSetCounters(raw string) map[string][2]uint64 {
 			if el.Elem == nil || el.Elem.Counter == nil {
 				continue
 			}
-			if a, err := netip.ParseAddr(el.Elem.Val); err == nil && a.Is4() {
-				res[a.String()] = [2]uint64{el.Elem.Counter.Packets, el.Elem.Counter.Bytes}
+			a, err := netip.ParseAddr(el.Elem.Val)
+			if err != nil {
+				continue
 			}
+			if wantIPv6 {
+				if !a.Is6() || a.Is4In6() || a.IsUnspecified() || a.IsLoopback() || a.IsMulticast() {
+					continue
+				}
+			} else if !a.Is4() {
+				continue
+			}
+			res[a.String()] = [2]uint64{el.Elem.Counter.Packets, el.Elem.Counter.Bytes}
 		}
 	}
 	return res
@@ -1422,6 +1498,380 @@ func mergeClients(static []router.StaticLease, leases []leaseEntry, neigh []neig
 	return out
 }
 
+const maxClientIPv6Addrs = 4
+
+func trafficSourceRank(source string) int {
+	switch source {
+	case "static":
+		return 4
+	case "dhcp":
+		return 3
+	case "arp":
+		return 2
+	case "traffic":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func trafficNeighStateRank(state string) int {
+	switch {
+	case strings.Contains(state, "REACHABLE"):
+		return 4
+	case strings.Contains(state, "DELAY"):
+		return 3
+	case strings.Contains(state, "PROBE"):
+		return 2
+	case strings.Contains(state, "STALE"):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func trafficIPv6SortTier(raw string) int {
+	a, err := netip.ParseAddr(raw)
+	if err != nil || !a.Is6() {
+		return 3
+	}
+	return ipv6AddrTier(a)
+}
+
+func ipv6NeighEntriesFromNetstate(in []netstate.NeighborState, lanIf string) []neighEntry {
+	out := make([]neighEntry, 0)
+	for _, n := range in {
+		if lanIf != "" && n.Dev != "" && n.Dev != lanIf {
+			continue
+		}
+		if n.Family == 4 {
+			continue
+		}
+		a, err := netip.ParseAddr(strings.TrimSpace(n.IP))
+		if err != nil || !a.Is6() || a.Is4In6() || a.IsUnspecified() || a.IsLoopback() || a.IsMulticast() {
+			continue
+		}
+		mac := normalizeTrafficMAC(n.MAC)
+		if mac == "" {
+			continue
+		}
+		out = append(out, neighEntry{IP: a.String(), MAC: mac, State: n.State})
+	}
+	return out
+}
+
+func mergeClientsDualStack(
+	static []router.StaticLease,
+	leases []leaseEntry,
+	neigh4 []neighEntry,
+	neigh6 []neighEntry,
+	up4, down4, up6, down6 map[string][2]uint64,
+	rates map[string]netstate.ClientRate,
+	ct netstate.ConntrackSummary,
+) []clientTraffic {
+	type agg struct {
+		c        clientTraffic
+		srcRank  int
+		ipRank   int
+		ipIsV4   bool
+		v4Addrs  map[string]struct{}
+		v6Addrs  map[string]struct{}
+		v6Display map[string]struct{}
+	}
+	ipToMAC := map[string]string{}
+	recordMAC := func(ip, mac string) {
+		if ip == "" || mac == "" {
+			return
+		}
+		if _, exists := ipToMAC[ip]; !exists {
+			ipToMAC[ip] = mac
+		}
+	}
+	canonicalIP := func(raw string) (string, bool) {
+		a, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil {
+			s := strings.TrimSpace(raw)
+			if s == "" {
+				return "", false
+			}
+			return s, !strings.Contains(s, ":")
+		}
+		if a.Is4In6() {
+			a = a.Unmap()
+		}
+		return a.String(), a.Is4()
+	}
+
+	// Build IP -> normalized MAC map from all sources (static > lease > ARP > NDP).
+	for _, s := range static {
+		if ip, ok := canonicalIP(s.IP); ok {
+			recordMAC(ip, normalizeTrafficMAC(s.MAC))
+		}
+	}
+	for _, l := range leases {
+		if ip, ok := canonicalIP(l.IP); ok {
+			recordMAC(ip, normalizeTrafficMAC(l.MAC))
+		}
+	}
+	for _, n := range neigh4 {
+		if ip, ok := canonicalIP(n.IP); ok {
+			recordMAC(ip, normalizeTrafficMAC(n.MAC))
+		}
+	}
+	for _, n := range neigh6 {
+		if ip, ok := canonicalIP(n.IP); ok {
+			recordMAC(ip, normalizeTrafficMAC(n.MAC))
+		}
+	}
+
+	byKey := map[string]*agg{}
+	ensure := func(ip, mac, source string, isV4 bool) *agg {
+		if mac == "" {
+			mac = ipToMAC[ip]
+		}
+		key := mac
+		if key == "" {
+			key = ip
+		}
+		a, ok := byKey[key]
+		if !ok {
+			a = &agg{
+				c:         clientTraffic{IP: ip, MAC: mac, Source: source},
+				srcRank:   trafficSourceRank(source),
+				ipRank:    trafficSourceRank(source),
+				ipIsV4:    isV4,
+				v4Addrs:   map[string]struct{}{},
+				v6Addrs:   map[string]struct{}{},
+				v6Display: map[string]struct{}{},
+			}
+			byKey[key] = a
+		} else {
+			if a.c.MAC == "" && mac != "" {
+				a.c.MAC = mac
+			}
+			sr := trafficSourceRank(source)
+			if sr > a.srcRank {
+				a.c.Source = source
+				a.srcRank = sr
+			}
+			// Prefer IPv4 over IPv6 for primary display IP; within IPv4 prefer higher source rank.
+			if (isV4 && !a.ipIsV4) || (isV4 == a.ipIsV4 && sr > a.ipRank) {
+				a.c.IP = ip
+				a.ipIsV4 = isV4
+				a.ipRank = sr
+			}
+		}
+		if isV4 {
+			a.v4Addrs[ip] = struct{}{}
+		} else {
+			a.v6Addrs[ip] = struct{}{}
+		}
+		return a
+	}
+
+	updateNeighState := func(a *agg, state string) {
+		if state == "" {
+			return
+		}
+		if a.c.NeighState == "" || trafficNeighStateRank(state) > trafficNeighStateRank(a.c.NeighState) {
+			a.c.NeighState = state
+		}
+	}
+
+	for _, s := range static {
+		ip, isV4 := canonicalIP(s.IP)
+		if ip == "" {
+			continue
+		}
+		a := ensure(ip, normalizeTrafficMAC(s.MAC), "static", isV4)
+		if s.Name != "" {
+			a.c.Name = s.Name
+		}
+	}
+	for _, l := range leases {
+		ip, isV4 := canonicalIP(l.IP)
+		if ip == "" {
+			continue
+		}
+		a := ensure(ip, normalizeTrafficMAC(l.MAC), "dhcp", isV4)
+		if a.c.Name == "" && l.Hostname != "" {
+			a.c.Name = l.Hostname
+		}
+		if l.Expiry > a.c.Expiry {
+			a.c.Expiry = l.Expiry
+		}
+	}
+	for _, n := range neigh4 {
+		ip, isV4 := canonicalIP(n.IP)
+		if ip == "" {
+			continue
+		}
+		a := ensure(ip, normalizeTrafficMAC(n.MAC), "arp", isV4)
+		updateNeighState(a, n.State)
+	}
+	for _, n := range neigh6 {
+		ip, isV4 := canonicalIP(n.IP)
+		if ip == "" || isV4 {
+			continue
+		}
+		parsed, err := netip.ParseAddr(ip)
+		isLinkLocal := err == nil && parsed.IsLinkLocalUnicast()
+		mac := normalizeTrafficMAC(n.MAC)
+		// Avoid creating standalone rows for link-local-only NDP entries without traffic.
+		if isLinkLocal {
+			if existing, ok := byKey[mac]; ok && mac != "" {
+				existing.v6Addrs[ip] = struct{}{}
+				updateNeighState(existing, n.State)
+			}
+			continue
+		}
+		a := ensure(ip, mac, "arp", false)
+		a.v6Display[ip] = struct{}{}
+		updateNeighState(a, n.State)
+	}
+	for rawIP, v := range up4 {
+		ip, isV4 := canonicalIP(rawIP)
+		if ip == "" || !isV4 {
+			continue
+		}
+		a := ensure(ip, "", "traffic", true)
+		a.c.TxPackets += v[0]
+		a.c.IPv4TxBytes += v[1]
+	}
+	for rawIP, v := range down4 {
+		ip, isV4 := canonicalIP(rawIP)
+		if ip == "" || !isV4 {
+			continue
+		}
+		a := ensure(ip, "", "traffic", true)
+		a.c.RxPackets += v[0]
+		a.c.IPv4RxBytes += v[1]
+	}
+	for rawIP, v := range up6 {
+		ip, isV4 := canonicalIP(rawIP)
+		if ip == "" || isV4 {
+			continue
+		}
+		a := ensure(ip, "", "traffic", false)
+		a.v6Display[ip] = struct{}{}
+		a.c.TxPackets += v[0]
+		a.c.IPv6TxBytes += v[1]
+	}
+	for rawIP, v := range down6 {
+		ip, isV4 := canonicalIP(rawIP)
+		if ip == "" || isV4 {
+			continue
+		}
+		a := ensure(ip, "", "traffic", false)
+		a.v6Display[ip] = struct{}{}
+		a.c.RxPackets += v[0]
+		a.c.IPv6RxBytes += v[1]
+	}
+
+	out := make([]clientTraffic, 0, len(byKey))
+	for _, a := range byKey {
+		a.c.RxBytes = a.c.IPv4RxBytes + a.c.IPv6RxBytes
+		a.c.TxBytes = a.c.IPv4TxBytes + a.c.IPv6TxBytes
+		if len(a.v6Display) > 0 {
+			addrs := make([]string, 0, len(a.v6Display))
+			for addr := range a.v6Display {
+				addrs = append(addrs, addr)
+			}
+			sort.Slice(addrs, func(i, j int) bool {
+				ti, tj := trafficIPv6SortTier(addrs[i]), trafficIPv6SortTier(addrs[j])
+				if ti != tj {
+					return ti < tj
+				}
+				return addrs[i] < addrs[j]
+			})
+			if len(addrs) > maxClientIPv6Addrs {
+				addrs = addrs[:maxClientIPv6Addrs]
+			}
+			a.c.IPv6Addrs = addrs
+		}
+		if len(rates) > 0 || len(ct.ByIP) > 0 {
+			for ip := range a.v4Addrs {
+				if r, ok := rates[ip]; ok {
+					a.c.RxBps += r.RxBps
+					a.c.TxBps += r.TxBps
+				}
+				if c, ok := ct.ByIP[ip]; ok {
+					a.c.Conns += c.Total
+					a.c.TCPConns += c.TCP
+					a.c.UDPConns += c.UDP
+				}
+			}
+			for ip := range a.v6Addrs {
+				if r, ok := rates[ip]; ok {
+					a.c.RxBps += r.RxBps
+					a.c.TxBps += r.TxBps
+				}
+				if c, ok := ct.ByIP[ip]; ok {
+					a.c.Conns += c.Total
+					a.c.TCPConns += c.TCP
+					a.c.UDPConns += c.UDP
+				}
+			}
+		}
+		out = append(out, a.c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ti := out[i].RxBytes + out[i].TxBytes
+		tj := out[j].RxBytes + out[j].TxBytes
+		if ti != tj {
+			return ti > tj
+		}
+		ai, ei := netip.ParseAddr(out[i].IP)
+		aj, ej := netip.ParseAddr(out[j].IP)
+		if ei == nil && ej == nil {
+			return ai.Compare(aj) < 0
+		}
+		return out[i].IP < out[j].IP
+	})
+	return out
+}
+
+func trafficPayloadFromTelemetry(p Plan, tel netstate.Telemetry, leases []leaseEntry, daily daeStatsReport) map[string]any {
+	snap := tel.Snapshot
+	ifaces := ifaceTrafficFromLinks(snap.Links)
+	neigh4 := neighborsFromNetstate(snap.Neighbors, p.lan())
+	neigh6 := ipv6NeighEntriesFromNetstate(snap.Neighbors, p.lan())
+	up4 := counterMapFromNetstate(snap.ClientUp)
+	down4 := counterMapFromNetstate(snap.ClientDown)
+	up6 := counterMapFromNetstate(snap.ClientUp6)
+	down6 := counterMapFromNetstate(snap.ClientDown6)
+	clients := mergeClientsDualStack(p.Config.LAN.StaticLeases, leases, neigh4, neigh6, up4, down4, up6, down6, tel.ClientRates, snap.Conntrack)
+	ts := tel.Timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	h2 := tel.History2s
+	if h2 == nil {
+		h2 = []netstate.RatePoint{}
+	}
+	h1 := tel.History1m
+	if h1 == nil {
+		h1 = []netstate.MinuteRatePoint{}
+	}
+	return map[string]any{
+		"ts_ms":      ts.UnixMilli(),
+		"wan_iface":  p.wanL3(),
+		"lan_iface":  p.lan(),
+		"live_rate":  tel.LiveRate,
+		"interfaces": ifaces,
+		"clients":    clients,
+		"conntrack": map[string]any{
+			"available": snap.Conntrack.Available,
+			"count":     snap.Conntrack.Count,
+			"count_v6":  snap.Conntrack.CountV6,
+			"max":       snap.Conntrack.Max,
+		},
+		"history_2s": h2,
+		"history_1m": h1,
+		"dae_daily":  daily,
+	}
+}
+
 func trafficPayload() (any, error) {
 	p, _, e := webPlan()
 	if e != nil {
@@ -1437,14 +1887,28 @@ func trafficPayload() (any, error) {
 		}
 	}
 	if tel, ok := readLiveTelemetry(p); ok {
-		return buildTrafficPayloadFromTelemetry(p, tel, leases, daily), nil
+		return trafficPayloadFromTelemetry(p, tel, leases, daily), nil
 	}
 	// Fallback for non-Linux or when Netlink reader is unavailable.
 	ifaces := parseProcNetDev(textFile("/proc/net/dev"))
 	neighRaw, _ := runTimeout(5*time.Second, "", "ip", "-j", "neigh", "show", "dev", p.lan())
+	neigh6Raw, _ := runTimeout(5*time.Second, "", "ip", "-6", "-j", "neigh", "show", "dev", p.lan())
 	upRaw, _ := runTimeout(5*time.Second, "", "nft", "-j", "list", "set", "inet", "lrk", "client_up")
 	downRaw, _ := runTimeout(5*time.Second, "", "nft", "-j", "list", "set", "inet", "lrk", "client_down")
-	clients := mergeClients(p.Config.LAN.StaticLeases, leases, parseIPNeigh(neighRaw), parseNFTSetCounters(upRaw), parseNFTSetCounters(downRaw))
+	up6Raw, _ := runTimeout(5*time.Second, "", "nft", "-j", "list", "set", "inet", "lrk", "client_up6")
+	down6Raw, _ := runTimeout(5*time.Second, "", "nft", "-j", "list", "set", "inet", "lrk", "client_down6")
+	clients := mergeClientsDualStack(
+		p.Config.LAN.StaticLeases,
+		leases,
+		parseIPNeigh(neighRaw),
+		parseIP6Neigh(neigh6Raw),
+		parseNFTSetCounters(upRaw),
+		parseNFTSetCounters(downRaw),
+		parseNFTSetCounters6(up6Raw),
+		parseNFTSetCounters6(down6Raw),
+		nil,
+		netstate.ConntrackSummary{},
+	)
 	return map[string]any{
 		"ts_ms":      time.Now().UnixMilli(),
 		"wan_iface":  p.wanL3(),
