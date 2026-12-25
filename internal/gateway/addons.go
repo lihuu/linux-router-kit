@@ -134,68 +134,70 @@ func setAddonsEnabled(on bool) error {
 			}
 			return cause
 		}
-		for _, u := range addons {
-			if u == xrayService {
-				others, cerr := otherComponentConsumers(u, "addons")
-				if cerr != nil {
-					return rollback(cerr)
-				}
-				undo = append(undo, func() error {
-					_, err := setComponentConsumer(xrayService, "addons", !on)
-					return err
-				})
-				if _, cerr = setComponentConsumer(u, "addons", on); cerr != nil {
-					return rollback(cerr)
-				}
-				if !on && len(others) > 0 {
-					continue
-				}
-			}
-			enabled := do("systemctl", "is-enabled", "--quiet", u) == nil
-			running := active(u)
-			if enabled != on {
-				op, rev := "enable", "disable"
-				if !on {
-					op, rev = rev, op
-				}
-				undo = append(undo, func() error { return do("systemctl", rev, u) })
-				if e = do("systemctl", op, u); e != nil {
-					return rollback(e)
-				}
-			}
-			if running != on {
-				op, rev := "start", "stop"
-				if !on {
-					op, rev = rev, op
-				}
-				undo = append(undo, func() error { return do("systemctl", rev, u) })
-				if e = do("systemctl", op, u); e != nil {
-					return rollback(e)
-				}
-			}
-		}
-		if on {
-			time.Sleep(time.Second)
+		return withComponentLock(func() error {
 			for _, u := range addons {
-				if !active(u) {
-					return rollback(fmt.Errorf("%s startup failed", u))
+				if u == xrayService {
+					others, cerr := otherComponentConsumersLocked(u, "addons")
+					if cerr != nil {
+						return rollback(cerr)
+					}
+					snap, _, cerr := setComponentConsumerLocked(u, "addons", on)
+					if cerr != nil {
+						return rollback(cerr)
+					}
+					undo = append(undo, func() error {
+						return restoreComponentConsumerLocked(xrayService, "addons", snap)
+					})
+					if !on && len(others) > 0 {
+						continue
+					}
+				}
+				enabled := do("systemctl", "is-enabled", "--quiet", u) == nil
+				running := active(u)
+				if enabled != on {
+					op, rev := "enable", "disable"
+					if !on {
+						op, rev = rev, op
+					}
+					undo = append(undo, func() error { return do("systemctl", rev, u) })
+					if e = do("systemctl", op, u); e != nil {
+						return rollback(e)
+					}
+				}
+				if running != on {
+					op, rev := "start", "stop"
+					if !on {
+						op, rev = rev, op
+					}
+					undo = append(undo, func() error { return do("systemctl", rev, u) })
+					if e = do("systemctl", op, u); e != nil {
+						return rollback(e)
+					}
 				}
 			}
-		}
-		next := addonDNS(p.dns())
-		if next != string(previous) {
-			if _, e = run(next, "dnsmasq", "--test", "--conf-file=-"); e != nil {
-				return rollback(e)
+			if on {
+				time.Sleep(time.Second)
+				for _, u := range addons {
+					if !active(u) {
+						return rollback(fmt.Errorf("%s startup failed", u))
+					}
+				}
 			}
-			if e = private(dnsPath, []byte(next)); e != nil {
-				return rollback(e)
+			next := addonDNS(p.dns())
+			if next != string(previous) {
+				if _, e = run(next, "dnsmasq", "--test", "--conf-file=-"); e != nil {
+					return rollback(e)
+				}
+				if e = private(dnsPath, []byte(next)); e != nil {
+					return rollback(e)
+				}
+				if e = do("systemctl", "restart", dnsService); e != nil {
+					restore := private(dnsPath, previous)
+					return rollback(errors.Join(e, restore, do("systemctl", "restart", dnsService)))
+				}
 			}
-			if e = do("systemctl", "restart", dnsService); e != nil {
-				restore := private(dnsPath, previous)
-				return rollback(errors.Join(e, restore, do("systemctl", "restart", dnsService)))
-			}
-		}
-		return nil
+			return nil
+		})
 	})
 	if err == nil && !ran {
 		return errors.New("requires a committed router configuration")

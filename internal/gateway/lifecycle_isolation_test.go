@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"linux-router-kit/internal/nettxn"
 	"linux-router-kit/internal/router"
@@ -137,10 +138,14 @@ func TestSharedXrayConsumerDemandAndPendingTxnGuard(t *testing.T) {
 		t.Fatalf("expected both consumers requested, got %+v", got)
 	}
 
-	// Disabling components xray while addons still requires it must refuse stopping systemd unit.
+	// Disabling components xray while addons still requires it must refuse stopping systemd unit
+	// AND must preserve the caller's existing demand unchanged.
 	err := disableComponent("xray", &buf)
 	if err == nil || !strings.Contains(err.Error(), "addons") {
 		t.Fatalf("expected blocking consumer error mentioning addons, got %v", err)
+	}
+	if after := xrayConsumers(); after[0].State != "requested" || after[1].State != "requested" {
+		t.Fatalf("refused disable must preserve both demands unchanged, got %+v", after)
 	}
 	for _, c := range calls {
 		if strings.Contains(c, "disable") || strings.Contains(c, "stop") {
@@ -148,15 +153,106 @@ func TestSharedXrayConsumerDemandAndPendingTxnGuard(t *testing.T) {
 		}
 	}
 
-	// Once addons releases demand, components state reflects none and no blockers remain.
+	// Uninstall guards: removeComponent must abort with zero file/pkg/CA/reload side effects.
+	origRemove, origRemoveAll, origUnitInst, origApt, origRunTO := componentRemove, componentRemoveAll, componentUnitInstalled, componentAptRemove, componentRunTimeout
+	t.Cleanup(func() {
+		componentRemove, componentRemoveAll, componentUnitInstalled, componentAptRemove, componentRunTimeout = origRemove, origRemoveAll, origUnitInst, origApt, origRunTO
+	})
+	var removed, aptCalled, reloadCalled bool
+	componentRemove = func(string) error { removed = true; return nil }
+	componentRemoveAll = func(string) error { removed = true; return nil }
+	componentAptRemove = func(string) error { aptCalled = true; return nil }
+	componentUnitInstalled = func(string) bool { return true }
+	componentRunTimeout = func(_ time.Duration, _, _ string, _ ...string) (string, error) { removed = true; return "", nil }
+	componentDo = func(name string, args ...string) error {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		if len(args) > 0 && args[0] == "daemon-reload" {
+			reloadCalled = true
+		}
+		return nil
+	}
+
+	// 1. Blocked by other consumer ("addons").
+	if err := removeComponent("xray", true, &buf); err == nil || !strings.Contains(err.Error(), "addons") {
+		t.Fatalf("expected removeComponent xray blocked by addons, got %v", err)
+	}
+	if removed || aptCalled || reloadCalled {
+		t.Fatalf("blocked removeComponent had side effects: removed=%t apt=%t reload=%t", removed, aptCalled, reloadCalled)
+	}
+
+	// 2. Once addons releases demand, writing another unit never flips an untracked unit to "none".
+	freshReg := filepath.Join(dir, "fresh-consumers.json")
+	componentConsumersFile = freshReg
+	if _, err := setComponentConsumer(mitmService, "components", true); err != nil {
+		t.Fatal(err)
+	}
+	if x := xrayConsumers(); x[0].State != "unknown" || x[1].State != "unknown" {
+		t.Fatalf("writing mitm demand must not mark untracked xray as none: %+v", x)
+	}
+
+	// 3. Snapshot rollback restores exact prior demand on duplicate enable failure (never flips true -> false).
+	if err := withComponentLock(func() error {
+		if _, _, err := setComponentConsumerLocked(xrayService, "addons", true); err != nil {
+			return err
+		}
+		snap, _, err := setComponentConsumerLocked(xrayService, "addons", true)
+		if err != nil {
+			return err
+		}
+		if err := restoreComponentConsumerLocked(xrayService, "addons", snap); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if x := xrayConsumers(); x[1].State != "requested" {
+		t.Fatalf("duplicate enable rollback wiped prior addons demand: %+v", x)
+	}
+
+	// 4. Corrupt registry aborts removeComponent with zero side effects.
+	componentConsumersFile = filepath.Join(dir, "consumers.json")
+	origRegBytes, err := os.ReadFile(componentConsumersFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(componentConsumersFile, []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeComponent("xray", true, &buf); err == nil {
+		t.Fatal("expected corrupt registry to block removeComponent")
+	}
+	if removed || aptCalled || reloadCalled {
+		t.Fatal("corrupt registry removeComponent had side effects")
+	}
+	if err := os.WriteFile(componentConsumersFile, origRegBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. disableComponent failure aborts removeComponent with zero file removal.
 	if _, err := setComponentConsumer(xrayService, "addons", false); err != nil {
 		t.Fatal(err)
 	}
-	if others, err := otherComponentConsumers(xrayService, "components"); err != nil || len(others) != 0 {
-		t.Fatalf("expected no remaining blockers, got %v err=%v", others, err)
+	componentDo = func(name string, args ...string) error {
+		if len(args) > 0 && args[0] == "disable" {
+			return errors.New("systemctl disable failed")
+		}
+		if len(args) > 0 && args[0] == "daemon-reload" {
+			reloadCalled = true
+		}
+		return nil
+	}
+	if err := removeComponent("xray", true, &buf); err == nil || !strings.Contains(err.Error(), "disable failed") {
+		t.Fatalf("expected disable failure to abort removeComponent, got %v", err)
+	}
+	if removed || reloadCalled {
+		t.Fatal("disable failure did not abort removeComponent before destructive steps")
+	}
+	if after := xrayConsumers(); after[0].State != "requested" {
+		t.Fatalf("failed disable must keep components demand intact, got %+v", after)
 	}
 
-	// Pending network transaction rejects component mutations.
+	// 6. Pending network transaction rejects component enable and remove.
 	pendingJournal, err := json.Marshal(map[string]any{
 		"Original": map[string]any{},
 		"Current":  map[string]any{},
@@ -172,6 +268,12 @@ func TestSharedXrayConsumerDemandAndPendingTxnGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := enableComponent("xray", &buf); err == nil || !strings.Contains(err.Error(), "pending network transaction") {
-		t.Fatalf("expected pending transaction rejection, got %v", err)
+		t.Fatalf("expected pending transaction rejection on enable, got %v", err)
+	}
+	if err := removeComponent("xray", true, &buf); err == nil || !strings.Contains(err.Error(), "pending network transaction") {
+		t.Fatalf("expected pending transaction rejection on remove, got %v", err)
+	}
+	if removed || aptCalled || reloadCalled {
+		t.Fatal("pending transaction removeComponent had side effects")
 	}
 }
