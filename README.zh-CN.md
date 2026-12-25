@@ -104,6 +104,7 @@ sudo router-kit ssh harden --confirm-keys
 | `packaging/` | `build-deb.sh`、systemd unit、PPP hook 与打包脚本 |
 | `examples/` | 供离线校验使用的合成配置与网卡清单 |
 | `docs/specs/` | 核心架构与功能设计规范 |
+| [核心与附加组件的单向依赖设计](docs/specs/2026-12-25-core-components-design.md) | 服务管理边界、五阶段改造计划与验收矩阵（提案） |
 | `docs/usage/readonly-cli.md` | 只读离线 CLI 使用说明 |
 
 ## 开发与测试
