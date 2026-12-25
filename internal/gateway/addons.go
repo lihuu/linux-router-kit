@@ -41,11 +41,27 @@ func loopbackConfig(raw []byte, ports ...int) ([]byte, error) {
 	return json.Marshal(doc)
 }
 
-func addonDNS(conf string) string {
-	if _, err := os.Lstat("/etc/systemd/system/multi-user.target.wants/linux-router-kit-home-dns.service"); err == nil {
+const homeDNSWantLink = "/etc/systemd/system/multi-user.target.wants/linux-router-kit-home-dns.service"
+
+var homeDNSLinkStat = os.Lstat
+
+func homeDNSLinkPresent() bool {
+	_, err := homeDNSLinkStat(homeDNSWantLink)
+	return err == nil
+}
+
+// renderAddonDNS routes .home.arpa/.local to loopback home-dns only when the
+// component is ready. Otherwise it keeps those names local to prevent leaking
+// private hostnames to public upstream DNS.
+func renderAddonDNS(conf string, homeDNSReady bool) string {
+	if homeDNSReady {
 		return conf + "server=/home.arpa/local/127.0.0.1#5354\n"
 	}
 	return conf + "local=/home.arpa/local/\n"
+}
+
+func addonDNS(conf string) string {
+	return renderAddonDNS(conf, homeDNSLinkPresent() && sysActive(homeDNSService))
 }
 
 func addonCommand(args []string, out io.Writer) error {

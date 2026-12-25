@@ -169,6 +169,8 @@ func (p Plan) rules() string {
 			}
 		}
 	}
+	// Persistent proxy constraints survive component crash/removal; only an
+	// explicit configuration change can lift them.
 	if p.Proxy != nil {
 		fmt.Fprintf(&b, " iifname %q oifname %q ip daddr != { %s } counter drop\n iifname %q meta l4proto {tcp, udp} th dport 53 counter drop\n", l, w, p.Proxy.allowed(), l)
 	} else if p.CustomDAE != "" {
@@ -248,7 +250,7 @@ func (p Plan) rules() string {
 	}
 	return b.String() + "}\n"
 }
-func (p Plan) dns() string {
+func (p Plan) baseDNS() string {
 	l := p.Config.LAN
 	ip := netip.MustParsePrefix(l.AddressCIDR).Addr()
 	conf := fmt.Sprintf(`interface=%s
@@ -274,14 +276,56 @@ dhcp-leasefile=/var/lib/linux-router-kit/dnsmasq.leases
 			conf += fmt.Sprintf("dhcp-host=%s,%s\n", mac, sl.IP)
 		}
 	}
-	if p.Proxy != nil {
-		conf = strings.Replace(conf, "resolv-file=/run/systemd/resolve/resolv.conf\n", p.Proxy.dns(), 1)
-	} else if p.CustomDAE != "" {
-		conf = strings.Replace(conf, "resolv-file=/run/systemd/resolve/resolv.conf\n", "no-resolv\ncache-size=0\nserver=127.0.0.1#15353\n", 1)
-	}
 	if !p.LinkOnly && p.Config.LANIPv6Active() {
 		lan := p.lan()
 		conf += fmt.Sprintf("enable-ra\ndhcp-range=::,constructor:%s,ra-stateless,ra-names,12h\ndhcp-option=option6:dns-server,[::]\nra-param=%s,10,600\n", lan, lan)
 	}
 	return conf
+}
+
+func (p Plan) dns() string {
+	conf := p.baseDNS()
+	if p.Proxy != nil {
+		conf = strings.Replace(conf, "resolv-file=/run/systemd/resolve/resolv.conf\n", p.Proxy.dns(), 1)
+	} else if p.CustomDAE != "" {
+		conf = strings.Replace(conf, "resolv-file=/run/systemd/resolve/resolv.conf\n", "no-resolv\ncache-size=0\nserver=127.0.0.1#15353\n", 1)
+	}
+	return conf
+}
+
+// renderDNSWithExtensions combines base DNS, persistent proxy constraints, and
+// runtime component extensions. When home-dns is unavailable, local domains stay
+// local instead of leaking to public upstream resolvers.
+func (p Plan) renderDNSWithExtensions(homeDNSReady bool) string {
+	return renderAddonDNS(p.dns(), homeDNSReady)
+}
+
+// PersistentPolicySummary describes security constraints enforced by core
+// nftables/dnsmasq regardless of whether optional proxy processes are running.
+type PersistentPolicySummary struct {
+	HasProxy         bool
+	CustomDAE        bool
+	DropLANPort53    bool
+	ForcedBlocked    []string
+	AllowedDirect    []string
+	RestrictedDNS    bool
+	AllowFallbackOrd bool
+}
+
+func (p Plan) persistentPolicy() PersistentPolicySummary {
+	sum := PersistentPolicySummary{
+		HasProxy:      p.Proxy != nil,
+		CustomDAE:     p.CustomDAE != "",
+		DropLANPort53: p.Proxy != nil || p.CustomDAE != "",
+		RestrictedDNS: p.Proxy != nil || p.CustomDAE != "",
+	}
+	if p.Proxy != nil {
+		sum.ForcedBlocked = append([]string{}, p.Proxy.Forced...)
+		sum.AllowedDirect = append([]string{}, p.Proxy.Direct...)
+		if p.Proxy.AllowFallback {
+			sum.AllowedDirect = append(sum.AllowedDirect, p.Proxy.Ordinary...)
+			sum.AllowFallbackOrd = len(p.Proxy.Ordinary) > 0
+		}
+	}
+	return sum
 }
