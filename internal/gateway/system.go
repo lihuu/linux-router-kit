@@ -80,6 +80,15 @@ func ifaceAddrsImpl(name string) ([]netip.Prefix, error) {
 }
 
 func run(input, name string, args ...string) (string, error) {
+	out, err := runWithOutput(input, name, args...)
+	if err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+// systemctl show can return observations for some units alongside a failure.
+func runWithOutput(input, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -88,7 +97,7 @@ func run(input, name string, args ...string) (string, error) {
 	cmd.Stderr = &stderr
 	out, e := cmd.Output()
 	if e != nil {
-		return "", fmt.Errorf("%s %v: %w %s", name, args, e, stderr.String())
+		return strings.TrimSpace(string(out)), fmt.Errorf("%s %v: %w %s", name, args, e, stderr.String())
 	}
 	return strings.TrimSpace(string(out)), nil
 }

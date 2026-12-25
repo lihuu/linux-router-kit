@@ -534,39 +534,39 @@ func webPassword(pw string) error {
 }
 
 type request struct {
-	Action            string      `json:"action"`
-	Plan              Plan        `json:"plan"`
-	Digest            string      `json:"digest"`
-	Token             string      `json:"token"`
-	Username          string      `json:"username"`
-	Password          string      `json:"password"`
-	CurrentPassword   string      `json:"current_password"`
-	NewPassword       string      `json:"new_password"`
-	Disable           bool        `json:"disable_proxy"`
-	DiagMode          string      `json:"diag_mode"`
-	DiagHost          string      `json:"diag_host"`
-	DAEAction         string      `json:"dae_action"`
-	DAESourceOp       string      `json:"dae_source_op"`
-	DAESourceKind     string      `json:"dae_source_kind"`
-	DAESourceName     string      `json:"dae_source_name"`
-	DAESourceURL      string      `json:"dae_source_url"`
+	Action            string           `json:"action"`
+	Plan              Plan             `json:"plan"`
+	Digest            string           `json:"digest"`
+	Token             string           `json:"token"`
+	Username          string           `json:"username"`
+	Password          string           `json:"password"`
+	CurrentPassword   string           `json:"current_password"`
+	NewPassword       string           `json:"new_password"`
+	Disable           bool             `json:"disable_proxy"`
+	DiagMode          string           `json:"diag_mode"`
+	DiagHost          string           `json:"diag_host"`
+	DAEAction         string           `json:"dae_action"`
+	DAESourceOp       string           `json:"dae_source_op"`
+	DAESourceKind     string           `json:"dae_source_kind"`
+	DAESourceName     string           `json:"dae_source_name"`
+	DAESourceURL      string           `json:"dae_source_url"`
 	DAERoutingBody    string           `json:"dae_routing_body"`
 	DAERulesProfile   *DAERulesProfile `json:"dae_rules_profile,omitempty"`
-	TSAction          string      `json:"ts_action"`
-	AddonAction       string      `json:"addon_action"`
-	PPPoEAction       string      `json:"pppoe_action"`
-	PPPoEPassword     string      `json:"pppoe_password"`
-	PPPoEUsername     string      `json:"pppoe_username"`
-	PPPoEMTU          uint16      `json:"pppoe_mtu"`
-	SSHAction         string      `json:"ssh_action"`
-	MITMAction        string      `json:"mitm_action"`
-	MITMConfig        *mitmConfig `json:"mitm_config"`
-	MITMModuleName    string      `json:"mitm_module_name"`
-	MITMModuleContent string      `json:"mitm_module_content"`
-	MITMClientIP      string      `json:"mitm_client_ip"`
-	MITMURL           string      `json:"mitm_url"`
-	MITMFlowID        uint64      `json:"mitm_flow_id"`
-	MITMCapture       bool        `json:"mitm_capture"`
+	TSAction          string           `json:"ts_action"`
+	AddonAction       string           `json:"addon_action"`
+	PPPoEAction       string           `json:"pppoe_action"`
+	PPPoEPassword     string           `json:"pppoe_password"`
+	PPPoEUsername     string           `json:"pppoe_username"`
+	PPPoEMTU          uint16           `json:"pppoe_mtu"`
+	SSHAction         string           `json:"ssh_action"`
+	MITMAction        string           `json:"mitm_action"`
+	MITMConfig        *mitmConfig      `json:"mitm_config"`
+	MITMModuleName    string           `json:"mitm_module_name"`
+	MITMModuleContent string           `json:"mitm_module_content"`
+	MITMClientIP      string           `json:"mitm_client_ip"`
+	MITMURL           string           `json:"mitm_url"`
+	MITMFlowID        uint64           `json:"mitm_flow_id"`
+	MITMCapture       bool             `json:"mitm_capture"`
 }
 
 type portInfo struct {
@@ -756,16 +756,18 @@ func readSystemInfo() systemInfo {
 	}
 }
 
-func addonStatuses() []unitStatus {
+func (s *serviceProbe) addons() []unitStatus {
+	s.load(addons...)
 	out := make([]unitStatus, 0, len(addons))
 	for _, u := range addons {
-		if !unitInstalled(u) {
+		unit := s.unit(u)
+		if !unit.present() {
 			continue
 		}
 		out = append(out, unitStatus{
 			Name:    u,
-			Enabled: unitEnabled(u),
-			Active:  active(u),
+			Enabled: unit.enabled(),
+			Active:  unit.active(),
 		})
 	}
 	return out
@@ -839,7 +841,7 @@ func filesExist(paths ...string) bool {
 	return true
 }
 
-func daeTimers() []daeTimerStatus {
+func (probe *serviceProbe) daeTimers() []daeTimerStatus {
 	specs := []struct {
 		timer, service string
 		deps           []string
@@ -848,12 +850,15 @@ func daeTimers() []daeTimerStatus {
 		{"linux-router-kit-dae-rules.timer", "linux-router-kit-dae-rules.service", []string{"/etc/dae/tools/apply-routing-rules.sh", "/etc/dae/rules-src/remote-rule-sources.conf"}},
 		{"linux-router-kit-dae-geo.timer", "linux-router-kit-dae-geo.service", []string{"/etc/dae/update-geoip.sh"}},
 	}
+	units := []string{daeService}
+	for _, s := range specs {
+		units = append(units, s.timer, s.service)
+	}
+	probe.load(units...)
 	out := make([]daeTimerStatus, 0, len(specs))
 	for _, s := range specs {
-		tp, _ := run("", "systemctl", "show", "--property=UnitFileState,ActiveState,NextElapseUSecRealtime,LastTriggerUSec", "--", s.timer)
-		sp, _ := run("", "systemctl", "show", "--property=ActiveState,Result,ExecMainStatus,ConditionResult", "--", s.service)
-		tm := parseSystemctlProps(tp)
-		sm := parseSystemctlProps(sp)
+		tm := probe.unit(s.timer)
+		sm := probe.unit(s.service)
 		out = append(out, daeTimerStatus{
 			Name:         s.timer,
 			Service:      s.service,
@@ -884,10 +889,12 @@ func daeStatusPayload() (any, error) {
 	if err != nil && logs == "" {
 		logs = err.Error()
 	}
+	probe := newServiceProbe(runWithOutput)
+	timers := probe.daeTimers()
 	return map[string]any{
 		"custom_dae": p.CustomDAE,
-		"active":     active(daeService),
-		"timers":     daeTimers(),
+		"active":     probe.unit(daeService).active(),
+		"timers":     timers,
 		"logs":       redactSecrets(logs),
 	}, nil
 }
@@ -1007,12 +1014,12 @@ func handleAddonOp(q request) (any, error) {
 		if err := setAddonsEnabled(true); err != nil {
 			return nil, err
 		}
-		return addonStatuses(), nil
+		return newServiceProbe(runWithOutput).addons(), nil
 	case "disable":
 		if err := setAddonsEnabled(false); err != nil {
 			return nil, err
 		}
-		return addonStatuses(), nil
+		return newServiceProbe(runWithOutput).addons(), nil
 	default:
 		return nil, errors.New("unsupported addon operation")
 	}
@@ -1584,7 +1591,8 @@ func api(q request) (any, error) {
 		if err := (runtime{}).Verify(); err != nil {
 			fault = err.Error()
 		}
-		return map[string]any{
+		inv := newServiceProbe(runWithOutput).inventory(p, true, timersDropInDir)
+		result := map[string]any{
 			"plan":           p,
 			"links":          links,
 			"ports":          ports,
@@ -1598,18 +1606,20 @@ func api(q request) (any, error) {
 			"daemon":         currentDaemonStatus(),
 			"forwarding":     strings.TrimSpace(webTextFile("/proc/sys/net/ipv4/ip_forward")) == "1",
 			"forwarding6":    strings.TrimSpace(webTextFile("/proc/sys/net/ipv6/conf/all/forwarding")) == "1",
-			"dns":            active(dnsService),
-			"dae":            active(daeService),
+			"dns":            inv.DNSActive,
+			"dae":            inv.DAEActive,
 			"error":          fault,
 			"system":         readSystemInfo(),
-			"addons":         addonStatuses(),
-			"components":     collectComponentStatuses(p),
+			"addons":         inv.Addons,
+			"components":     inv.Components,
 			"tailscale":      readTailscaleStatus(p),
 			"pppoe":          readPPPoEStatus(p),
 			"ssh_audit":      auditSSH(),
 			"web_auth":       map[string]bool{"legacy_token_active": len(strings.TrimSpace(webTextFile(webdir+"/token"))) >= 40},
 			"leases":         parseLeases(webTextFile(leaseFile), p.Config.LAN.StaticLeases),
-		}, nil
+		}
+		inv.addToStatus(result)
+		return result, nil
 	case "tailscale_op":
 		return handleTailscaleOp(q)
 	case "addon_op":

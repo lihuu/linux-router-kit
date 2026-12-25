@@ -39,8 +39,10 @@ func Run(args []string, out io.Writer) error {
 	if os.Getenv("DAE_LOCATION_ASSET") == "" {
 		os.Setenv("DAE_LOCATION_ASSET", resolveDAEAssetDir())
 	}
-	if err := os.MkdirAll(state, 0700); err != nil {
-		return err
+	if args[0] != "status" {
+		if err := os.MkdirAll(state, 0700); err != nil {
+			return err
+		}
 	}
 	r := runtime{}
 	switch args[0] {
@@ -96,8 +98,10 @@ func Run(args []string, out io.Writer) error {
 		if e != nil {
 			return e
 		}
-		result := map[string]any{"owned": owned, "plan": p, "forwarding": textFile("/proc/sys/net/ipv4/ip_forward"), "forwarding6": textFile("/proc/sys/net/ipv6/conf/all/forwarding"), "dns": active(dnsService)}
-		result["dae_active"] = active(daeService)
+		inv := newServiceProbe(runWithOutput).inventory(p, owned, timersDropInDir)
+		result := map[string]any{"owned": owned, "plan": p, "forwarding": textFile("/proc/sys/net/ipv4/ip_forward"), "forwarding6": textFile("/proc/sys/net/ipv6/conf/all/forwarding"), "dns": inv.DNSActive}
+		result["dae_active"] = inv.DAEActive
+		inv.addToStatus(result)
 		result["needrestart_protected"] = needrestartProtected()
 		result["pppoe"] = readPPPoEStatus(p)
 		result["ipv6"] = readIPv6Status(p)

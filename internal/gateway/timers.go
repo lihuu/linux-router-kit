@@ -17,7 +17,7 @@ const timersUsage = "usage: router-kit timers [status|list] [--json] | run <unit
 
 var (
 	timersDropInDir  = "/etc/linux-router-kit/timers.d"
-	timersRun        = run
+	timersRun        = runWithOutput
 	timersDo         = do
 	timerUnitPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9@_.-]{0,127}\.timer$`)
 )
@@ -110,11 +110,11 @@ type timerEntry struct {
 	Source string
 }
 
-func listManagedTimerUnits() ([]timerEntry, error) {
+func (s *serviceProbe) timerEntries(dir string) ([]timerEntry, error) {
 	seen := map[string]bool{}
 	var entries []timerEntry
 
-	out, _ := timersRun("", "systemctl", "list-unit-files", "--type=timer", "--no-legend", "--plain", "linux-router-kit*.timer")
+	out, _ := s.run("", "systemctl", "list-unit-files", "--type=timer", "--no-legend", "--plain", "linux-router-kit*.timer")
 	var builtin []string
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(strings.TrimSpace(line))
@@ -133,9 +133,9 @@ func listManagedTimerUnits() ([]timerEntry, error) {
 		entries = append(entries, timerEntry{Unit: u, Source: "builtin"})
 	}
 
-	ext, err := loadExtensionTimers(timersDropInDir)
+	ext, err := loadExtensionTimers(dir)
 	if err != nil {
-		return nil, err
+		return entries, err
 	}
 	sort.Strings(ext)
 	for _, u := range ext {
@@ -161,25 +161,33 @@ func parseSystemctlShow(raw string) map[string]string {
 }
 
 func collectTimerStatuses() ([]TimerStatus, error) {
-	entries, err := listManagedTimerUnits()
+	probe := newServiceProbe(timersRun)
+	entries, err := probe.timerEntries(timersDropInDir)
 	if err != nil {
 		return nil, err
 	}
+	return probe.timerStatuses(entries), nil
+}
+
+func (s *serviceProbe) timerStatuses(entries []timerEntry) []TimerStatus {
+	units := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		units = append(units, entry.Unit)
+	}
+	s.load(units...)
 	list := make([]TimerStatus, 0, len(entries))
+	var services []string
 	for _, e := range entries {
 		st := TimerStatus{
 			Unit:   e.Unit,
 			Source: e.Source,
 		}
-		raw, _ := timersRun("", "systemctl", "show",
-			"--property=Description,LoadState,UnitFileState,ActiveState,Triggers,NextElapseUSecRealtime,LastTriggerUSec",
-			e.Unit)
-		kv := parseSystemctlShow(raw)
+		kv := s.unit(e.Unit)
 		st.Description = kv["Description"]
 		st.LoadState = kv["LoadState"]
 		st.Activates = kv["Triggers"]
-		st.Enabled = kv["UnitFileState"] == "enabled" || kv["UnitFileState"] == "enabled-runtime"
-		st.Active = kv["ActiveState"] == "active"
+		st.Enabled = kv.enabled()
+		st.Active = kv.active()
 		if v := kv["NextElapseUSecRealtime"]; v != "" && v != "n/a" {
 			st.Next = v
 		}
@@ -190,14 +198,17 @@ func collectTimerStatuses() ([]TimerStatus, error) {
 			st.Activates = strings.TrimSuffix(e.Unit, ".timer") + ".service"
 		}
 		if st.Activates != "" {
-			svcRaw, _ := timersRun("", "systemctl", "show", "--property=ActiveState,Result", st.Activates)
-			svcKV := parseSystemctlShow(svcRaw)
-			st.ServiceState = svcKV["ActiveState"]
-			st.ServiceResult = svcKV["Result"]
+			services = append(services, st.Activates)
 		}
 		list = append(list, st)
 	}
-	return list, nil
+	s.load(services...)
+	for i := range list {
+		svc := s.units[list[i].Activates]
+		list[i].ServiceState = svc["ActiveState"]
+		list[i].ServiceResult = svc["Result"]
+	}
+	return list
 }
 
 func requireManagedTimer(raw string) (TimerStatus, error) {

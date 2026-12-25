@@ -58,25 +58,16 @@ func TestTimersCommandListRunAndAllowlist(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var calls []string
-	timersRun = func(_ string, name string, args ...string) (string, error) {
-		calls = append(calls, name+" "+strings.Join(args, " "))
-		if name == "systemctl" && len(args) > 0 && args[0] == "list-unit-files" {
-			return "linux-router-kit-dae-sub.timer enabled enabled\n", nil
+	timersRun = testSystemctlShow(func(unit string) (string, error) {
+		switch unit {
+		case "linux-router-kit-dae-sub.timer":
+			return "Description=Refresh DAE subscriptions\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nTriggers=linux-router-kit-dae-sub.service\nNextElapseUSecRealtime=Fri 2026-12-25 04:12:00 UTC\nLastTriggerUSec=Thu 2026-12-24 04:12:33 UTC", nil
+		case "custom-metrics.timer":
+			return "Description=Custom metrics\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nTriggers=custom-metrics.service\nNextElapseUSecRealtime=Thu 2026-12-24 08:00:00 UTC\nLastTriggerUSec=n/a", nil
+		default:
+			return "ActiveState=inactive\nResult=success", nil
 		}
-		if name == "systemctl" && len(args) > 0 && args[0] == "show" {
-			unit := args[len(args)-1]
-			switch unit {
-			case "linux-router-kit-dae-sub.timer":
-				return "Description=Refresh DAE subscriptions\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nTriggers=linux-router-kit-dae-sub.service\nNextElapseUSecRealtime=Fri 2026-12-25 04:12:00 UTC\nLastTriggerUSec=Thu 2026-12-24 04:12:33 UTC\n", nil
-			case "custom-metrics.timer":
-				return "Description=Custom metrics\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nTriggers=custom-metrics.service\nNextElapseUSecRealtime=Thu 2026-12-24 08:00:00 UTC\nLastTriggerUSec=n/a\n", nil
-			default:
-				return "ActiveState=inactive\nResult=success\n", nil
-			}
-		}
-		return "", nil
-	}
+	})
 	var doCalls []string
 	timersDo = func(name string, args ...string) error {
 		doCalls = append(doCalls, name+" "+strings.Join(args, " "))

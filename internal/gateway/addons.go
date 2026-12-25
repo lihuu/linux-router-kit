@@ -12,7 +12,7 @@ import (
 
 const addonDir = "/etc/linux-router-kit/addons/"
 
-var addons = []string{"linux-router-kit-xray.service", "linux-router-kit-node-dns.service", "linux-router-kit-home-dns.service"}
+var addons = []string{xrayService, nodeDNSService, homeDNSService}
 
 func loopbackConfig(raw []byte, ports ...int) ([]byte, error) {
 	var doc map[string]json.RawMessage
@@ -53,8 +53,12 @@ func addonCommand(args []string, out io.Writer) error {
 		return errors.New("addons status|enable|disable")
 	}
 	if args[1] == "status" {
+		probe := newServiceProbe(runWithOutput)
+		probe.load(addons...)
 		for _, u := range addons {
-			fmt.Fprintf(out, "%s enabled=%t active=%t\n", u, do("systemctl", "is-enabled", "--quiet", u) == nil, active(u))
+			// This legacy command uses the exit status of is-enabled, which
+			// also succeeds for some unit states that lack enablement links.
+			fmt.Fprintf(out, "%s enabled=%t active=%t\n", u, do("systemctl", "is-enabled", "--quiet", u) == nil, probe.unit(u).active())
 		}
 		return nil
 	}
