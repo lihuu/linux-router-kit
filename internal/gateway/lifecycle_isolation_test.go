@@ -24,6 +24,7 @@ func TestEnableWithOptsIsolatesOptionalComponents(t *testing.T) {
 	origStopDHCP6C := sysStopDHCP6C
 	origSyncTS := sysSyncTailscale
 	origCfgDAE := sysConfigureDAE
+	origRestrict := sysApplyRestrictedGuard
 	origLstat := homeDNSLinkStat
 	t.Cleanup(func() {
 		sysReady = origReady
@@ -35,6 +36,7 @@ func TestEnableWithOptsIsolatesOptionalComponents(t *testing.T) {
 		sysStopDHCP6C = origStopDHCP6C
 		sysSyncTailscale = origSyncTS
 		sysConfigureDAE = origCfgDAE
+		sysApplyRestrictedGuard = origRestrict
 		homeDNSLinkStat = origLstat
 	})
 
@@ -47,7 +49,7 @@ func TestEnableWithOptsIsolatesOptionalComponents(t *testing.T) {
 	sysStopDHCP6C = func() error { return nil }
 	homeDNSLinkStat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 
-	tsCalled, daeCalled := false, false
+	tsCalled, daeCalled, restrictedApplied := false, false, false
 	sysSyncTailscale = func(router.Config) error {
 		tsCalled = true
 		return errors.New("tailscale offline")
@@ -55,6 +57,13 @@ func TestEnableWithOptsIsolatesOptionalComponents(t *testing.T) {
 	sysConfigureDAE = func(Plan) error {
 		daeCalled = true
 		return errors.New("dae missing")
+	}
+	sysApplyRestrictedGuard = func(p Plan) error {
+		restrictedApplied = true
+		if !strings.Contains(p.rulesWithProxyState(false), customDAERestrictedMarker) {
+			return errors.New("missing restricted marker")
+		}
+		return nil
 	}
 
 	p := Plan{
@@ -73,8 +82,8 @@ func TestEnableWithOptsIsolatesOptionalComponents(t *testing.T) {
 	if err := enableWithOpts(p, false); err != nil {
 		t.Fatalf("optional Tailscale/DAE errors must not abort core enableWithOpts: %v", err)
 	}
-	if !tsCalled || !daeCalled {
-		t.Fatalf("expected optional coordinators called: ts=%t dae=%t", tsCalled, daeCalled)
+	if !tsCalled || !daeCalled || !restrictedApplied {
+		t.Fatalf("expected optional coordinators & restricted guard applied: ts=%t dae=%t restricted=%t", tsCalled, daeCalled, restrictedApplied)
 	}
 }
 
