@@ -135,6 +135,22 @@ func setAddonsEnabled(on bool) error {
 			return cause
 		}
 		for _, u := range addons {
+			if u == xrayService {
+				others, cerr := otherComponentConsumers(u, "addons")
+				if cerr != nil {
+					return rollback(cerr)
+				}
+				undo = append(undo, func() error {
+					_, err := setComponentConsumer(xrayService, "addons", !on)
+					return err
+				})
+				if _, cerr = setComponentConsumer(u, "addons", on); cerr != nil {
+					return rollback(cerr)
+				}
+				if !on && len(others) > 0 {
+					continue
+				}
+			}
 			enabled := do("systemctl", "is-enabled", "--quiet", u) == nil
 			running := active(u)
 			if enabled != on {

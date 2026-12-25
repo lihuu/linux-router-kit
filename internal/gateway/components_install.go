@@ -150,9 +150,14 @@ func installComponent(name string, opts componentActionOpts, out io.Writer) erro
 	}
 }
 
+var componentDo = do
+
 func enableComponent(name string, out io.Writer) error {
 	canon, err := canonicalComponentName(name)
 	if err != nil {
+		return err
+	}
+	if err := rejectIfPendingTxn(); err != nil {
 		return err
 	}
 	switch canon {
@@ -201,7 +206,10 @@ func enableComponent(name string, out io.Writer) error {
 		if bin == "" {
 			return errors.New("xray is not installed (run: sudo router-kit components install xray)")
 		}
-		if err := do("systemctl", "enable", "--now", "linux-router-kit-xray.service"); err != nil {
+		if err := componentDo("systemctl", "enable", "--now", xrayService); err != nil {
+			return err
+		}
+		if _, err := setComponentConsumer(xrayService, "components", true); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "xray enabled and started.")
@@ -214,6 +222,9 @@ func enableComponent(name string, out io.Writer) error {
 func disableComponent(name string, out io.Writer) error {
 	canon, err := canonicalComponentName(name)
 	if err != nil {
+		return err
+	}
+	if err := rejectIfPendingTxn(); err != nil {
 		return err
 	}
 	switch canon {
@@ -238,10 +249,23 @@ func disableComponent(name string, out io.Writer) error {
 		fmt.Fprintln(out, "lrk-mitm disabled and unsynced from DAE.")
 		return nil
 	case "xray":
-		if unitInstalled("linux-router-kit-xray.service") {
-			if err := do("systemctl", "disable", "--now", "linux-router-kit-xray.service"); err != nil {
+		others, err := otherComponentConsumers(xrayService, "components")
+		if err != nil {
+			return err
+		}
+		if len(others) > 0 {
+			if _, err := setComponentConsumer(xrayService, "components", false); err != nil {
 				return err
 			}
+			return formatConsumerBlockError(xrayService, "components", others)
+		}
+		if unitInstalled(xrayService) {
+			if err := componentDo("systemctl", "disable", "--now", xrayService); err != nil {
+				return err
+			}
+		}
+		if _, err := setComponentConsumer(xrayService, "components", false); err != nil {
+			return err
 		}
 		fmt.Fprintln(out, "xray disabled.")
 		return nil

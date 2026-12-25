@@ -55,6 +55,8 @@ var (
 	sysStopPPPoE     = stopPPPoE
 	sysStartDHCP6C   = startDHCP6C
 	sysStopDHCP6C    = stopDHCP6C
+	sysSyncTailscale = syncTailscalePrefs
+	sysConfigureDAE  = func(p Plan) error { return p.configureDAE() }
 	sysRestoreKernel = restoreKernel
 	sysWritePrivate  = private
 )
@@ -1304,12 +1306,17 @@ func enableWithOpts(p Plan, forcePPPoERestart bool) error {
 		}
 	}
 	if p.Config.Tailscale != nil && p.Config.Tailscale.Enabled && sysActive("tailscaled.service") {
-		if e := syncTailscalePrefs(p.Config); e != nil {
-			return e
+		if e := sysSyncTailscale(p.Config); e != nil {
+			// External Tailscale linkage failures must not roll back core routing.
+			fmt.Fprintln(os.Stderr, "warning: failed to sync Tailscale prefs (core routing unaffected):", e)
 		}
 	}
 	if p.Proxy != nil || p.CustomDAE != "" {
-		return p.configureDAE()
+		if e := sysConfigureDAE(p); e != nil {
+			// Persistent nftables/DNS constraints remain enforced; keep core LAN/routing up.
+			dec := proxyFallbackDecision(p, false, false)
+			fmt.Fprintf(os.Stderr, "warning: optional DAE unavailable (core routing unaffected, mode=%s): %v\n", dec.Mode, e)
+		}
 	}
 	return nil
 }
@@ -1502,7 +1509,13 @@ func (r runtime) Verify() error {
 			return e
 		}
 	}
-	return p.verifyProxy(sysActive(daeService))
+	if e = p.verifyProxy(sysActive(daeService)); e != nil {
+		// Optional DAE mismatch must not roll back verified core IPv4/IPv6 routing.
+		// Persistent firewall/DNS restrictions stay in place until DAE recovers or plan changes.
+		dec := proxyFallbackDecision(p, sysActive(daeService), false)
+		fmt.Fprintf(os.Stderr, "warning: %v (core routing unaffected, mode=%s)\n", e, dec.Mode)
+	}
+	return nil
 }
 
 func (p Plan) verifyProxy(running bool) error {

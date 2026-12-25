@@ -194,9 +194,9 @@ func (s *serviceProbe) inventory(p Plan, configured bool, timerDir string) servi
 				st.Consumers = []ServiceConsumer{{"tailscale-firewall", "configured"}}
 			}
 		case xrayService:
-			// Both old commands write the same systemd state. Neither
-			// records whether its own demand is still present.
-			st.Consumers = []ServiceConsumer{{"components xray", "unknown"}, {"addons", "unknown"}, {"node-dns", "dependency"}}
+			// Use persisted consumer records when present; otherwise keep demand
+			// uncertain because legacy commands wrote the same systemd state.
+			st.Consumers = xrayConsumers()
 		case nodeDNSService, homeDNSService:
 			st.Kind = "addon"
 			st.Consumers = []ServiceConsumer{{"addons", "unknown"}}
