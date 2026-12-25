@@ -29,8 +29,12 @@ if [ "$1" = configure ]; then
   done
   systemctl daemon-reload
   if [ -e /etc/netplan/90-linux-router-kit.yaml ]; then
-   # Keep on-demand units (dns, pppoe, dhcp6c) managed by linux-router-kit.service rather than auto-enabled here.
+   # Keep on-demand units (dns, pppoe, dhcp6c) and optional components/timers
+   # under explicit coordinator intent rather than auto-enabling them here.
    systemctl enable linux-router-kit-guard.service linux-router-kit.service >/dev/null 2>&1 || true
+   if [ -f /usr/lib/systemd/system/linux-router-kit-core.target ]; then
+    systemctl enable linux-router-kit-core.target >/dev/null 2>&1 || true
+   fi
    systemctl restart linux-router-kit.service >/dev/null 2>&1 || true
   elif systemctl is-active --quiet linux-router-kit.service; then
    # Restart an already-running daemon on upgrade so it matches the new CLI/config schema.

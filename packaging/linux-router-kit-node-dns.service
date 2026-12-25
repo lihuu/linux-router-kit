@@ -1,6 +1,6 @@
 [Unit]
 Description=Router Kit optional node-dns
-After=network.target linux-router-kit-xray.service
+After=linux-router-kit-core.target network.target linux-router-kit-xray.service
 Wants=linux-router-kit-xray.service
 [Service]
 Slice=linux-router-kit.slice

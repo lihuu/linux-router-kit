@@ -263,14 +263,20 @@ func disableLegacyUnits() {
 	}
 }
 
+var coreUnitsDo = do
+
+func coreUnitList() []string {
+	units := []string{guardService, daemonService}
+	if coreUnitsDo("systemctl", "cat", "linux-router-kit-core.target") == nil {
+		units = append(units, "linux-router-kit-core.target")
+	}
+	return units
+}
+
+// enableCoreUnits enables only core router lifecycle units. Optional components
+// and DAE update timers must be enabled by explicit component intent.
 func enableCoreUnits() error {
 	disableLegacyUnits()
-	units := []string{"linux-router-kit-guard.service", daemonService}
-	for _, t := range []string{"linux-router-kit-dae-sub.timer", "linux-router-kit-dae-geo.timer", "linux-router-kit-dae-rules.timer"} {
-		if do("systemctl", "cat", t) == nil {
-			units = append(units, t)
-		}
-	}
-	args := append([]string{"enable", "--now"}, units...)
-	return do("systemctl", args...)
+	args := append([]string{"enable", "--now"}, coreUnitList()...)
+	return coreUnitsDo("systemctl", args...)
 }

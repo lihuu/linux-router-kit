@@ -22,7 +22,7 @@ import (
 const daeServiceUnitContent = `[Unit]
 Description=Router Kit optional DAE
 Requires=linux-router-kit-guard.service
-After=linux-router-kit-guard.service systemd-networkd.service
+After=linux-router-kit-guard.service linux-router-kit-core.target systemd-networkd.service
 [Service]
 Slice=linux-router-kit.slice
 EnvironmentFile=-/run/linux-router-kit-dae.env
@@ -36,7 +36,7 @@ LimitMEMLOCK=infinity
 
 const xrayServiceUnitContent = `[Unit]
 Description=Router Kit optional xray
-After=network.target
+After=linux-router-kit-core.target network.target
 [Service]
 Slice=linux-router-kit.slice
 DynamicUser=yes
@@ -60,9 +60,10 @@ WantedBy=multi-user.target
 
 const mitmServiceUnitContent = `[Unit]
 Description=Router Kit optional MITM rewrite engine (lrk-mitm)
-After=network.target
+After=linux-router-kit-core.target network.target
 
 [Service]
+Slice=linux-router-kit.slice
 Type=simple
 User=lrk-mitm
 Group=lrk-mitm
