@@ -145,7 +145,7 @@ CLI / Web ──请求──▶ 现有 daemon 内的协调逻辑
 | pending 期间更新规则、断电、事务日志损坏 | 未确认变更按原机制恢复，损坏走保护路径，组件不得绕过事务 |
 | daemon 升级、平台停机、所有组件卸载 | 分别验证进程接管、有序停机和纯核心恢复。无关服务及其配置保持原样 |
 
-每阶段运行相关 Go 测试，交付前执行 `go test -race -count=1 ./...` 和 `go vet ./...`。涉及前端时按 [CI](../../.github/workflows/ci.yml) 构建。涉及开机顺序、DNS 出口和转发的验收必须另有系统级证据。生产设备切换另行安排。
+每阶段运行相关 Go 测试，交付前执行 `go test -race -count=1 ./...` 和 `go vet ./...`。涉及前端时按 [CI](../../.github/workflows/ci.yml) 构建。涉及开机顺序、DNS 出口和转发的验收使用一键回归脚本 [`packaging/verify-hyperv.sh`](../../packaging/verify-hyperv.sh)（自动回滚 `lrk-router-2604` 的 `lrk-ready-2g-20261225` 基线快照、打包安装真实 `.deb`、执行 systemd / audit / 别名 / 升级 / `netns` DNS 与 `nftables` 防漏测试并在退出时自动恢复快照）。生产设备切换另行安排。
 
 ## 6. 第一批交付范围
 
