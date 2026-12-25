@@ -40,13 +40,16 @@ func Run(args []string, out io.Writer) error {
 		os.Setenv("DAE_LOCATION_ASSET", resolveDAEAssetDir())
 	}
 	readOnlyTimers := args[0] == "timers" && (len(args) == 1 || args[1] == "status" || args[1] == "list" || strings.HasPrefix(args[1], "-"))
-	if args[0] != "status" && args[0] != "services" && !readOnlyTimers {
+	readOnlyReady := args[0] == "ready"
+	if args[0] != "status" && args[0] != "services" && !readOnlyTimers && !readOnlyReady {
 		if err := os.MkdirAll(state, 0700); err != nil {
 			return err
 		}
 	}
 	r := runtime{}
 	switch args[0] {
+	case "ready":
+		return readyCommand(args, out)
 	case "services":
 		return servicesCommand(args, out)
 	case "addons":

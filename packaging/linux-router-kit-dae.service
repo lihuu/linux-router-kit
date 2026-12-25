@@ -1,6 +1,8 @@
 [Unit]
 Description=Router Kit optional DAE
 Requires=linux-router-kit-guard.service
+Wants=linux-router-kit-core.target
+PartOf=linux-router-kit-components.target
 After=linux-router-kit-guard.service linux-router-kit-core.target systemd-networkd.service
 [Service]
 Slice=linux-router-kit.slice

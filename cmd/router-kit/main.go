@@ -25,7 +25,7 @@ func run(args []string, out, errOut io.Writer) int {
 	}
 	command := args[0]
 	switch command {
-	case "services", "addons", "components", "timers", "dhcp6c", "mitm", "daemon", "netstate", "pppoe", "ssh", "ssh-audit", "tailscale", "install", "init", "bootstrap", "status", "plan", "configure", "confirm", "web-init", "web-password", "web", "recover", "retry-restore", "guard", "removable", "lease-check", "online", "uninstall":
+	case "ready", "services", "addons", "components", "timers", "dhcp6c", "mitm", "daemon", "netstate", "pppoe", "ssh", "ssh-audit", "tailscale", "install", "init", "bootstrap", "status", "plan", "configure", "confirm", "web-init", "web-password", "web", "recover", "retry-restore", "guard", "removable", "lease-check", "online", "uninstall":
 		if e := gateway.Run(args, out); e != nil {
 			return fail(e)
 		}
