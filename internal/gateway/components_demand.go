@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 const defaultComponentConsumersFile = "/etc/linux-router-kit/component-consumers.json"
@@ -21,11 +22,53 @@ var (
 )
 
 // consumerRegistry persists explicit per-unit demand by caller (e.g.
-// "components", "addons") so stopping one caller never kills a shared unit
-// that another caller still requires. Missing file means legacy/unknown state.
+// "components", "addons"). A missing unit key means legacy/unknown state (never
+// infer "no consumers" just because another unit was written to this file).
+// An explicit empty slice [] means tracked with zero active consumers.
 type consumerRegistry map[string][]string
 
-func loadComponentConsumers() (consumerRegistry, bool, error) {
+func componentLockPath() string {
+	return componentConsumersFile + ".lock"
+}
+
+// withComponentLock serializes component demand and lifecycle mutations across
+// both goroutines and separate OS processes (CLI / Web / daemon).
+// Global lock order: store lock (if needed) MUST be acquired before componentLock.
+func withComponentLock(fn func() error) error {
+	componentConsumersMu.Lock()
+	defer componentConsumersMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(componentConsumersFile), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(componentLockPath(), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return fn()
+}
+
+// withComponentGuard enforces the global lock order (store lock -> componentLock)
+// and rejects mutations whenever a network transaction is pending or corrupted.
+func withComponentGuard(fn func() error) error {
+	if _, err := os.Stat(journalPath()); os.IsNotExist(err) {
+		return withComponentLock(fn)
+	} else if err != nil {
+		return err
+	}
+	return store.Inspect(func(_ nettxn.Snapshot, pending bool) error {
+		if pending {
+			return errors.New("pending network transaction")
+		}
+		return withComponentLock(fn)
+	})
+}
+
+func loadComponentConsumersLocked() (consumerRegistry, bool, error) {
 	raw, err := os.ReadFile(componentConsumersFile)
 	if os.IsNotExist(err) {
 		return consumerRegistry{}, false, nil
@@ -43,13 +86,14 @@ func loadComponentConsumers() (consumerRegistry, bool, error) {
 	return reg, true, nil
 }
 
-func saveComponentConsumers(reg consumerRegistry) error {
+func saveComponentConsumersLocked(reg consumerRegistry) error {
 	if err := os.MkdirAll(filepath.Dir(componentConsumersFile), 0700); err != nil {
 		return err
 	}
 	for unit, list := range reg {
 		if len(list) == 0 {
-			delete(reg, unit)
+			// Keep an explicit empty slice so tracked units are not conflated with untracked legacy units.
+			reg[unit] = []string{}
 			continue
 		}
 		sort.Strings(list)
@@ -62,15 +106,19 @@ func saveComponentConsumers(reg consumerRegistry) error {
 	return private(componentConsumersFile, append(data, '\n'))
 }
 
-func setComponentConsumer(unit, consumer string, want bool) ([]string, error) {
-	componentConsumersMu.Lock()
-	defer componentConsumersMu.Unlock()
-	reg, _, err := loadComponentConsumers()
+type consumerSnapshot struct {
+	tracked bool
+	present bool
+}
+
+func setComponentConsumerLocked(unit, consumer string, want bool) (consumerSnapshot, []string, error) {
+	reg, _, err := loadComponentConsumersLocked()
 	if err != nil {
-		return nil, err
+		return consumerSnapshot{}, nil, err
 	}
-	list := reg[unit]
+	list, tracked := reg[unit]
 	idx := slices.Index(list, consumer)
+	snap := consumerSnapshot{tracked: tracked, present: idx >= 0}
 	if want {
 		if idx < 0 {
 			list = append(list, consumer)
@@ -79,21 +127,44 @@ func setComponentConsumer(unit, consumer string, want bool) ([]string, error) {
 		list = slices.Delete(list, idx, idx+1)
 	}
 	if len(list) == 0 {
-		delete(reg, unit)
+		reg[unit] = []string{}
 	} else {
 		sort.Strings(list)
 		reg[unit] = slices.Compact(list)
 	}
-	if err := saveComponentConsumers(reg); err != nil {
-		return nil, err
+	if err := saveComponentConsumersLocked(reg); err != nil {
+		return snap, nil, err
 	}
-	return append([]string(nil), reg[unit]...), nil
+	return snap, append([]string(nil), reg[unit]...), nil
 }
 
-func otherComponentConsumers(unit, self string) ([]string, error) {
-	componentConsumersMu.Lock()
-	defer componentConsumersMu.Unlock()
-	reg, _, err := loadComponentConsumers()
+func restoreComponentConsumerLocked(unit, consumer string, snap consumerSnapshot) error {
+	reg, _, err := loadComponentConsumersLocked()
+	if err != nil {
+		return err
+	}
+	if !snap.tracked {
+		delete(reg, unit)
+		return saveComponentConsumersLocked(reg)
+	}
+	list := reg[unit]
+	idx := slices.Index(list, consumer)
+	if snap.present && idx < 0 {
+		list = append(list, consumer)
+	} else if !snap.present && idx >= 0 {
+		list = slices.Delete(list, idx, idx+1)
+	}
+	if len(list) == 0 {
+		reg[unit] = []string{}
+	} else {
+		sort.Strings(list)
+		reg[unit] = slices.Compact(list)
+	}
+	return saveComponentConsumersLocked(reg)
+}
+
+func otherComponentConsumersLocked(unit, self string) ([]string, error) {
+	reg, _, err := loadComponentConsumersLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -106,17 +177,39 @@ func otherComponentConsumers(unit, self string) ([]string, error) {
 	return others, nil
 }
 
+func setComponentConsumer(unit, consumer string, want bool) ([]string, error) {
+	var out []string
+	err := withComponentLock(func() error {
+		var e error
+		_, out, e = setComponentConsumerLocked(unit, consumer, want)
+		return e
+	})
+	return out, err
+}
+
+func otherComponentConsumers(unit, self string) ([]string, error) {
+	var out []string
+	err := withComponentLock(func() error {
+		var e error
+		out, e = otherComponentConsumersLocked(unit, self)
+		return e
+	})
+	return out, err
+}
+
 func formatConsumerBlockError(unit, self string, others []string) error {
 	return fmt.Errorf("cannot stop %s requested by %s: still required by %s", unit, self, strings.Join(others, ", "))
 }
 
-// unitConsumers reports explicit persisted demand when the registry exists, and
-// preserves "unknown" on legacy hosts without consumer tracking.
+// unitConsumers reports explicit persisted demand when this specific unit has
+// been recorded, and preserves "unknown" for untracked legacy units even when
+// other units already exist in the registry file.
 func unitConsumers(unit string, known []string, extra []ServiceConsumer) []ServiceConsumer {
 	componentConsumersMu.Lock()
-	reg, exists, err := loadComponentConsumers()
+	reg, exists, err := loadComponentConsumersLocked()
 	componentConsumersMu.Unlock()
-	if err != nil || !exists {
+	list, tracked := reg[unit]
+	if err != nil || !exists || !tracked {
 		out := make([]ServiceConsumer, 0, len(known)+len(extra))
 		for _, name := range known {
 			out = append(out, ServiceConsumer{name, "unknown"})
@@ -124,7 +217,7 @@ func unitConsumers(unit string, known []string, extra []ServiceConsumer) []Servi
 		return append(out, extra...)
 	}
 	activeSet := map[string]bool{}
-	for _, c := range reg[unit] {
+	for _, c := range list {
 		activeSet[c] = true
 	}
 	out := make([]ServiceConsumer, 0, len(known)+len(extra))

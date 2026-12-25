@@ -7,18 +7,27 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-const servicesUsage = "usage: router-kit services [status|list|audit] [--json] | logs <unit>"
+const (
+	servicesUsage          = "usage: router-kit services [status|list|audit] [--json] | logs <unit>"
+	defaultHealthStateFile = "/run/linux-router-kit-health.json"
+	defaultHealthTTL       = 90 * time.Second
+)
 
 var (
 	servicesRun       = runWithOutput
 	servicesAuditEtc  = systemdEtcDir
 	servicesAuditLib  = systemdLibDir
+	healthStateFile   = defaultHealthStateFile
+	healthTTL         = defaultHealthTTL
+	healthNow         = time.Now
 	healthDialTimeout = func(network, addr string, d time.Duration) error {
 		c, err := net.DialTimeout(network, addr, d)
 		if err == nil {
@@ -26,6 +35,7 @@ var (
 		}
 		return err
 	}
+	healthMITMListen    = func() string { return loadMITMConfig(defaultMITMPaths()).Listen }
 	daemonHealthMu      sync.RWMutex
 	daemonHealthCache   = map[string]HealthDiagnosis{}
 	daemonHealthBackoff = map[string]healthBackoffState{}
@@ -36,87 +46,9 @@ type healthBackoffState struct {
 	nextAttemptAt time.Time
 }
 
-func lookupDaemonHealth(unit string) (HealthDiagnosis, bool) {
-	daemonHealthMu.RLock()
-	h, ok := daemonHealthCache[unit]
-	daemonHealthMu.RUnlock()
-	return h, ok
-}
-
-func recordDaemonHealth(unit string, diag HealthDiagnosis, now time.Time) time.Duration {
-	daemonHealthMu.Lock()
-	defer daemonHealthMu.Unlock()
-	daemonHealthCache[unit] = diag
-	if diag.ShouldRestart {
-		st := daemonHealthBackoff[unit]
-		wait := retryBackoff(st.failures)
-		st.failures++
-		st.nextAttemptAt = now.Add(wait)
-		daemonHealthBackoff[unit] = st
-		return wait
-	}
-	delete(daemonHealthBackoff, unit)
-	return 0
-}
-
-// runHealthProbePass performs lightweight, lock-free functional checks against
-// loopback listeners of active managed services and classifies local vs upstream
-// faults with bounded backoff. It never acquires nettxn locks or restarts healthy
-// services on upstream outages.
-func runHealthProbePass(inv serviceInventory, now time.Time) {
-	byUnit := map[string]ServiceStatus{}
-	for _, st := range inv.Services {
-		byUnit[st.Unit] = st
-	}
-	probes := []struct {
-		unit     string
-		addr     string
-		network  string
-		hasProbe bool
-	}{
-		{unit: daeService, addr: "127.0.0.1:15353", network: "tcp4", hasProbe: true},
-		{unit: homeDNSService, addr: "127.0.0.1:5354", network: "tcp4", hasProbe: true},
-		{unit: nodeDNSService, addr: "127.0.0.1:5355", network: "tcp4", hasProbe: true},
-		{unit: xrayService, addr: "127.0.0.1:10808", network: "tcp4", hasProbe: true},
-		{unit: mitmService, addr: "127.0.0.1:8888", network: "tcp4", hasProbe: true},
-	}
-	for _, pr := range probes {
-		st, ok := byUnit[pr.unit]
-		if !ok || st.ObservedState == "not-installed" || st.ObservedState == "unknown" {
-			continue
-		}
-		if st.ObservedState == "inactive" && st.DesiredState != "enabled" {
-			continue
-		}
-		procActive := st.ObservedState == "active"
-		localOK := false
-		if procActive && pr.hasProbe {
-			localOK = healthDialTimeout(pr.network, pr.addr, 500*time.Millisecond) == nil
-		}
-		diag := classifyComponentHealth(procActive, pr.hasProbe, localOK, false, false, false)
-		recordDaemonHealth(pr.unit, diag, now)
-	}
-}
-
-func startDaemonHealthProbe(ctx context.Context) {
-	go func() {
-		// Delay initial pass slightly so boot reconcile finishes first.
-		timer := time.NewTimer(5 * time.Second)
-		defer timer.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-timer.C:
-				p, owned, err := live()
-				if err == nil {
-					inv := newServiceProbe(servicesRun).inventory(p, owned, timersDropInDir)
-					runHealthProbePass(inv, time.Now())
-				}
-				timer.Reset(30 * time.Second)
-			}
-		}
-	}()
+type persistedHealthState struct {
+	UpdatedAt string                     `json:"updated_at"`
+	Samples   map[string]HealthDiagnosis `json:"samples"`
 }
 
 func serviceImpact(unit string) string {
@@ -152,11 +84,15 @@ func serviceImpact(unit string) string {
 
 // HealthDiagnosis distinguishes local process/service faults from upstream
 // outages so coordinators never restart a healthy process due to WAN loss.
+// CheckedAt and TTL let both CLI and Web expire stale observations.
 type HealthDiagnosis struct {
 	State         string `json:"state"`
 	Cause         string `json:"cause"`
 	ShouldRestart bool   `json:"should_restart"`
 	Detail        string `json:"detail,omitempty"`
+	CheckedAt     string `json:"checked_at,omitempty"`
+	Stale         bool   `json:"stale,omitempty"`
+	Endpoint      string `json:"endpoint,omitempty"`
 }
 
 func classifyComponentHealth(processActive, localProbeKnown, localProbeOK, hasUpstream, upstreamProbeKnown, upstreamProbeOK bool) HealthDiagnosis {
@@ -223,6 +159,186 @@ func retryBackoff(attempt int) time.Duration {
 	return steps[attempt]
 }
 
+func isHealthExpired(h HealthDiagnosis, now time.Time) bool {
+	if h.CheckedAt == "" {
+		return true
+	}
+	ts, err := time.Parse(time.RFC3339, h.CheckedAt)
+	if err != nil {
+		return true
+	}
+	return now.Sub(ts) > healthTTL
+}
+
+func loadPersistedHealth() map[string]HealthDiagnosis {
+	raw, err := os.ReadFile(healthStateFile)
+	if err != nil {
+		return nil
+	}
+	var st persistedHealthState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil
+	}
+	return st.Samples
+}
+
+func savePersistedHealthLocked(now time.Time) {
+	if healthStateFile == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(healthStateFile), 0700); err != nil {
+		return
+	}
+	data, err := json.MarshalIndent(persistedHealthState{
+		UpdatedAt: now.UTC().Format(time.RFC3339),
+		Samples:   daemonHealthCache,
+	}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = private(healthStateFile, append(data, '\n'))
+}
+
+// lookupDaemonHealth reads the in-memory sample first, falling back to the
+// daemon-published state file so independent CLI invocations see the same data.
+// Stale samples are downgraded to State="unknown" with Stale=true.
+func lookupDaemonHealth(unit string) (HealthDiagnosis, bool) {
+	daemonHealthMu.RLock()
+	h, ok := daemonHealthCache[unit]
+	daemonHealthMu.RUnlock()
+	if !ok {
+		if disk := loadPersistedHealth(); disk != nil {
+			h, ok = disk[unit]
+		}
+	}
+	if !ok {
+		return HealthDiagnosis{}, false
+	}
+	if isHealthExpired(h, healthNow()) {
+		h.State = "unknown"
+		h.Cause = "unknown"
+		h.ShouldRestart = false
+		h.Stale = true
+		h.Detail = "cached health sample expired"
+	}
+	return h, true
+}
+
+func recordDaemonHealth(unit string, diag HealthDiagnosis, now time.Time) time.Duration {
+	diag.CheckedAt = now.UTC().Format(time.RFC3339)
+	diag.Stale = false
+	daemonHealthMu.Lock()
+	defer daemonHealthMu.Unlock()
+	daemonHealthCache[unit] = diag
+	if diag.ShouldRestart {
+		st := daemonHealthBackoff[unit]
+		wait := retryBackoff(st.failures)
+		st.failures++
+		st.nextAttemptAt = now.Add(wait)
+		daemonHealthBackoff[unit] = st
+		savePersistedHealthLocked(now)
+		return wait
+	}
+	delete(daemonHealthBackoff, unit)
+	savePersistedHealthLocked(now)
+	return 0
+}
+
+func canAttemptRecovery(unit string, now time.Time) bool {
+	daemonHealthMu.RLock()
+	st, ok := daemonHealthBackoff[unit]
+	daemonHealthMu.RUnlock()
+	return !ok || !now.Before(st.nextAttemptAt)
+}
+
+func configuredHealthEndpoint(unit string) string {
+	switch unit {
+	case daeService:
+		return "127.0.0.1:15353"
+	case homeDNSService:
+		return "127.0.0.1:5354"
+	case nodeDNSService:
+		return "127.0.0.1:5355"
+	case xrayService:
+		return "127.0.0.1:10808"
+	case mitmService:
+		if listen := strings.TrimSpace(healthMITMListen()); listen != "" {
+			return listen
+		}
+		return "127.0.0.1:8888"
+	default:
+		return ""
+	}
+}
+
+// runHealthProbePass performs lightweight, lock-free functional checks against
+// loopback listeners of active managed services and publishes timestamped samples
+// shared by both CLI and Web. Stale/disabled/removed entries are invalidated.
+func runHealthProbePass(inv serviceInventory, now time.Time) {
+	byUnit := map[string]ServiceStatus{}
+	for _, st := range inv.Services {
+		byUnit[st.Unit] = st
+	}
+	units := []string{daeService, homeDNSService, nodeDNSService, xrayService, mitmService}
+	activeUnits := map[string]bool{}
+	for _, unit := range units {
+		st, ok := byUnit[unit]
+		if !ok || st.ObservedState == "not-installed" || st.ObservedState == "unknown" {
+			continue
+		}
+		if st.ObservedState == "inactive" && st.DesiredState != "enabled" {
+			continue
+		}
+		activeUnits[unit] = true
+		endpoint := configuredHealthEndpoint(unit)
+		procActive := st.ObservedState == "active"
+		localOK := false
+		if procActive && endpoint != "" {
+			localOK = healthDialTimeout("tcp4", endpoint, 500*time.Millisecond) == nil
+		}
+		diag := classifyComponentHealth(procActive, endpoint != "", localOK, false, false, false)
+		diag.Endpoint = endpoint
+		if diag.ShouldRestart && !canAttemptRecovery(unit, now) {
+			diag.Detail += " (in retry backoff window)"
+		}
+		recordDaemonHealth(unit, diag, now)
+	}
+	// Invalidate samples for stopped, disabled, or uninstalled units.
+	daemonHealthMu.Lock()
+	changed := false
+	for unit := range daemonHealthCache {
+		if !activeUnits[unit] {
+			delete(daemonHealthCache, unit)
+			delete(daemonHealthBackoff, unit)
+			changed = true
+		}
+	}
+	if changed {
+		savePersistedHealthLocked(now)
+	}
+	daemonHealthMu.Unlock()
+}
+
+func startDaemonHealthProbe(ctx context.Context) {
+	go func() {
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				p, owned, err := live()
+				if err == nil {
+					inv := newServiceProbe(servicesRun).inventory(p, owned, timersDropInDir)
+					runHealthProbePass(inv, healthNow())
+				}
+				timer.Reset(30 * time.Second)
+			}
+		}
+	}()
+}
+
 // servicesCommand provides a read-only CLI view sharing the exact same
 // serviceInventory and redaction helper used by the Web API.
 func servicesCommand(args []string, out io.Writer) error {
@@ -257,6 +373,9 @@ func servicesCommand(args []string, out io.Writer) error {
 		for _, st := range inv.Services {
 			line := fmt.Sprintf("%-38s kind=%-9s ownership=%-20s desired=%-8s observed=%-13s function=%s",
 				st.Unit, st.Kind, st.Ownership, st.DesiredState, st.ObservedState, st.FunctionState)
+			if st.Health != nil {
+				line += " health=" + st.Health.State
+			}
 			if st.DegradedMode != "" {
 				line += " mode=" + st.DegradedMode
 			}

@@ -95,6 +95,14 @@ func (p Plan) tailscaleAdvertiseTargets() []tailscaleForwardTarget {
 
 // Only called on a validated configuration.
 func (p Plan) rules() string {
+	return p.rulesWithProxyState(true)
+}
+
+// rulesWithProxyState renders core nftables policy for the given optional proxy
+// runtime state. When an opaque CustomDAE configuration is inactive, core blocks
+// unclassified LAN->WAN forwarding while keeping LAN DHCP, ICMP, and management
+// reachable in chain input so the router remains recoverable without leaking traffic.
+func (p Plan) rulesWithProxyState(daeActive bool) string {
 	c := p.Config
 	w, l := p.wanL3(), p.lan()
 	ipv6Enabled := c.IPv6Enabled()
@@ -175,6 +183,12 @@ func (p Plan) rules() string {
 		fmt.Fprintf(&b, " iifname %q oifname %q ip daddr != { %s } counter drop\n iifname %q meta l4proto {tcp, udp} th dport 53 counter drop\n", l, w, p.Proxy.allowed(), l)
 	} else if p.CustomDAE != "" {
 		fmt.Fprintf(&b, " iifname %q meta l4proto {tcp, udp} th dport 53 counter drop\n", l)
+		if !daeActive {
+			// Opaque CustomDAE semantics cannot be safely classified as direct.
+			// Block LAN->WAN forwarded egress (new and established) until DAE recovers
+			// or the operator explicitly changes configuration.
+			fmt.Fprintf(&b, " iifname %q oifname %q counter drop comment \"lrk: custom_dae restricted\"\n", l, w)
+		}
 	}
 	if !p.LinkOnly {
 		fmt.Fprintf(&b, " iifname %q oifname %q ip daddr %s ct state established,related counter accept\n iifname %q oifname %q ip saddr %s ip daddr != %s counter accept\n", w, l, subnet, l, w, subnet, subnet)

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"linux-router-kit/internal/router"
 )
 
 func TestAuditSystemdOverridesReadOnly(t *testing.T) {
@@ -78,17 +80,37 @@ func TestAuditSystemdOverridesReadOnly(t *testing.T) {
 func TestDaemonHealthProbeAndExtendedConsumers(t *testing.T) {
 	origDial := healthDialTimeout
 	origFile := componentConsumersFile
+	origHealthFile := healthStateFile
+	origNow := healthNow
+	origMITM := healthMITMListen
+	origActive := sysActive
+	origLive := sysLive
+	origGuard := sysCheckGuard
+	origLan := sysLanLink
 	t.Cleanup(func() {
 		healthDialTimeout = origDial
 		componentConsumersFile = origFile
+		healthStateFile = origHealthFile
+		healthNow = origNow
+		healthMITMListen = origMITM
+		sysActive = origActive
+		sysLive = origLive
+		sysCheckGuard = origGuard
+		sysLanLink = origLan
 		daemonHealthMu.Lock()
 		daemonHealthCache = map[string]HealthDiagnosis{}
 		daemonHealthBackoff = map[string]healthBackoffState{}
 		daemonHealthMu.Unlock()
 	})
 
+	dir := t.TempDir()
+	healthStateFile = filepath.Join(dir, "health.json")
+	baseNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	healthNow = func() time.Time { return baseNow }
+	healthMITMListen = func() string { return "127.0.0.1:9999" }
+
 	healthDialTimeout = func(_, addr string, _ time.Duration) error {
-		if addr == "127.0.0.1:5354" {
+		if addr == "127.0.0.1:5354" || addr == "127.0.0.1:9999" {
 			return nil
 		}
 		return errors.New("connection refused")
@@ -98,14 +120,17 @@ func TestDaemonHealthProbeAndExtendedConsumers(t *testing.T) {
 		Services: []ServiceStatus{
 			{Unit: homeDNSService, ObservedState: "active", DesiredState: "enabled"},
 			{Unit: daeService, ObservedState: "active", DesiredState: "enabled"},
+			{Unit: mitmService, ObservedState: "active", DesiredState: "enabled"},
 			{Unit: xrayService, ObservedState: "inactive", DesiredState: "disabled"},
 		},
 	}
-	now := time.Now()
-	runHealthProbePass(inv, now)
+	runHealthProbePass(inv, baseNow)
 
-	if h, ok := lookupDaemonHealth(homeDNSService); !ok || h.State != "healthy" || h.ShouldRestart {
+	if h, ok := lookupDaemonHealth(homeDNSService); !ok || h.State != "healthy" || h.ShouldRestart || h.Stale {
 		t.Fatalf("expected healthy home-dns probe, got %+v ok=%t", h, ok)
+	}
+	if h, ok := lookupDaemonHealth(mitmService); !ok || h.State != "healthy" || h.Endpoint != "127.0.0.1:9999" {
+		t.Fatalf("expected custom MITM listen endpoint probed, got %+v ok=%t", h, ok)
 	}
 	if h, ok := lookupDaemonHealth(daeService); !ok || h.State != "local-fault" || !h.ShouldRestart {
 		t.Fatalf("expected local-fault for unreachable active DAE listener, got %+v ok=%t", h, ok)
@@ -114,8 +139,49 @@ func TestDaemonHealthProbeAndExtendedConsumers(t *testing.T) {
 		t.Fatal("disabled inactive optional xray must not be probed")
 	}
 
+	// Cross-process read from persisted JSON after clearing in-memory cache.
+	daemonHealthMu.Lock()
+	daemonHealthCache = map[string]HealthDiagnosis{}
+	daemonHealthMu.Unlock()
+	if h, ok := lookupDaemonHealth(homeDNSService); !ok || h.State != "healthy" {
+		t.Fatalf("expected cross-process read from health state file, got %+v ok=%t", h, ok)
+	}
+
+	// Expired sample must downgrade to unknown/stale.
+	healthNow = func() time.Time { return baseNow.Add(healthTTL + 10*time.Second) }
+	if h, ok := lookupDaemonHealth(homeDNSService); !ok || h.State != "unknown" || !h.Stale {
+		t.Fatalf("expected expired sample downgraded to stale unknown, got %+v ok=%t", h, ok)
+	}
+	healthNow = func() time.Time { return baseNow }
+
+	// Invalidation removes stopped/removed units.
+	inv.Services = []ServiceStatus{{Unit: homeDNSService, ObservedState: "active", DesiredState: "enabled"}}
+	runHealthProbePass(inv, baseNow)
+	if _, ok := lookupDaemonHealth(daeService); ok {
+		t.Fatal("removed/stopped DAE sample must be invalidated")
+	}
+
+	// readyCommand checks guard & LAN without requiring WAN or proxy.
+	var buf bytes.Buffer
+	sysActive = func(u string) bool { return u == guardService }
+	sysLive = func() (Plan, bool, error) { return Plan{}, false, nil }
+	if err := readyCommand([]string{"ready", "core"}, &buf); err != nil {
+		t.Fatalf("ready core should succeed when guard active: %v", err)
+	}
+	if err := readyCommand([]string{"ready", "lan"}, &buf); err == nil {
+		t.Fatal("ready lan must fail on unconfigured host")
+	}
+	sysLive = func() (Plan, bool, error) {
+		return Plan{LinkOnly: true, Config: router.Config{LAN: router.LAN{Interfaces: []string{"eth1"}}}}, true, nil
+	}
+	sysCheckGuard = func(Plan) error { return nil }
+	sysLanLink = func(Plan) error { return nil }
+	if err := readyCommand([]string{"ready", "lan"}, &buf); err != nil {
+		t.Fatalf("ready lan should succeed in LinkOnly mode without WAN: %v", err)
+	}
+
 	// Extended consumer tracking for MITM and Tailscale.
-	componentConsumersFile = filepath.Join(t.TempDir(), "consumers.json")
+	componentConsumersFile = filepath.Join(dir, "consumers.json")
 	if _, err := setComponentConsumer(mitmService, "components", true); err != nil {
 		t.Fatal(err)
 	}

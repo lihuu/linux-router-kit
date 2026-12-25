@@ -1,7 +1,9 @@
 [Unit]
 Description=Router Kit optional node-dns
+Requires=linux-router-kit-guard.service
+Wants=linux-router-kit-core.target linux-router-kit-xray.service
+PartOf=linux-router-kit-components.target
 After=linux-router-kit-core.target network.target linux-router-kit-xray.service
-Wants=linux-router-kit-xray.service
 [Service]
 Slice=linux-router-kit.slice
 DynamicUser=yes

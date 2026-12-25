@@ -623,7 +623,11 @@ func quiet() error {
 	return nil
 }
 func guard(p Plan) error {
-	if _, e := run(p.rules(), "nft", "-f", "-"); e != nil {
+	daeOK := true
+	if p.CustomDAE != "" {
+		daeOK = sysActive(daeService)
+	}
+	if _, e := run(p.rulesWithProxyState(daeOK), "nft", "-f", "-"); e != nil {
 		return e
 	}
 	return checkGuard(p)
@@ -1251,6 +1255,11 @@ func enable(p Plan) error {
 	return enableWithOpts(p, false)
 }
 
+var sysApplyRestrictedGuard = func(p Plan) error {
+	_, err := run(p.rulesWithProxyState(false), "nft", "-f", "-")
+	return err
+}
+
 func enableWithOpts(p Plan, forcePPPoERestart bool) error {
 	if !p.LinkOnly && p.Config.WAN.Mode == "pppoe" {
 		if forcePPPoERestart || !sysActive(pppoeService) || sysDo("systemctl", "is-enabled", "--quiet", pppoeService) != nil {
@@ -1292,6 +1301,20 @@ func enableWithOpts(p Plan, forcePPPoERestart bool) error {
 	if e := sysDo("systemctl", "start", dnsService); e != nil {
 		return e
 	}
+	if p.Proxy != nil || p.CustomDAE != "" {
+		// Enforce CustomDAE egress protection BEFORE opening forwarding whenever
+		// the opaque proxy component cannot be started cleanly.
+		if e := sysConfigureDAE(p); e != nil {
+			dec := proxyFallbackDecision(p, false, false)
+			if p.CustomDAE != "" {
+				if ge := sysApplyRestrictedGuard(p); ge != nil {
+					fmt.Fprintf(os.Stderr, "warning: failed to apply restricted CustomDAE guard: %v\n", ge)
+					return errors.Join(e, ge)
+				}
+			}
+			fmt.Fprintf(os.Stderr, "warning: optional DAE unavailable (core LAN/management kept up, mode=%s): %v\n", dec.Mode, e)
+		}
+	}
 	if e := applyRoutingSysctls(p); e != nil {
 		return e
 	}
@@ -1309,13 +1332,6 @@ func enableWithOpts(p Plan, forcePPPoERestart bool) error {
 		if e := sysSyncTailscale(p.Config); e != nil {
 			// External Tailscale linkage failures must not roll back core routing.
 			fmt.Fprintln(os.Stderr, "warning: failed to sync Tailscale prefs (core routing unaffected):", e)
-		}
-	}
-	if p.Proxy != nil || p.CustomDAE != "" {
-		if e := sysConfigureDAE(p); e != nil {
-			// Persistent nftables/DNS constraints remain enforced; keep core LAN/routing up.
-			dec := proxyFallbackDecision(p, false, false)
-			fmt.Fprintf(os.Stderr, "warning: optional DAE unavailable (core routing unaffected, mode=%s): %v\n", dec.Mode, e)
 		}
 	}
 	return nil

@@ -22,6 +22,8 @@ import (
 const daeServiceUnitContent = `[Unit]
 Description=Router Kit optional DAE
 Requires=linux-router-kit-guard.service
+Wants=linux-router-kit-core.target
+PartOf=linux-router-kit-components.target
 After=linux-router-kit-guard.service linux-router-kit-core.target systemd-networkd.service
 [Service]
 Slice=linux-router-kit.slice
@@ -36,6 +38,9 @@ LimitMEMLOCK=infinity
 
 const xrayServiceUnitContent = `[Unit]
 Description=Router Kit optional xray
+Requires=linux-router-kit-guard.service
+Wants=linux-router-kit-core.target
+PartOf=linux-router-kit-components.target
 After=linux-router-kit-core.target network.target
 [Service]
 Slice=linux-router-kit.slice
@@ -60,6 +65,9 @@ WantedBy=multi-user.target
 
 const mitmServiceUnitContent = `[Unit]
 Description=Router Kit optional MITM rewrite engine (lrk-mitm)
+Requires=linux-router-kit-guard.service
+Wants=linux-router-kit-core.target
+PartOf=linux-router-kit-components.target
 After=linux-router-kit-core.target network.target
 
 [Service]
@@ -151,23 +159,54 @@ func installComponent(name string, opts componentActionOpts, out io.Writer) erro
 	}
 }
 
-var componentDo = do
+var (
+	componentDo            = do
+	componentUnitInstalled = unitInstalled
+	componentRemove        = os.Remove
+	componentRemoveAll     = os.RemoveAll
+	componentRunTimeout    = runTimeout
+	componentAptRemove     = func(pkg string) error {
+		cmd := exec.Command("apt-get", "remove", "-y", pkg)
+		cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+		if raw, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("apt-get remove %s: %w: %s", pkg, err, strings.TrimSpace(string(raw)))
+		}
+		return nil
+	}
+)
+
+func removeManagedFile(path string) error {
+	if err := componentRemove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func removeManagedDir(path string) error {
+	if err := componentRemoveAll(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
 
 func enableComponent(name string, out io.Writer) error {
 	canon, err := canonicalComponentName(name)
 	if err != nil {
 		return err
 	}
-	if err := rejectIfPendingTxn(); err != nil {
-		return err
-	}
+	return withComponentGuard(func() error {
+		return enableComponentLocked(canon, out)
+	})
+}
+
+func enableComponentLocked(canon string, out io.Writer) error {
 	switch canon {
 	case "tailscale":
 		st, err := setTailscaleComponentState(true)
 		if err != nil {
 			return err
 		}
-		if _, err := setComponentConsumer(tailscaleUnit, "external-integration", true); err != nil {
+		if _, _, err := setComponentConsumerLocked(tailscaleUnit, "external-integration", true); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "tailscale enabled (active=%t, backend=%s)\n", st.UnitActive, st.BackendState)
@@ -185,7 +224,7 @@ func enableComponent(name string, out io.Writer) error {
 				return err
 			}
 		}
-		if outTxt, err := runTimeout(25*time.Second, "", bin, "validate", "-c", customDAEFile); err != nil {
+		if outTxt, err := componentRunTimeout(25*time.Second, "", bin, "validate", "-c", customDAEFile); err != nil {
 			return fmt.Errorf("dae config validation failed: %s", strings.TrimSpace(outTxt+" "+err.Error()))
 		}
 		if err := os.MkdirAll("/var/lib/dae", 0700); err != nil {
@@ -194,7 +233,7 @@ func enableComponent(name string, out io.Writer) error {
 		if err := private(daeEnvPath, []byte("DAE_CONFIG="+customDAEFile+"\n")); err != nil {
 			return err
 		}
-		if err := do("systemctl", "enable", "--now", daeService); err != nil {
+		if err := componentDo("systemctl", "enable", "--now", daeService); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "dae enabled and started.")
@@ -203,7 +242,7 @@ func enableComponent(name string, out io.Writer) error {
 		if _, err := handleMITMOp(request{MITMAction: "enable"}); err != nil {
 			return err
 		}
-		if _, err := setComponentConsumer(mitmService, "components", true); err != nil {
+		if _, _, err := setComponentConsumerLocked(mitmService, "components", true); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "lrk-mitm enabled, started, and synced with DAE.")
@@ -216,13 +255,13 @@ func enableComponent(name string, out io.Writer) error {
 		if err := componentDo("systemctl", "enable", "--now", xrayService); err != nil {
 			return err
 		}
-		if _, err := setComponentConsumer(xrayService, "components", true); err != nil {
+		if _, _, err := setComponentConsumerLocked(xrayService, "components", true); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "xray enabled and started.")
 		return nil
 	default:
-		return fmt.Errorf("unsupported component %q", name)
+		return fmt.Errorf("unsupported component %q", canon)
 	}
 }
 
@@ -231,22 +270,25 @@ func disableComponent(name string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := rejectIfPendingTxn(); err != nil {
-		return err
-	}
+	return withComponentGuard(func() error {
+		return disableComponentLocked(canon, out)
+	})
+}
+
+func disableComponentLocked(canon string, out io.Writer) error {
 	switch canon {
 	case "tailscale":
-		_, err := setTailscaleComponentState(false)
-		if err == nil {
-			_, err = setComponentConsumer(tailscaleUnit, "external-integration", false)
+		if _, err := setTailscaleComponentState(false); err != nil {
+			return err
 		}
-		if err == nil {
-			fmt.Fprintln(out, "tailscale disabled.")
+		if _, _, err := setComponentConsumerLocked(tailscaleUnit, "external-integration", false); err != nil {
+			return err
 		}
-		return err
+		fmt.Fprintln(out, "tailscale disabled.")
+		return nil
 	case "dae":
-		if unitInstalled(daeService) {
-			if err := do("systemctl", "disable", "--now", daeService); err != nil {
+		if componentUnitInstalled(daeService) {
+			if err := componentDo("systemctl", "disable", "--now", daeService); err != nil {
 				return err
 			}
 		}
@@ -256,34 +298,32 @@ func disableComponent(name string, out io.Writer) error {
 		if _, err := handleMITMOp(request{MITMAction: "disable"}); err != nil {
 			return err
 		}
-		if _, err := setComponentConsumer(mitmService, "components", false); err != nil {
+		if _, _, err := setComponentConsumerLocked(mitmService, "components", false); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "lrk-mitm disabled and unsynced from DAE.")
 		return nil
 	case "xray":
-		others, err := otherComponentConsumers(xrayService, "components")
+		others, err := otherComponentConsumersLocked(xrayService, "components")
 		if err != nil {
 			return err
 		}
 		if len(others) > 0 {
-			if _, err := setComponentConsumer(xrayService, "components", false); err != nil {
-				return err
-			}
+			// Preserve existing demand unchanged when refusing to stop a shared unit.
 			return formatConsumerBlockError(xrayService, "components", others)
 		}
-		if unitInstalled(xrayService) {
+		if componentUnitInstalled(xrayService) {
 			if err := componentDo("systemctl", "disable", "--now", xrayService); err != nil {
 				return err
 			}
 		}
-		if _, err := setComponentConsumer(xrayService, "components", false); err != nil {
+		if _, _, err := setComponentConsumerLocked(xrayService, "components", false); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "xray disabled.")
 		return nil
 	default:
-		return fmt.Errorf("unsupported component %q", name)
+		return fmt.Errorf("unsupported component %q", canon)
 	}
 }
 
@@ -292,53 +332,94 @@ func removeComponent(name string, purge bool, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_ = disableComponent(canon, io.Discard)
+	return withComponentGuard(func() error {
+		return removeComponentLocked(canon, purge, out)
+	})
+}
+
+func removeComponentLocked(canon string, purge bool, out io.Writer) error {
+	// Validate registry integrity and shared consumers before any destructive action.
+	if _, _, err := loadComponentConsumersLocked(); err != nil {
+		return err
+	}
+	if canon == "xray" {
+		others, err := otherComponentConsumersLocked(xrayService, "components")
+		if err != nil {
+			return err
+		}
+		if len(others) > 0 {
+			return formatConsumerBlockError(xrayService, "components", others)
+		}
+	}
+	if err := disableComponentLocked(canon, io.Discard); err != nil {
+		return err
+	}
 	switch canon {
 	case "tailscale":
-		cmd := exec.Command("apt-get", "remove", "-y", "tailscale")
-		cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-		if raw, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("apt-get remove tailscale: %w: %s", err, strings.TrimSpace(string(raw)))
+		if err := componentAptRemove("tailscale"); err != nil {
+			return err
 		}
 		fmt.Fprintln(out, "tailscale removed.")
 		return nil
 	case "dae":
 		for _, p := range []string{"/usr/local/bin/dae", "/usr/lib/linux-router-kit/dae", "/etc/systemd/system/" + daeService} {
-			_ = os.Remove(p)
+			if err := removeManagedFile(p); err != nil {
+				return err
+			}
 		}
-		_ = do("systemctl", "daemon-reload")
+		if err := componentDo("systemctl", "daemon-reload"); err != nil {
+			return err
+		}
 		if purge {
-			_ = os.RemoveAll("/etc/dae")
-			_ = os.RemoveAll("/usr/local/share/dae")
+			for _, p := range []string{"/etc/dae", "/usr/local/share/dae"} {
+				if err := removeManagedDir(p); err != nil {
+					return err
+				}
+			}
 		}
 		fmt.Fprintln(out, "dae removed.")
 		return nil
 	case "lrk-mitm":
 		if purge {
 			if bin := resolveMITMExecutable(); bin != "" && filesExist(filepath.Join(mitmCADir, "ca.key")) {
-				_, _ = runTimeout(10*time.Second, "", bin, "ca", "destroy", "--ca-dir", mitmCADir, "--yes")
+				if _, err := componentRunTimeout(10*time.Second, "", bin, "ca", "destroy", "--ca-dir", mitmCADir, "--yes"); err != nil {
+					return err
+				}
 			}
-			_ = os.RemoveAll(mitmConfigDir)
-			_ = os.RemoveAll("/var/lib/lrk-mitm")
+			for _, p := range []string{mitmConfigDir, "/var/lib/lrk-mitm"} {
+				if err := removeManagedDir(p); err != nil {
+					return err
+				}
+			}
 		}
 		for _, p := range []string{"/usr/bin/lrk-mitm", "/usr/lib/linux-router-kit/lrk-mitm", "/usr/local/bin/lrk-mitm", "/etc/systemd/system/" + mitmService} {
-			_ = os.Remove(p)
+			if err := removeManagedFile(p); err != nil {
+				return err
+			}
 		}
-		_ = do("systemctl", "daemon-reload")
+		if err := componentDo("systemctl", "daemon-reload"); err != nil {
+			return err
+		}
 		fmt.Fprintln(out, "lrk-mitm removed.")
 		return nil
 	case "xray":
 		for _, p := range []string{"/usr/local/bin/xray", "/usr/lib/linux-router-kit/xray", "/etc/systemd/system/linux-router-kit-xray.service"} {
-			_ = os.Remove(p)
+			if err := removeManagedFile(p); err != nil {
+				return err
+			}
 		}
-		_ = do("systemctl", "daemon-reload")
+		if err := componentDo("systemctl", "daemon-reload"); err != nil {
+			return err
+		}
 		if purge {
-			_ = os.RemoveAll("/usr/local/share/xray")
+			if err := removeManagedDir("/usr/local/share/xray"); err != nil {
+				return err
+			}
 		}
 		fmt.Fprintln(out, "xray removed.")
 		return nil
 	default:
-		return fmt.Errorf("unsupported component %q", name)
+		return fmt.Errorf("unsupported component %q", canon)
 	}
 }
 

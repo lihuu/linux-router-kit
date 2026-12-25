@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"time"
 )
 
 func reconcileLANIPv6Prefixes(p Plan) []netip.Prefix {
@@ -37,6 +38,67 @@ func reconcileLANIPv6Prefixes(p Plan) []netip.Prefix {
 		}
 	}
 	return out
+}
+
+const customDAERestrictedMarker = "lrk: custom_dae restricted"
+
+var (
+	sysNFTListTable = func() (string, error) { return run("", "nft", "list", "table", "inet", "lrk") }
+	sysReadDNSFile  = func() ([]byte, error) { return os.ReadFile(dnsPath) }
+	sysTestDNSConf  = func(conf string) error { _, err := run(conf, "dnsmasq", "--test", "--conf-file=-"); return err }
+	sysHomeDNSOK    = func() bool {
+		if !homeDNSLinkPresent() || !sysActive(homeDNSService) {
+			return false
+		}
+		return healthDialTimeout("tcp4", "127.0.0.1:5354", 300*time.Millisecond) == nil
+	}
+)
+
+// reconcileHomeDNS switches dnsmasq between loopback home-dns and safe
+// local=/home.arpa/local/ only when the rendered config actually changes.
+// Unchanged state never restarts dnsmasq.
+func reconcileHomeDNS(p Plan) error {
+	prev, err := sysReadDNSFile()
+	if err != nil {
+		return err
+	}
+	next := renderAddonDNS(p.dns(), sysHomeDNSOK())
+	if next == string(prev) {
+		return nil
+	}
+	if err := sysTestDNSConf(next); err != nil {
+		return err
+	}
+	if err := sysWritePrivate(dnsPath, []byte(next)); err != nil {
+		return err
+	}
+	if err := sysDo("systemctl", "restart", dnsService); err != nil {
+		restoreErr := sysWritePrivate(dnsPath, prev)
+		restartErr := sysDo("systemctl", "restart", dnsService)
+		return errors.Join(err, restoreErr, restartErr)
+	}
+	return nil
+}
+
+// reconcileCustomDAEGuard enforces the fail-closed LAN->WAN drop rule while an
+// opaque CustomDAE unit is inactive, and restores healthy forwarding when it recovers.
+func reconcileCustomDAEGuard(p Plan) error {
+	if p.CustomDAE == "" {
+		return nil
+	}
+	out, err := sysNFTListTable()
+	if err != nil {
+		return err
+	}
+	restricted := strings.Contains(out, customDAERestrictedMarker)
+	daeUp := sysActive(daeService)
+	if !daeUp && !restricted {
+		return sysApplyRestrictedGuard(p)
+	}
+	if daeUp && restricted {
+		return sysGuard(p)
+	}
+	return nil
 }
 
 // Serializes lease events with configure, rollback and boot. A pending
@@ -142,6 +204,12 @@ func reconcile() error {
 				if err := sysStopDHCP6C(); err != nil {
 					fmt.Fprintln(os.Stderr, "warning: failed to stop unexpected IPv6 dhcp6c (IPv4 unaffected):", err)
 				}
+			}
+			if err := reconcileHomeDNS(p); err != nil {
+				fmt.Fprintln(os.Stderr, "warning: failed to reconcile home-dns (IPv4 core unaffected):", err)
+			}
+			if err := reconcileCustomDAEGuard(p); err != nil {
+				fmt.Fprintln(os.Stderr, "warning: failed to reconcile CustomDAE guard:", err)
 			}
 			if sysDo("systemctl", "is-failed", "--quiet", "linux-router-kit-online.service") == nil {
 				return sysDo("systemctl", "--no-block", "start", "linux-router-kit-online.service")
