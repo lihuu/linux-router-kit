@@ -146,7 +146,10 @@ func reconcile() error {
 			if sysDo("systemctl", "is-failed", "--quiet", "linux-router-kit-online.service") == nil {
 				return sysDo("systemctl", "--no-block", "start", "linux-router-kit-online.service")
 			}
-			return p.fallback()
+			if err := p.fallback(); err != nil {
+				fmt.Fprintln(os.Stderr, "warning: optional proxy fallback failed (core routing unaffected):", err)
+			}
+			return nil
 		}
 		if err := sysQuiet(); err != nil {
 			return err

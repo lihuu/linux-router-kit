@@ -12,7 +12,7 @@ import (
 
 const addonDir = "/etc/linux-router-kit/addons/"
 
-var addons = []string{"linux-router-kit-xray.service", "linux-router-kit-node-dns.service", "linux-router-kit-home-dns.service"}
+var addons = []string{xrayService, nodeDNSService, homeDNSService}
 
 func loopbackConfig(raw []byte, ports ...int) ([]byte, error) {
 	var doc map[string]json.RawMessage
@@ -41,11 +41,27 @@ func loopbackConfig(raw []byte, ports ...int) ([]byte, error) {
 	return json.Marshal(doc)
 }
 
-func addonDNS(conf string) string {
-	if _, err := os.Lstat("/etc/systemd/system/multi-user.target.wants/linux-router-kit-home-dns.service"); err == nil {
+const homeDNSWantLink = "/etc/systemd/system/multi-user.target.wants/linux-router-kit-home-dns.service"
+
+var homeDNSLinkStat = os.Lstat
+
+func homeDNSLinkPresent() bool {
+	_, err := homeDNSLinkStat(homeDNSWantLink)
+	return err == nil
+}
+
+// renderAddonDNS routes .home.arpa/.local to loopback home-dns only when the
+// component is ready. Otherwise it keeps those names local to prevent leaking
+// private hostnames to public upstream DNS.
+func renderAddonDNS(conf string, homeDNSReady bool) string {
+	if homeDNSReady {
 		return conf + "server=/home.arpa/local/127.0.0.1#5354\n"
 	}
 	return conf + "local=/home.arpa/local/\n"
+}
+
+func addonDNS(conf string) string {
+	return renderAddonDNS(conf, homeDNSLinkPresent() && sysActive(homeDNSService))
 }
 
 func addonCommand(args []string, out io.Writer) error {
@@ -53,8 +69,12 @@ func addonCommand(args []string, out io.Writer) error {
 		return errors.New("addons status|enable|disable")
 	}
 	if args[1] == "status" {
+		probe := newServiceProbe(runWithOutput)
+		probe.load(addons...)
 		for _, u := range addons {
-			fmt.Fprintf(out, "%s enabled=%t active=%t\n", u, do("systemctl", "is-enabled", "--quiet", u) == nil, active(u))
+			// This legacy command uses the exit status of is-enabled, which
+			// also succeeds for some unit states that lack enablement links.
+			fmt.Fprintf(out, "%s enabled=%t active=%t\n", u, do("systemctl", "is-enabled", "--quiet", u) == nil, probe.unit(u).active())
 		}
 		return nil
 	}
@@ -115,6 +135,22 @@ func setAddonsEnabled(on bool) error {
 			return cause
 		}
 		for _, u := range addons {
+			if u == xrayService {
+				others, cerr := otherComponentConsumers(u, "addons")
+				if cerr != nil {
+					return rollback(cerr)
+				}
+				undo = append(undo, func() error {
+					_, err := setComponentConsumer(xrayService, "addons", !on)
+					return err
+				})
+				if _, cerr = setComponentConsumer(u, "addons", on); cerr != nil {
+					return rollback(cerr)
+				}
+				if !on && len(others) > 0 {
+					continue
+				}
+			}
 			enabled := do("systemctl", "is-enabled", "--quiet", u) == nil
 			running := active(u)
 			if enabled != on {

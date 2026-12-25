@@ -58,25 +58,16 @@ func TestTimersCommandListRunAndAllowlist(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var calls []string
-	timersRun = func(_ string, name string, args ...string) (string, error) {
-		calls = append(calls, name+" "+strings.Join(args, " "))
-		if name == "systemctl" && len(args) > 0 && args[0] == "list-unit-files" {
-			return "linux-router-kit-dae-sub.timer enabled enabled\n", nil
+	timersRun = testSystemctlShow(func(unit string) (string, error) {
+		switch unit {
+		case "linux-router-kit-dae-sub.timer":
+			return "Description=Refresh DAE subscriptions\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nTriggers=linux-router-kit-dae-sub.service\nNextElapseUSecRealtime=Fri 2026-12-25 04:12:00 UTC\nLastTriggerUSec=Thu 2026-12-24 04:12:33 UTC", nil
+		case "custom-metrics.timer":
+			return "Description=Custom metrics\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nTriggers=custom-metrics.service\nNextElapseUSecRealtime=Thu 2026-12-24 08:00:00 UTC\nLastTriggerUSec=n/a", nil
+		default:
+			return "ActiveState=inactive\nResult=success", nil
 		}
-		if name == "systemctl" && len(args) > 0 && args[0] == "show" {
-			unit := args[len(args)-1]
-			switch unit {
-			case "linux-router-kit-dae-sub.timer":
-				return "Description=Refresh DAE subscriptions\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nTriggers=linux-router-kit-dae-sub.service\nNextElapseUSecRealtime=Fri 2026-12-25 04:12:00 UTC\nLastTriggerUSec=Thu 2026-12-24 04:12:33 UTC\n", nil
-			case "custom-metrics.timer":
-				return "Description=Custom metrics\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nTriggers=custom-metrics.service\nNextElapseUSecRealtime=Thu 2026-12-24 08:00:00 UTC\nLastTriggerUSec=n/a\n", nil
-			default:
-				return "ActiveState=inactive\nResult=success\n", nil
-			}
-		}
-		return "", nil
-	}
+	})
 	var doCalls []string
 	timersDo = func(name string, args ...string) error {
 		doCalls = append(doCalls, name+" "+strings.Join(args, " "))
@@ -133,6 +124,9 @@ func TestAllRuntimeUnitsUseRouterSlice(t *testing.T) {
 	if !strings.Contains(xrayServiceUnitContent, "Slice=linux-router-kit.slice") {
 		t.Fatal("embedded xrayServiceUnitContent missing Slice=linux-router-kit.slice")
 	}
+	if !strings.Contains(mitmServiceUnitContent, "Slice=linux-router-kit.slice") {
+		t.Fatal("embedded mitmServiceUnitContent missing Slice=linux-router-kit.slice")
+	}
 	matches, err := filepath.Glob(filepath.Join("..", "..", "packaging", "linux-router-kit*.service"))
 	if err != nil || len(matches) == 0 {
 		t.Fatalf("failed to list packaging service units: %v (count=%d)", err, len(matches))
@@ -148,5 +142,54 @@ func TestAllRuntimeUnitsUseRouterSlice(t *testing.T) {
 		if !strings.Contains(string(raw), "Slice=linux-router-kit.slice") {
 			t.Fatalf("%s missing Slice=linux-router-kit.slice", path)
 		}
+	}
+
+	// Verify embedded unit templates stay aligned with packaged units.
+	for _, pair := range []struct {
+		file, embedded string
+	}{
+		{"linux-router-kit-dae.service", daeServiceUnitContent},
+		{"linux-router-kit-xray.service", xrayServiceUnitContent},
+		{"linux-router-kit-mitm.service", mitmServiceUnitContent},
+	} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "packaging", pair.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(string(raw)) != strings.TrimSpace(pair.embedded) {
+			t.Fatalf("embedded unit drifted from packaging/%s", pair.file)
+		}
+	}
+
+	// Verify unidirectional target hierarchy: core.target never lists optional units.
+	coreTarget, err := os.ReadFile(filepath.Join("..", "..", "packaging", "linux-router-kit-core.target"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"dae", "xray", "mitm", "node-dns", "home-dns", "timer"} {
+		if strings.Contains(string(coreTarget), forbidden) {
+			t.Fatalf("core.target must not reference optional unit %q:\n%s", forbidden, coreTarget)
+		}
+	}
+	compTarget, err := os.ReadFile(filepath.Join("..", "..", "packaging", "linux-router-kit-components.target"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(compTarget), "After=linux-router-kit-core.target") || strings.Contains(string(compTarget), "Requires=") || strings.Contains(string(compTarget), "Wants=") {
+		t.Fatalf("components.target must wait on core without unconditionally pulling optional units:\n%s", compTarget)
+	}
+
+	// Verify enableCoreUnits excludes optional DAE update timers.
+	origCoreDo := coreUnitsDo
+	t.Cleanup(func() { coreUnitsDo = origCoreDo })
+	coreUnitsDo = func(string, ...string) error { return nil }
+	units := coreUnitList()
+	for _, u := range units {
+		if strings.Contains(u, "dae") {
+			t.Fatalf("coreUnitList must not auto-enable optional timer/component %q: %v", u, units)
+		}
+	}
+	if !slices.Contains(units, guardService) || !slices.Contains(units, daemonService) || !slices.Contains(units, "linux-router-kit-core.target") {
+		t.Fatalf("unexpected coreUnitList: %v", units)
 	}
 }

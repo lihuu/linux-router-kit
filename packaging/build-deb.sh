@@ -41,9 +41,11 @@ else
  install -m755 "$ROUTER_KIT_BIN" "$stage/usr/bin/router-kit"
 fi
 
-# Core router systemd slice + units (early guard, unified daemon, dnsmasq, pppoe, dhcp6c).
+# Core router systemd slice, targets, and units (early guard, unified daemon, dnsmasq, pppoe, dhcp6c).
 install -m644 packaging/linux-router-kit.slice "$stage/usr/lib/systemd/system/linux-router-kit.slice"
 for unit in \
+ linux-router-kit-core.target \
+ linux-router-kit-components.target \
  linux-router-kit.service \
  linux-router-kit-guard.service \
  linux-router-kit-dns.service \

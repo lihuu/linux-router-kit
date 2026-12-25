@@ -1,0 +1,7 @@
+[Unit]
+Description=Linux Router Kit core readiness target
+Requires=linux-router-kit-guard.service linux-router-kit.service
+After=linux-router-kit-guard.service linux-router-kit.service
+
+[Install]
+WantedBy=multi-user.target

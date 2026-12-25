@@ -250,8 +250,65 @@ func (p Plan) configureDAE() error {
 	}
 	return daeDo("systemctl", "restart", daeService)
 }
+
+type proxyFallbackResult struct {
+	Mode             string
+	KeepProtection   bool
+	FallbackOrdinary bool
+	RestartDAE       bool
+	Reason           string
+}
+
+// proxyFallbackDecision classifies how core keeps persistent constraints intact
+// when DAE or the proxy node is unavailable. Opaque CustomDAE configs and forced
+// traffic are never silently relaxed to direct egress or plain WAN DNS.
+func proxyFallbackDecision(p Plan, daeActive, nodeReachable bool) proxyFallbackResult {
+	if p.CustomDAE != "" {
+		if !daeActive {
+			return proxyFallbackResult{
+				Mode:           "restricted",
+				KeepProtection: true,
+				Reason:         "custom_dae inactive; keeping port-53 drop and restricted DNS until restored or explicitly disabled",
+			}
+		}
+		return proxyFallbackResult{Mode: "healthy", KeepProtection: true}
+	}
+	if p.Proxy == nil {
+		return proxyFallbackResult{Mode: "none"}
+	}
+	if !daeActive {
+		if p.Proxy.AllowFallback && len(p.Proxy.Ordinary) > 0 {
+			return proxyFallbackResult{
+				Mode:           "degraded-ordinary-only",
+				KeepProtection: true,
+				Reason:         "dae inactive; forced traffic and protected DNS stay blocked while authorized ordinary routes remain allowed",
+			}
+		}
+		return proxyFallbackResult{
+			Mode:           "restricted",
+			KeepProtection: true,
+			Reason:         "dae inactive; keeping forced proxy protection and restricted DNS",
+		}
+	}
+	if p.Proxy.AllowFallback && len(p.Proxy.Ordinary) > 0 && !nodeReachable {
+		return proxyFallbackResult{
+			Mode:             "fallback-ordinary",
+			KeepProtection:   true,
+			FallbackOrdinary: true,
+			RestartDAE:       true,
+			Reason:           "proxy node unreachable; falling back authorized ordinary destinations to direct",
+		}
+	}
+	return proxyFallbackResult{Mode: "healthy", KeepProtection: true}
+}
+
+var daeIsActive = func() bool { return sysActive(daeService) }
+
 func (p Plan) fallback() error {
 	if p.Proxy == nil || !p.Proxy.AllowFallback || len(p.Proxy.Ordinary) == 0 {
+		return nil
+	}
+	if !daeIsActive() {
 		return nil
 	}
 	node, e := url.Parse(textFile(nodeFile))
@@ -259,10 +316,13 @@ func (p Plan) fallback() error {
 		return errors.New("node URL invalid")
 	}
 	conn, e := net.DialTimeout("tcp4", node.Host, 2*time.Second)
-	next := *p.Proxy
-	if e == nil {
+	reachable := e == nil
+	if reachable {
 		conn.Close()
-	} else {
+	}
+	dec := proxyFallbackDecision(p, true, reachable)
+	next := *p.Proxy
+	if dec.FallbackOrdinary {
 		next.Direct = append(append([]string{}, next.Direct...), next.Ordinary...)
 	}
 	p.Proxy = &next

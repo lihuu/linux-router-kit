@@ -39,11 +39,15 @@ func Run(args []string, out io.Writer) error {
 	if os.Getenv("DAE_LOCATION_ASSET") == "" {
 		os.Setenv("DAE_LOCATION_ASSET", resolveDAEAssetDir())
 	}
-	if err := os.MkdirAll(state, 0700); err != nil {
-		return err
+	if args[0] != "status" && args[0] != "services" {
+		if err := os.MkdirAll(state, 0700); err != nil {
+			return err
+		}
 	}
 	r := runtime{}
 	switch args[0] {
+	case "services":
+		return servicesCommand(args, out)
 	case "addons":
 		return addonCommand(args, out)
 	case "components":
@@ -96,8 +100,10 @@ func Run(args []string, out io.Writer) error {
 		if e != nil {
 			return e
 		}
-		result := map[string]any{"owned": owned, "plan": p, "forwarding": textFile("/proc/sys/net/ipv4/ip_forward"), "forwarding6": textFile("/proc/sys/net/ipv6/conf/all/forwarding"), "dns": active(dnsService)}
-		result["dae_active"] = active(daeService)
+		inv := newServiceProbe(runWithOutput).inventory(p, owned, timersDropInDir)
+		result := map[string]any{"owned": owned, "plan": p, "forwarding": textFile("/proc/sys/net/ipv4/ip_forward"), "forwarding6": textFile("/proc/sys/net/ipv6/conf/all/forwarding"), "dns": inv.DNSActive}
+		result["dae_active"] = inv.DAEActive
+		inv.addToStatus(result)
 		result["needrestart_protected"] = needrestartProtected()
 		result["pppoe"] = readPPPoEStatus(p)
 		result["ipv6"] = readIPv6Status(p)
@@ -259,14 +265,20 @@ func disableLegacyUnits() {
 	}
 }
 
+var coreUnitsDo = do
+
+func coreUnitList() []string {
+	units := []string{guardService, daemonService}
+	if coreUnitsDo("systemctl", "cat", "linux-router-kit-core.target") == nil {
+		units = append(units, "linux-router-kit-core.target")
+	}
+	return units
+}
+
+// enableCoreUnits enables only core router lifecycle units. Optional components
+// and DAE update timers must be enabled by explicit component intent.
 func enableCoreUnits() error {
 	disableLegacyUnits()
-	units := []string{"linux-router-kit-guard.service", daemonService}
-	for _, t := range []string{"linux-router-kit-dae-sub.timer", "linux-router-kit-dae-geo.timer", "linux-router-kit-dae-rules.timer"} {
-		if do("systemctl", "cat", t) == nil {
-			units = append(units, t)
-		}
-	}
-	args := append([]string{"enable", "--now"}, units...)
-	return do("systemctl", args...)
+	args := append([]string{"enable", "--now"}, coreUnitList()...)
+	return coreUnitsDo("systemctl", args...)
 }

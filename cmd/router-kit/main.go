@@ -16,7 +16,7 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, out, errOut io.Writer) int {
 	usage := func(w io.Writer) {
-		fmt.Fprintln(w, "Usage: router-kit discover [-inventory FILE] | validate -config FILE [-inventory FILE] | preview -config FILE [-inventory FILE] [-baseline FILE]\nRoot: init [--components ...] | components status|install|enable|disable|remove | timers [status|list] [--json]|run|enable|disable|logs | mitm sync-dae|unsync-dae | addons status|enable|disable | netstate [--json] | daemon | dhcp6c preflight|hook|status|merge-dns | pppoe status|set-secret|redial|preflight | ssh audit|harden | tailscale status|install|enable|disable|sync | install | bootstrap [--yes] [--dry-run] | plan CONFIG links|router|proxy | configure CONFIG links|router|proxy DIGEST --confirm-migration-isolation-console | confirm TOKEN --verified-new-management | status | uninstall --restore-original")
+		fmt.Fprintln(w, "Usage: router-kit discover [-inventory FILE] | validate -config FILE [-inventory FILE] | preview -config FILE [-inventory FILE] [-baseline FILE]\nRoot: init [--components ...] | services [status|list] [--json]|logs <unit> | components status|install|enable|disable|remove | timers [status|list] [--json]|run|enable|disable|logs | mitm sync-dae|unsync-dae | addons status|enable|disable | netstate [--json] | daemon | dhcp6c preflight|hook|status|merge-dns | pppoe status|set-secret|redial|preflight | ssh audit|harden | tailscale status|install|enable|disable|sync | install | bootstrap [--yes] [--dry-run] | plan CONFIG links|router|proxy | configure CONFIG links|router|proxy DIGEST --confirm-migration-isolation-console | confirm TOKEN --verified-new-management | status | uninstall --restore-original")
 	}
 	fail := func(err error) int { fmt.Fprintln(errOut, err); return 1 }
 	if len(args) == 0 {
@@ -25,7 +25,7 @@ func run(args []string, out, errOut io.Writer) int {
 	}
 	command := args[0]
 	switch command {
-	case "addons", "components", "timers", "dhcp6c", "mitm", "daemon", "netstate", "pppoe", "ssh", "ssh-audit", "tailscale", "install", "init", "bootstrap", "status", "plan", "configure", "confirm", "web-init", "web-password", "web", "recover", "retry-restore", "guard", "removable", "lease-check", "online", "uninstall":
+	case "services", "addons", "components", "timers", "dhcp6c", "mitm", "daemon", "netstate", "pppoe", "ssh", "ssh-audit", "tailscale", "install", "init", "bootstrap", "status", "plan", "configure", "confirm", "web-init", "web-password", "web", "recover", "retry-restore", "guard", "removable", "lease-check", "online", "uninstall":
 		if e := gateway.Run(args, out); e != nil {
 			return fail(e)
 		}

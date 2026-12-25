@@ -1,6 +1,6 @@
 [Unit]
 Description=Router Kit optional MITM rewrite engine (lrk-mitm)
-After=network.target
+After=linux-router-kit-core.target network.target
 
 [Service]
 Slice=linux-router-kit.slice

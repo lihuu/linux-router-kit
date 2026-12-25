@@ -85,8 +85,14 @@ func unitInstalled(unit string) bool {
 }
 
 func collectComponentStatuses(p Plan) []ComponentStatus {
+	return newServiceProbe(runWithOutput).components(p)
+}
+
+func (s *serviceProbe) components(p Plan) []ComponentStatus {
+	s.load(daeService, tailscaleUnit, xrayService, homeDNSService, mitmService)
 	daePath := resolveDAEExecutable()
-	daeUnit := unitInstalled(daeService)
+	daeState := s.unit(daeService)
+	daeUnit := daeState.present()
 	daeDetail := "未安装（基础路由独立运行）"
 	if daePath != "" {
 		switch {
@@ -99,7 +105,8 @@ func collectComponentStatuses(p Plan) []ComponentStatus {
 		}
 	}
 
-	tsUnit := unitInstalled(tailscaleUnit)
+	tsState := s.unit(tailscaleUnit)
+	tsUnit := tsState.present()
 	tsBin := resolveBinary([]string{"/usr/bin/tailscale", "/usr/local/bin/tailscale"}, "tailscale")
 	tsDetail := "未安装"
 	if tsUnit || tsBin != "" {
@@ -111,13 +118,15 @@ func collectComponentStatuses(p Plan) []ComponentStatus {
 	}
 
 	xrayPath := resolveXrayExecutable()
-	xrayUnit := unitInstalled("linux-router-kit-xray.service")
+	xrayState := s.unit(xrayService)
+	xrayUnit := xrayState.present()
 	xrayDetail := "未安装"
 	if xrayPath != "" {
 		xrayDetail = "可选代理核心"
 	}
 
-	homeDNSUnit := unitInstalled("linux-router-kit-home-dns.service")
+	homeDNSState := s.unit(homeDNSService)
+	homeDNSUnit := homeDNSState.present()
 	homeDNSBin := resolveBinary([]string{"/usr/sbin/dnsmasq", "/usr/bin/dnsmasq"}, "dnsmasq")
 	homeDNSDetail := "未配置"
 	if homeDNSUnit && homeDNSBin != "" {
@@ -125,10 +134,11 @@ func collectComponentStatuses(p Plan) []ComponentStatus {
 	}
 
 	mitmPath := resolveMITMExecutable()
-	mitmUnit := unitInstalled(mitmService)
+	mitmState := s.unit(mitmService)
+	mitmUnit := mitmState.present()
 	mitmDetail := "未安装"
 	if mitmPath != "" {
-		if mitmUnit && active(mitmService) {
+		if mitmUnit && mitmState.active() {
 			mitmDetail = "按需 MITM 去广告（运行中）"
 		} else {
 			mitmDetail = "已安装（按需启停）"
@@ -142,8 +152,8 @@ func collectComponentStatuses(p Plan) []ComponentStatus {
 			Installed:   daePath != "",
 			Binary:      daePath,
 			UnitPresent: daeUnit,
-			Enabled:     daeUnit && unitEnabled(daeService),
-			Active:      daeUnit && active(daeService),
+			Enabled:     daeUnit && daeState.enabled(),
+			Active:      daeUnit && daeState.active(),
 			Detail:      daeDetail,
 		},
 		{
@@ -152,8 +162,8 @@ func collectComponentStatuses(p Plan) []ComponentStatus {
 			Installed:   tsUnit || tsBin != "",
 			Binary:      tsBin,
 			UnitPresent: tsUnit,
-			Enabled:     tsUnit && unitEnabled(tailscaleUnit),
-			Active:      tsUnit && active(tailscaleUnit),
+			Enabled:     tsUnit && tsState.enabled(),
+			Active:      tsUnit && tsState.active(),
 			Detail:      tsDetail,
 		},
 		{
@@ -162,8 +172,8 @@ func collectComponentStatuses(p Plan) []ComponentStatus {
 			Installed:   xrayPath != "",
 			Binary:      xrayPath,
 			UnitPresent: xrayUnit,
-			Enabled:     xrayUnit && unitEnabled("linux-router-kit-xray.service"),
-			Active:      xrayUnit && active("linux-router-kit-xray.service"),
+			Enabled:     xrayUnit && xrayState.enabled(),
+			Active:      xrayUnit && xrayState.active(),
 			Detail:      xrayDetail,
 		},
 		{
@@ -172,8 +182,8 @@ func collectComponentStatuses(p Plan) []ComponentStatus {
 			Installed:   homeDNSUnit && homeDNSBin != "",
 			Binary:      homeDNSBin,
 			UnitPresent: homeDNSUnit,
-			Enabled:     homeDNSUnit && unitEnabled("linux-router-kit-home-dns.service"),
-			Active:      homeDNSUnit && active("linux-router-kit-home-dns.service"),
+			Enabled:     homeDNSUnit && homeDNSState.enabled(),
+			Active:      homeDNSUnit && homeDNSState.active(),
 			Detail:      homeDNSDetail,
 		},
 		{
@@ -182,8 +192,8 @@ func collectComponentStatuses(p Plan) []ComponentStatus {
 			Installed:   mitmPath != "",
 			Binary:      mitmPath,
 			UnitPresent: mitmUnit,
-			Enabled:     mitmUnit && unitEnabled(mitmService),
-			Active:      mitmUnit && active(mitmService),
+			Enabled:     mitmUnit && mitmState.enabled(),
+			Active:      mitmUnit && mitmState.active(),
 			Detail:      mitmDetail,
 		},
 	}
