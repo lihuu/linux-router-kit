@@ -46,17 +46,34 @@ win_ps() {
 restore_checkpoint() {
   if [[ "$RESTORE_ON_EXIT" -eq 1 ]]; then
     echo "==> Restoring $VM_NAME to checkpoint $VM_SNAPSHOT"
-    win_ps "\$ErrorActionPreference='Stop'; Restore-VMSnapshot -VMName '$VM_NAME' -Name '$VM_SNAPSHOT' -Confirm:\$false" >/dev/null
+    if ! win_ps "\$ErrorActionPreference='Stop'; Restore-VMSnapshot -VMName '$VM_NAME' -Name '$VM_SNAPSHOT' -Confirm:\$false" >/dev/null; then
+      echo "ERROR: failed to restore $VM_NAME to checkpoint $VM_SNAPSHOT" >&2
+      return 1
+    fi
     echo "    checkpoint restored."
   fi
+  return 0
 }
 
+SUITE_OK=0
 cleanup() {
-  local rc=$?
+  local body_rc=$?
+  local restore_rc=0
   set +e
-  restore_checkpoint
+  restore_checkpoint || restore_rc=$?
   rm -rf "$WORK_DIR"
-  exit "$rc"
+  if [[ "$body_rc" -ne 0 && "$restore_rc" -ne 0 ]]; then
+    echo "ERROR: verification failed (exit=$body_rc) AND checkpoint restore failed (exit=$restore_rc)" >&2
+    exit "$body_rc"
+  fi
+  if [[ "$restore_rc" -ne 0 ]]; then
+    echo "ERROR: checkpoint restore failed after suite (exit=$restore_rc)" >&2
+    exit "$restore_rc"
+  fi
+  if [[ "$body_rc" -eq 0 && "$SUITE_OK" -eq 1 ]]; then
+    echo "==> SUCCESS: All Hyper-V Ubuntu 26.04 regression checks passed!"
+  fi
+  exit "$body_rc"
 }
 trap cleanup EXIT
 
@@ -169,8 +186,9 @@ fi
 sudo rm -f /etc/systemd/system/linux-router-kit.service
 sudo systemctl daemon-reload
 
-echo "--- [5/7] router-kit install & live .deb upgrade (DAE timer must stay disabled) ---"
+echo "--- [5/7] router-kit install, ready check & live .deb upgrade (DAE timer must stay disabled) ---"
 sudo router-kit install
+sudo router-kit ready core
 for u in linux-router-kit-guard.service linux-router-kit.service linux-router-kit-core.target; do
   [[ "$(systemctl is-enabled "$u")" == "enabled" ]]
   [[ "$(systemctl is-active "$u")" == "active" ]]
@@ -230,13 +248,14 @@ OUT_HOME="$(sudo ip netns exec lrk-verify-cli dig +short +time=2 +tries=1 @192.1
 [[ "$OUT_HOME" == "192.168.99.42" ]] || { echo "ERROR: home-dns did not resolve: $OUT_HOME" >&2; exit 1; }
 sudo kill "$(cat /var/tmp/dns-home.pid)" "$(cat /var/tmp/mock-home.pid)" 2>/dev/null || true
 
-# 6c. Restricted CustomDAE DNS (15353 down) + nftables port-53 bypass drop
+# 6c. Restricted CustomDAE DNS (15353 down) + nftables port-53 & non-DNS egress drop
 sudo sysctl -q -w net.ipv4.ip_forward=1 net.ipv4.conf.lrk-veth-r.forwarding=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.lrk-veth-r.rp_filter=0
 sudo nft -f - <<'EOF'
 table inet lrk_verify {
   chain forward {
     type filter hook forward priority filter - 10; policy accept;
     iifname "lrk-veth-r" meta l4proto { tcp, udp } th dport 53 counter drop
+    iifname "lrk-veth-r" oifname != "lrk-veth-r" counter drop comment "lrk: custom_dae restricted"
   }
 }
 EOF
@@ -265,6 +284,13 @@ if [[ "${DROP_PKTS:-0}" -lt 1 ]]; then
   echo "ERROR: nftables did not drop bypassed DNS (packets=${DROP_PKTS:-0})" >&2
   exit 1
 fi
+# Non-DNS direct IP egress must also be dropped by custom_dae restricted rule.
+sudo ip netns exec lrk-verify-cli ping -c 1 -W 1 1.1.1.1 >/dev/null 2>&1 || true
+EGRESS_DROP="$(sudo nft list chain inet lrk_verify forward | grep 'custom_dae restricted' | grep -oE 'packets [0-9]+' | awk '{print $2}' | head -n 1)"
+if [[ "${EGRESS_DROP:-0}" -lt 1 ]]; then
+  echo "ERROR: nftables did not drop non-DNS egress under restricted CustomDAE (packets=${EGRESS_DROP:-0})" >&2
+  exit 1
+fi
 # Local restricted DNS with DAE 15353 down must NOT resolve via plain upstream.
 OUT_RESTRICTED="$(sudo ip netns exec lrk-verify-cli dig +short +time=1 +tries=1 @192.168.99.1 example.com || true)"
 sudo kill "$(cat /var/tmp/dns-restricted.pid)" 2>/dev/null || true
@@ -275,7 +301,7 @@ fi
 sudo nft delete table inet lrk_verify
 sudo ip link delete lrk-veth-r
 sudo ip netns delete lrk-verify-cli
-echo "    netns E2E (base / home-dns / restricted+nft drop pkts=$DROP_PKTS): OK"
+echo "    netns E2E (base / home-dns / restricted dns=$DROP_PKTS egress=$EGRESS_DROP): OK"
 
 echo "--- [7/7] Final check ---"
 sudo rm -f /run/systemd/system/dae.service /run/systemd/system/xray.service /run/systemd/system/linux-router-kit*
@@ -287,4 +313,4 @@ grep -q '^HYPERV_VERIFY_ALL_PASSED=OK$' "$REMOTE_LOG" || {
   echo "ERROR: remote suite did not finish cleanly (missing HYPERV_VERIFY_ALL_PASSED=OK)" >&2
   exit 1
 }
-echo "==> SUCCESS: All Hyper-V Ubuntu 26.04 regression checks passed!"
+SUITE_OK=1
