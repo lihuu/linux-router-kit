@@ -39,13 +39,15 @@ func Run(args []string, out io.Writer) error {
 	if os.Getenv("DAE_LOCATION_ASSET") == "" {
 		os.Setenv("DAE_LOCATION_ASSET", resolveDAEAssetDir())
 	}
-	if args[0] != "status" {
+	if args[0] != "status" && args[0] != "services" {
 		if err := os.MkdirAll(state, 0700); err != nil {
 			return err
 		}
 	}
 	r := runtime{}
 	switch args[0] {
+	case "services":
+		return servicesCommand(args, out)
 	case "addons":
 		return addonCommand(args, out)
 	case "components":

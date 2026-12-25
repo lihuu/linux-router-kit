@@ -250,6 +250,7 @@ func (p Plan) configureDAE() error {
 	}
 	return daeDo("systemctl", "restart", daeService)
 }
+
 type proxyFallbackResult struct {
 	Mode             string
 	KeepProtection   bool

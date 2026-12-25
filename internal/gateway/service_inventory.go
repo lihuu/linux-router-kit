@@ -28,6 +28,11 @@ type ServiceStatus struct {
 	LoadState     string            `json:"load_state,omitempty"`
 	UnitFileState string            `json:"unit_file_state,omitempty"`
 	ActiveState   string            `json:"active_state,omitempty"`
+	LastResult    string            `json:"last_result,omitempty"`
+	LastExitCode  string            `json:"last_exit_code,omitempty"`
+	Impact        string            `json:"impact,omitempty"`
+	DegradedMode  string            `json:"degraded_mode,omitempty"`
+	Reason        string            `json:"reason,omitempty"`
 	FragmentPath  string            `json:"fragment_path,omitempty"`
 	DropInPaths   string            `json:"drop_in_paths,omitempty"`
 }
@@ -113,6 +118,8 @@ func (s *serviceProbe) service(unit, kind, source string) ServiceStatus {
 		Unit: unit, Kind: kind, Source: source, Ownership: "unknown",
 		DesiredState: "unknown", ObservedState: "unknown", FunctionState: "unknown",
 		LoadState: o["LoadState"], UnitFileState: o["UnitFileState"], ActiveState: o["ActiveState"],
+		LastResult: o["Result"], LastExitCode: o["ExecMainStatus"],
+		Impact:       serviceImpact(unit),
 		FragmentPath: o["FragmentPath"], DropInPaths: o["DropInPaths"],
 	}
 	switch {
@@ -184,6 +191,9 @@ func (s *serviceProbe) inventory(p Plan, configured bool, timerDir string) servi
 			st.planIntent(configured, p.Proxy != nil || p.CustomDAE != "")
 			if st.DesiredState == "enabled" {
 				st.Consumers = []ServiceConsumer{{"router-proxy", "configured"}}
+				dec := proxyFallbackDecision(p, st.ObservedState == "active", true)
+				st.DegradedMode = dec.Mode
+				st.Reason = dec.Reason
 			}
 			s.dependencies(&st, st.DesiredState == "enabled", guardService)
 		case tailscaleUnit:
