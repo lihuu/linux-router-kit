@@ -569,6 +569,11 @@ type request struct {
 	MITMFlowID        uint64           `json:"mitm_flow_id"`
 	MITMCapture       bool             `json:"mitm_capture"`
 	ServiceUnit       string           `json:"service_unit"`
+	CaptureIface      string           `json:"capture_iface"`
+	CaptureProto      string           `json:"capture_proto"`
+	CapturePort       uint16           `json:"capture_port"`
+	CaptureDuration   int              `json:"capture_duration"`
+	CaptureCount      int              `json:"capture_count"`
 }
 
 type portInfo struct {
@@ -1680,6 +1685,8 @@ func api(q request) (any, error) {
 		}
 		// Only packet headers for LAN ICMP. No user-controlled capture expression.
 		return run("", "timeout", "--preserve-status", "-s", "INT", "4", "tcpdump", "-p", "-n", "-q", "-s", "64", "-i", p.lan(), "-c", "12", "icmp")
+	case "pcap_capture":
+		return handlePCAPCapture(q)
 	}
 	return nil, errors.New("unsupported operation")
 }

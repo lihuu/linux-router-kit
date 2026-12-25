@@ -21,15 +21,22 @@ description: Guided AI-assisted configuration and troubleshooting for linux-rout
 在提出任何写入或变更命令前，先执行只读命令了解现网状态（离线演练可改用 `-inventory`）：
 
 ```sh
-# 1. 组件状态（JSON）与路由器接管状态
+# 1. 组件状态（JSON）、路由器接管状态与就绪探针
 router-kit components status --json
 router-kit status
+router-kit ready core
+router-kit ready lan
 
-# 2. 网卡与拓扑探测 / 实时网络状态
+# 2. 服务清单、systemd 覆盖审计与定时器状态（只读）
+router-kit services status --json
+router-kit services audit --json
+router-kit timers list --json
+
+# 3. 网卡与拓扑探测 / 实时网络状态
 router-kit discover
 router-kit netstate --json
 
-# 3. 若涉及离线配置文件校验
+# 4. 若涉及离线配置文件校验
 router-kit validate -config <config.json> -inventory <inventory.json>
 router-kit preview -config <config.json> -inventory <inventory.json>
 ```
@@ -56,7 +63,7 @@ router-kit preview -config <config.json> -inventory <inventory.json>
      sudo router-kit components install dae --from-file /path/to/dae --assets-dir /path/to/geo-dir
      ```
    > 提示：若需指定版本可加 `--version TAG`；若系统中已检测到 DAE 二进制，仅传 `--repo` 不会覆盖现有文件，需显式使用 `--from-file` 或先备份再处理。
-3. 使用 `router-kit init` 进行统一引导：
+3. 使用 `router-kit init` 进行统一引导（交互式模式内置基于 `huh` 的 TUI 与 DAE 发布源选择器，安装时优先走无配额直链下载）：
    - 交互式向导：`sudo router-kit init`
    - 预览计划（不写入）：
      ```sh
@@ -85,7 +92,11 @@ router-kit preview -config <config.json> -inventory <inventory.json>
    sudo <dae-bin> validate -c /etc/dae/config.dae
    sudo systemctl reload linux-router-kit-dae.service
    ```
-   Web 管理台已启用时，也可通过已鉴权 API 的 `dae_op`（`validate` / `reload`）执行，后端同样强制先 `validate` 再 `reload`。
+   Web 管理台已启用时，也可在 DAE 页面或通过已鉴权 API 完成以下操作（后端同样强制先 `dae validate` 校验，通过后再原子写入与热重载，失败自动回滚）：
+   - `dae_sources`：脱敏查看/增删 DAE 订阅与单节点（仅展示脱敏域名与摘要）
+   - `routing {}` 规则编辑：支持内置预设与自定义规则
+   - 扁平 JSON `rule_sets` 配置：存储于 `/etc/linux-router-kit/dae-rules.json`（`dae_rules_profile`），保存时按最后一个逗号拆分出口并编译为 `routing { ... }`
+   - `dae_op`（`validate` / `reload`）：单独校验或热重载 `/etc/dae/config.dae`
 
 ## 5. 工作流 C：安全 Bootstrap 与 120 秒自动回滚
 
@@ -114,9 +125,18 @@ router-kit preview -config <config.json> -inventory <inventory.json>
 按以下只读顺序收集证据，输出前统一对日志做脱敏：
 
 ```sh
-# 组件与控制面状态
+# 组件、核心就绪度与控制面状态
 router-kit components status --json
+router-kit ready core
+router-kit ready lan
+router-kit services status --json
+router-kit services audit --json
+router-kit timers status --json
 router-kit netstate --json
+
+# 服务与定时器日志（services logs 自动脱敏并限定受管清单，输出最近 60 行）
+sudo router-kit services logs <unit>
+sudo router-kit timers logs <timer-unit> 40   # 若含 URI/Token 需人工脱敏
 
 # SSH 安全审计（先审计，确认公钥登录正常并获授权后才可 harden）
 sudo router-kit ssh audit

@@ -524,3 +524,11 @@ export interface DiffItem {
   kind: "add" | "mod" | "del";
   text: string;
 }
+
+export interface PCAPCapturePayload {
+  filename: string;
+  iface: string;
+  filter: string;
+  size: number;
+  data_b64: string;
+}

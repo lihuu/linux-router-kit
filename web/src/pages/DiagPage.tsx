@@ -3,6 +3,7 @@ import {
   IconBug,
   IconCheck,
   IconCopy,
+  IconDownload,
   IconFileText,
   IconNetwork,
   IconRadar2,
@@ -11,8 +12,8 @@ import {
   IconWorldBolt,
 } from "@tabler/icons-react";
 import { api } from "../api/client";
-import { copyText } from "../lib/format";
-import type { IPv6NeighborEntry, ServiceStatus } from "../types";
+import { copyText, fmtBytes } from "../lib/format";
+import type { IPv6NeighborEntry, PCAPCapturePayload, ServiceStatus } from "../types";
 
 type ActiveTool =
   | "ping"
@@ -49,6 +50,74 @@ export function DiagPage({
   const [activeTool, setActiveTool] = useState<ActiveTool>("rules");
   const [busy, setBusy] = useState(false);
   const [copiedKey, setCopiedKey] = useState("");
+  const [pcapIface, setPcapIface] = useState<"lan" | "wan" | "wan_phys">("lan");
+  const [pcapProto, setPcapProto] = useState<"all" | "icmp" | "icmp6" | "tcp" | "udp" | "dns">("all");
+  const [pcapPort, setPcapPort] = useState("");
+  const [pcapDuration, setPcapDuration] = useState("5");
+  const [pcapCount, setPcapCount] = useState("200");
+  const [pcapBusy, setPcapBusy] = useState(false);
+  const [pcapError, setPcapError] = useState("");
+  const [pcapResult, setPcapResult] = useState<PCAPCapturePayload | null>(null);
+
+  const pcapPortDisabled = pcapProto === "icmp" || pcapProto === "icmp6" || pcapProto === "dns";
+
+  const runPCAPCapture = async () => {
+    setPcapError("");
+    setPcapResult(null);
+    onNotice("");
+
+    const duration = Number(pcapDuration);
+    if (!Number.isInteger(duration) || duration < 1 || duration > 15) {
+      setPcapError("抓包时长须为 1–15 秒之间的整数");
+      return;
+    }
+    const count = Number(pcapCount);
+    if (!Number.isInteger(count) || count < 1 || count > 2000) {
+      setPcapError("最大包数须为 1–2000 之间的整数");
+      return;
+    }
+    let port = 0;
+    if (!pcapPortDisabled && pcapPort.trim() !== "") {
+      const parsed = Number(pcapPort.trim());
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+        setPcapError("端口须为 1–65535 之间的整数");
+        return;
+      }
+      port = parsed;
+    }
+
+    setPcapBusy(true);
+    try {
+      const res = await api<PCAPCapturePayload>("pcap_capture", {
+        capture_iface: pcapIface,
+        capture_proto: pcapProto,
+        capture_port: port,
+        capture_duration: duration,
+        capture_count: count,
+      });
+      const bin = atob(res.data_b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: "application/vnd.tcpdump.pcap" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setPcapResult(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPcapError(msg);
+      onNotice(msg);
+    } finally {
+      setPcapBusy(false);
+    }
+  };
 
   const runDiag = async (mode: "ping" | "dig" | "ping6" | "dig6") => {
     setActiveTool(mode);
@@ -371,6 +440,119 @@ export function DiagPage({
               </pre>
             </div>
           )}
+        </div>
+      </div>
+
+      <div className="col-12">
+        <div className="card">
+          <div className="card-header d-flex align-items-center justify-content-between flex-wrap gap-2">
+            <h3 className="card-title d-flex align-items-center gap-2 m-0">
+              <IconDownload size={18} className="text-primary" />
+              非解密抓包导出（<code>.pcap</code>）
+            </h3>
+            <span className="badge bg-azure-lt">Wireshark 兼容</span>
+          </div>
+          <div className="card-body">
+            <div className="row g-2 align-items-end">
+              <div className="col-6 col-md-4 col-lg-3">
+                <label className="form-label">抓包接口</label>
+                <select
+                  className="form-select"
+                  value={pcapIface}
+                  disabled={pcapBusy}
+                  onChange={(e) => setPcapIface(e.target.value as "lan" | "wan" | "wan_phys")}
+                >
+                  <option value="lan">LAN (br-lan / lan)</option>
+                  <option value="wan">WAN (L3)</option>
+                  <option value="wan_phys">WAN (物理口)</option>
+                </select>
+              </div>
+              <div className="col-6 col-md-4 col-lg-2">
+                <label className="form-label">协议过滤</label>
+                <select
+                  className="form-select"
+                  value={pcapProto}
+                  disabled={pcapBusy}
+                  onChange={(e) => {
+                    const next = e.target.value as "all" | "icmp" | "icmp6" | "tcp" | "udp" | "dns";
+                    setPcapProto(next);
+                    if (next === "icmp" || next === "icmp6" || next === "dns") {
+                      setPcapPort("");
+                    }
+                  }}
+                >
+                  <option value="all">全部</option>
+                  <option value="icmp">ICMP</option>
+                  <option value="icmp6">ICMPv6</option>
+                  <option value="tcp">TCP</option>
+                  <option value="udp">UDP</option>
+                  <option value="dns">DNS (53)</option>
+                </select>
+              </div>
+              <div className="col-6 col-md-4 col-lg-3">
+                <label className="form-label">端口（可选）</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  className="form-control font-mono-num"
+                  placeholder={pcapProto === "dns" ? "53" : "1–65535"}
+                  value={pcapPort}
+                  disabled={pcapBusy || pcapPortDisabled}
+                  onChange={(e) => setPcapPort(e.target.value)}
+                />
+              </div>
+              <div className="col-3 col-md-6 col-lg-2">
+                <label className="form-label">时长（秒）</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={15}
+                  className="form-control font-mono-num"
+                  value={pcapDuration}
+                  disabled={pcapBusy}
+                  onChange={(e) => setPcapDuration(e.target.value)}
+                />
+              </div>
+              <div className="col-3 col-md-6 col-lg-2">
+                <label className="form-label">最大包数</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={2000}
+                  className="form-control font-mono-num"
+                  value={pcapCount}
+                  disabled={pcapBusy}
+                  onChange={(e) => setPcapCount(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="d-flex align-items-center justify-content-between flex-wrap gap-2 mt-3">
+              <div className="text-secondary small">
+                非解密原始抓包（Wireshark 可直接打开），严格白名单过滤，单次上限 15 秒 / 2000 包 / 4 MB。
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={pcapBusy}
+                onClick={runPCAPCapture}
+              >
+                <IconDownload size={16} className="me-1" />
+                {pcapBusy ? "抓包中…" : "开始抓包并下载 .pcap"}
+              </button>
+            </div>
+            {pcapError && (
+              <div className="alert alert-danger mt-3 mb-0 py-2 small">{pcapError}</div>
+            )}
+            {pcapResult && (
+              <div className="alert alert-success mt-3 mb-0 py-2 small">
+                已导出 <span className="font-mono-num fw-medium">{pcapResult.filename}</span>
+                {" · "}接口 <span className="font-mono-num">{pcapResult.iface}</span>
+                {" · "}过滤 <span className="font-mono-num">{pcapResult.filter || "全部流量"}</span>
+                {" · "}大小 <span className="font-mono-num">{fmtBytes(pcapResult.size)}</span>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

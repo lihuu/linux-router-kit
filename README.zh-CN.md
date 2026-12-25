@@ -36,11 +36,12 @@
 
 ### 内嵌 Web 控制台（`web/`）
 - 基于 React 19 + TypeScript + Tabler + Apache ECharts，支持浅色/深色主题、多套主色预设、响应式侧栏与 SPA 历史路由。
-- 提供系统概览、流量监控、WAN/PPPoE 与 IPv6、DHCP 与 LAN IPv6/NDP、静态路由、端口映射与 IPv6 Pinhole、安全与 SSH 审计、DAE、MITM、双栈诊断（`ping`/`ping6`、`A`/`AAAA`、`dhcp6c` 日志）页面。
+- 提供系统概览、流量监控、WAN/PPPoE 与 IPv6、DHCP 与 LAN IPv6/NDP、静态路由、端口映射与 IPv6 Pinhole、安全与 SSH 审计、DAE（脱敏订阅/单节点管理、含预设的 `routing {}` 规则编辑器与扁平 JSON `rule_sets` 配置编辑器）、MITM、双栈诊断（`ping`/`ping6`、`A`/`AAAA`、`dhcp6c` 日志与只读服务清单/健康面板）页面。
 
-### 可选组件
-- **统一向导与管理**：`router-kit init` 交互式初始化、`router-kit components status|install|enable|disable|remove`。
-- **DAE**：透明代理联动（支持双栈 `custom_dae` 放开 LAN IPv6）及规则/Geo/订阅定时更新 unit（二进制与 Geo 数据需自行提供或通过 CLI 安装）。
+### 可选组件与单向解耦
+- **交互向导与生命周期 CLI**：`router-kit init` 交互式 TUI（`huh`）支持 DAE 发布源选择（`--repo` / `--dae-repo`，优先无配额直链下载），并提供 `router-kit components status|install|enable|disable|remove`、`router-kit services [status|list|audit] [--json]|logs <unit>`、`router-kit timers [status|list] [--json]|run|enable|disable|logs` 与 `router-kit ready core|lan`。
+- **核心与附加组件单向解耦**：核心与受管组件统一归入 `linux-router-kit.slice`，拆分为 `linux-router-kit-core.target` 与 `linux-router-kit-components.target`（仅 `After=` 排序、无 `Requires=`/`Wants=` 反向依赖），附带 `needrestart` 覆盖规则（`/etc/needrestart/conf.d/90-linux-router-kit.conf` 保护核心与网络单元），并由守护进程 30 秒健康巡检驱动诊断页只读服务面板。
+- **DAE**：透明代理联动（支持双栈 `custom_dae` 放开 LAN IPv6）、规则/Geo/订阅定时更新 unit，以及 Web UI 脱敏订阅/单节点管理、含预设的 `routing {}` 规则编辑与扁平 JSON `rule_sets` 配置（`/etc/linux-router-kit/dae-rules.json`，保存时编译并经 `dae validate` 校验后原子写入与热重载）。
 - **Tailscale**：按需联动 WAN `udp/41641` IPv4/IPv6 双栈直连打洞、子网路由、Exit Node 转发与 NAT。
 - **Xray / `home-dns` / `node-dns`**：回环代理与 `home.arpa` 内网分流挂钩。
 - **[`lrk-mitm`](tools/lrk-mitm/README.md)**：独立的 Rust HTTPS/HTTP 改写与去广告代理，支持 HTTP/CONNECT + SOCKS5 同端口入口、客户端 IP 与精确域名双白名单、ECDSA P-256 本地 Root CA、Surge/QX 规则改写、QuickJS（`rquickjs`）受限脚本引擎（100 ms 超时 / 16 MiB 内存上限）、大响应流式透传，以及 DAE 规则双向原子同步。
@@ -67,16 +68,16 @@ go build -o /tmp/router-kit ./cmd/router-kit
 
 ```sh
 # 默认构建（含 lrk-mitm）
-sh packaging/build-deb.sh 0.4.0 output
+sh packaging/build-deb.sh 0.5.0 output
 
 # 跳过 lrk-mitm 或复用已有 internal/gateway/webdist/
-ROUTER_KIT_SKIP_MITM=1 ROUTER_KIT_SKIP_WEB_BUILD=1 sh packaging/build-deb.sh 0.4.0 output
+ROUTER_KIT_SKIP_MITM=1 ROUTER_KIT_SKIP_WEB_BUILD=1 sh packaging/build-deb.sh 0.5.0 output
 ```
 
 ### 3. 在 Ubuntu Server 26.04 LTS 上安装与初始化
 
 ```sh
-sudo apt install ./linux-router-kit_0.4.0_amd64.deb
+sudo apt install ./linux-router-kit_0.5.0_amd64.deb
 sudo router-kit init       # 交互式选择可选组件
 sudo router-kit bootstrap  # 自动识别 WAN/LAN，预览后带 120 秒回滚接管
 ```
@@ -125,15 +126,19 @@ cargo clippy --manifest-path tools/lrk-mitm/Cargo.toml --all-targets -- -D warni
 - 已在 Ubuntu 26.04 LTS x86-64 软路由与 Hyper-V 实验室验证基础路由、IPv4/IPv6 双栈（DHCPv6-PD、PPPoE IPv6CP、Pinhole 放行、失护锁定与回滚）、Web 控制台、DAE、Tailscale、`lrk-mitm` 与 SSH 加固。
 - **PPPoE 与真实运营商 PD**：已在 Hyper-V 模拟 `pppoe-server` 与上游 DHCPv6-PD 验证，接入真实运营商桥接光猫前建议先实机核验首拨、前缀续租与 MTU/MSS。
 - **空白 VM 全量链路**：`dpkg -i -> router-kit init -> bootstrap` 已有单测与 `--dry-run` 覆盖，完整冷启动实机验收仍待补齐。
+- **`v0.5.0` 已完成**：
+  - `router-kit init` 交互式 TUI（`huh`）与 DAE 发布源选择器（`--repo` / `--dae-repo`，优先无配额直链下载）
+  - Web UI DAE 订阅与单节点脱敏管理（`dae_sources`）、含预设的 `routing {}` 规则编辑器与扁平 JSON `rule_sets` 配置编辑器（`/etc/linux-router-kit/dae-rules.json`）
+  - 核心与受管组件单向解耦（`linux-router-kit.slice`、`linux-router-kit-core.target` / `linux-router-kit-components.target`、`needrestart` 覆盖规则、`services` / `timers` / `ready` CLI、30 秒健康巡检与诊断页服务面板）
+- **`main` 已完成（`v0.5.0` 之后）**：
+  - 诊断中心基于 `tcpdump` 的非解密 `.pcap` 抓包导出（白名单网卡/协议/端口过滤，上限 15 秒 / 2000 包 / 4 MB）
+  - Web 管理台 `:8443` 仅 LAN 侧 IPv6 监听（逐地址绑定，绝不绑 `[::]` 或暴露 WAN IPv6，支持前缀变动热重载与 LAN 作用域防火墙放行）
 - **已移至二期的规划项**：
-  - 诊断中心基于 `tcpdump` 的非解密 `.pcap` 抓包导出
   - 按 MAC 聚合的客户端双栈（IPv4/IPv6）细粒度流量统计图表
   - `lrk-mitm` IPv6 劫持与客户端白名单
   - 有状态 DHCPv6（IA_NA 服务器）/ IPv6 静态租约，以及上游无 PD 场景下的 NAT66 / NDP Proxy 评估
   - Tailscale IPv6 子网路由通告与 IPv6 Exit Node
-  - Web 管理台 `:8443` 监听 IPv6
-  - Web UI 支持 DAE 订阅与单节点管理（脱敏回显名称/状态、`dae validate` 校验后原子写入并热重载）
-  - AI 辅助配置能力（规划提供可安装的 Agent Skill 与受控引导流程，协助完成组件初始化、DAE 订阅/分流规则配置与排障）
+  - AI 辅助配置二期能力（在现有可安装 Agent Skill `skills/linux-router-kit-config` 基础上继续扩展引导流程）
 
 ## 安全提示
 

@@ -147,6 +147,11 @@ func (p Plan) rulesWithProxyState(daeActive bool) string {
 	for _, svc := range c.LAN.Management {
 		fmt.Fprintf(&b, " iifname %q ip saddr %s ip daddr %s %s dport %d counter accept\n", l, subnet, ip, svc.Protocol, svc.Port)
 	}
+	if !p.LinkOnly && lanIPv6Active {
+		for _, svc := range c.LAN.Management {
+			fmt.Fprintf(&b, " iifname %q meta nfproto ipv6 fib daddr type local meta l4proto %s th dport %d counter accept\n", l, svc.Protocol, svc.Port)
+		}
+	}
 	if c.LAN.TailscaleManagement {
 		b.WriteString(" iifname \"tailscale0\" ip saddr 100.64.0.0/10 ip protocol icmp accept\n")
 		for _, svc := range c.LAN.Management {

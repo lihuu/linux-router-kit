@@ -642,3 +642,66 @@ func TestRouterOnlyAndStaticDisabledWANIPv6(t *testing.T) {
 		t.Fatalf("ULA-only LAN must still allow LAN stateless DHCPv6:\n%s", ulaInput)
 	}
 }
+
+func TestLANIPv6ManagementInputRules(t *testing.T) {
+	base := Plan{
+		Config: router.Config{
+			WAN: router.WAN{Interface: "enp1s0", Mode: "dhcp"},
+			LAN: router.LAN{
+				Interfaces:  []string{"enp2s0", "enp3s0"},
+				AddressCIDR: "192.168.2.1/24",
+				DHCPStart:   "192.168.2.100",
+				DHCPEnd:     "192.168.2.199",
+				Management: []router.Service{
+					{Protocol: "tcp", Port: 22},
+					{Protocol: "tcp", Port: 8443},
+				},
+			},
+			IPv6: &router.IPv6Config{
+				Enabled: true,
+				WAN:     router.IPv6WAN{Mode: "auto"},
+				LAN:     router.IPv6LAN{Mode: "slaac"},
+			},
+		},
+	}
+
+	input := extractChain(base.rules(), "input")
+	for _, want := range []string{
+		`iifname "br-lan" meta nfproto ipv6 fib daddr type local meta l4proto tcp th dport 22 counter accept`,
+		`iifname "br-lan" meta nfproto ipv6 fib daddr type local meta l4proto tcp th dport 8443 counter accept`,
+	} {
+		if !strings.Contains(input, want) {
+			t.Fatalf("missing LAN IPv6 management rule %q in:\n%s", want, input)
+		}
+	}
+	for _, line := range strings.Split(input, "\n") {
+		if (strings.Contains(line, "dport 22") || strings.Contains(line, "dport 8443")) && strings.Contains(line, `"enp1s0"`) {
+			t.Fatalf("management port must never be allowed on WAN:\n%s", line)
+		}
+	}
+
+	// LinkOnly must suppress IPv6 management rules.
+	linkOnly := base
+	linkOnly.LinkOnly = true
+	if r := extractChain(linkOnly.rules(), "input"); strings.Contains(r, "fib daddr type local") {
+		t.Fatalf("LinkOnly must not emit IPv6 management rules:\n%s", r)
+	}
+
+	// IPv4-only config must not emit IPv6 management rules.
+	ipv4Only := base
+	ipv4Only.Config.IPv6 = nil
+	if r := extractChain(ipv4Only.rules(), "input"); strings.Contains(r, "fib daddr type local") {
+		t.Fatalf("IPv4-only config must not emit IPv6 management rules:\n%s", r)
+	}
+
+	// Router-only IPv6 (LAN IPv6 disabled) must not emit IPv6 management rules.
+	routerOnly := base
+	routerOnly.Config.IPv6 = &router.IPv6Config{
+		Enabled: true,
+		WAN:     router.IPv6WAN{Mode: "auto"},
+		LAN:     router.IPv6LAN{Mode: "disabled"},
+	}
+	if r := extractChain(routerOnly.rules(), "input"); strings.Contains(r, "fib daddr type local") {
+		t.Fatalf("router-only IPv6 config must not emit LAN IPv6 management rules:\n%s", r)
+	}
+}

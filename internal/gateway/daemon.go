@@ -2,12 +2,14 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -216,12 +218,28 @@ func (c *ControlLoop) Run(ctx context.Context, eventCh <-chan netstate.Event) {
 }
 
 type webSupervisor struct {
-	mu      sync.Mutex
-	addr    string
-	srv     *http.Server
-	auxSrvs []*http.Server
-	auth    *webAuth
-	stopped bool
+	mu           sync.Mutex
+	addr         string
+	tlsCfg       *tls.Config
+	handler      atomic.Pointer[http.Handler]
+	srv          *http.Server
+	auxSrvs      []*http.Server
+	v6Srvs       []*http.Server
+	v6DesiredSig string
+	v6BoundSig   string
+	v6RetryAfter time.Time
+	auth         *webAuth
+	stopped      bool
+}
+
+func (w *webSupervisor) dispatchHandler() http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if h := w.handler.Load(); h != nil {
+			(*h).ServeHTTP(rw, r)
+			return
+		}
+		http.Error(rw, "web console unavailable", http.StatusServiceUnavailable)
+	})
 }
 
 func (w *webSupervisor) ensure(ctx context.Context) {
@@ -243,7 +261,30 @@ func (w *webSupervisor) ensure(ctx context.Context) {
 		return
 	}
 	wantAddr := net.JoinHostPort(ip, "8443")
+	var v6Addrs []string
+	if p.Config.LANIPv6Active() {
+		v6Addrs = collectLANIPv6Addrs(p.lan())
+	}
+	wantV6Sig := strings.Join(v6Addrs, ",")
+
 	if w.srv != nil && w.addr == wantAddr {
+		if wantV6Sig == w.v6DesiredSig && (w.v6BoundSig == wantV6Sig || time.Now().Before(w.v6RetryAfter)) {
+			return
+		}
+		// Hot-rebind LAN IPv6 :8443 listeners (e.g., DHCPv6-PD prefix rotation or DAD completion)
+		// without interrupting the active IPv4 :8443 / :443 / :80 listeners.
+		h := handlerWithAuth(w.auth, webAllowedHostsWithIPv6(ip, v6Addrs)...)
+		w.handler.Store(&h)
+		w.stopV6Locked()
+		v6Srvs, boundV6 := startIPv6WebListenersForAddrs(v6Addrs, w.tlsCfg, w.dispatchHandler())
+		w.v6Srvs = v6Srvs
+		w.v6DesiredSig = wantV6Sig
+		w.v6BoundSig = strings.Join(boundV6, ",")
+		if w.v6BoundSig != wantV6Sig {
+			w.v6RetryAfter = time.Now().Add(15 * time.Second)
+		} else {
+			w.v6RetryAfter = time.Time{}
+		}
 		return
 	}
 	w.stopLocked()
@@ -256,10 +297,12 @@ func (w *webSupervisor) ensure(ctx context.Context) {
 	if w.auth == nil {
 		w.auth = &webAuth{credFile: webCredFile, tokFile: webdir + "/token"}
 	}
-	h := handlerWithAuth(w.auth, webAllowedHosts(ip)...)
+	h := handlerWithAuth(w.auth, webAllowedHostsWithIPv6(ip, v6Addrs)...)
+	w.handler.Store(&h)
+	dispatch := w.dispatchHandler()
 	srv := &http.Server{
 		Addr:           wantAddr,
-		Handler:        h,
+		Handler:        dispatch,
 		ReadTimeout:    8 * time.Second,
 		WriteTimeout:   100 * time.Second,
 		IdleTimeout:    20 * time.Second,
@@ -273,16 +316,33 @@ func (w *webSupervisor) ensure(ctx context.Context) {
 	}
 	w.srv = srv
 	w.addr = wantAddr
+	w.tlsCfg = tlsCfg
 	setDaemonWebAddr(wantAddr)
 	fmt.Fprintf(os.Stderr, "daemon web console listening on https://%s/ (and :80 -> :443)\n", wantAddr)
 
 	for _, aux := range []*http.Server{
 		startAuxWebServer(net.JoinHostPort(ip, "80"), nil, httpRedirectHandler(ip)),
-		startAuxWebServer(net.JoinHostPort(ip, "443"), tlsCfg, h),
+		startAuxWebServer(net.JoinHostPort(ip, "443"), tlsCfg, dispatch),
 	} {
 		if aux != nil {
 			w.auxSrvs = append(w.auxSrvs, aux)
 		}
+	}
+
+	if len(v6Addrs) > 0 {
+		v6Srvs, boundV6 := startIPv6WebListenersForAddrs(v6Addrs, tlsCfg, dispatch)
+		w.v6Srvs = v6Srvs
+		w.v6DesiredSig = wantV6Sig
+		w.v6BoundSig = strings.Join(boundV6, ",")
+		if w.v6BoundSig != wantV6Sig {
+			w.v6RetryAfter = time.Now().Add(15 * time.Second)
+		} else {
+			w.v6RetryAfter = time.Time{}
+		}
+	} else {
+		w.v6DesiredSig = ""
+		w.v6BoundSig = ""
+		w.v6RetryAfter = time.Time{}
 	}
 
 	go func(s *http.Server, l net.Listener, a string) {
@@ -294,20 +354,32 @@ func (w *webSupervisor) ensure(ctx context.Context) {
 		if w.srv == s {
 			w.srv = nil
 			w.addr = ""
+			w.tlsCfg = nil
 			setDaemonWebAddr("")
 		}
 		w.mu.Unlock()
 	}(srv, ln, wantAddr)
 
-	go func(s *http.Server, auxList []*http.Server) {
+	go func(s *http.Server) {
 		<-ctx.Done()
+		w.mu.Lock()
+		if w.srv == s {
+			w.stopLocked()
+		}
+		w.mu.Unlock()
+	}(srv)
+}
+
+func (w *webSupervisor) stopV6Locked() {
+	for _, s := range w.v6Srvs {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = s.Shutdown(shutCtx)
-		for _, aux := range auxList {
-			_ = aux.Shutdown(shutCtx)
-		}
 		cancel()
-	}(srv, append([]*http.Server(nil), w.auxSrvs...))
+	}
+	w.v6Srvs = nil
+	w.v6DesiredSig = ""
+	w.v6BoundSig = ""
+	w.v6RetryAfter = time.Time{}
 }
 
 func (w *webSupervisor) stopLocked() {
@@ -315,6 +387,7 @@ func (w *webSupervisor) stopLocked() {
 		s := w.srv
 		w.srv = nil
 		w.addr = ""
+		w.tlsCfg = nil
 		setDaemonWebAddr("")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = s.Shutdown(shutCtx)
@@ -326,6 +399,7 @@ func (w *webSupervisor) stopLocked() {
 		cancel()
 	}
 	w.auxSrvs = nil
+	w.stopV6Locked()
 }
 
 func (w *webSupervisor) shutdown() {
