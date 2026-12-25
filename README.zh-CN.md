@@ -135,8 +135,8 @@ cargo clippy --manifest-path tools/lrk-mitm/Cargo.toml --all-targets -- -D warni
   - Web 管理台 `:8443` 仅 LAN 侧 IPv6 监听（逐地址绑定，绝不绑 `[::]` 或暴露 WAN IPv6，支持前缀变动热重载与 LAN 作用域防火墙放行）
   - 按 MAC 聚合的客户端双栈（IPv4/IPv6）流量统计（`client_up6` / `client_down6` 动态集合、总量与分项拆分及流量页协议切换）
   - Tailscale IPv6 子网路由通告与 IPv6 Exit Node（严格限定 `fd7a:115c:a1e0::/48`，LAN IPv6 保持无 NAT66）
+  - `lrk-mitm` IPv6 客户端白名单与 DAE `sip(...)` 导出（支持 NDP GUA/ULA 设备识别、`::1/128` 保留与双栈 CIDR 规范化）
 - **已移至二期的规划项**：
-  - `lrk-mitm` IPv6 劫持与客户端白名单
   - 有状态 DHCPv6（IA_NA 服务器）/ IPv6 静态租约，以及上游无 PD 场景下的 NAT66 / NDP Proxy 评估
   - AI 辅助配置二期能力（在现有可安装 Agent Skill `skills/linux-router-kit-config` 基础上继续扩展引导流程）
 

@@ -418,8 +418,13 @@ export function MitmPage({
                                 {(dev.hostname || dev.ip).slice(0, 1).toUpperCase()}
                               </span>
                               <div>
-                                <div className="fw-medium">{dev.hostname || "未命名设备"}</div>
-                                <div className="text-secondary small font-mono-num">
+                                <div className="fw-medium d-flex align-items-center gap-1 flex-wrap">
+                                  <span>{dev.hostname || "未命名设备"}</span>
+                                  {dev.ip.includes(":") && (
+                                    <span className="badge bg-azure-lt">IPv6</span>
+                                  )}
+                                </div>
+                                <div className="text-secondary small font-mono-num text-break">
                                   {dev.ip} {dev.mac ? `· ${dev.mac}` : ""}
                                 </div>
                               </div>
@@ -427,7 +432,13 @@ export function MitmPage({
                           </td>
                           <td>
                             <span className="badge bg-secondary-lt">
-                              {dev.static ? "静态" : dev.source === "allowlist" ? "白名单" : "DHCP"}
+                              {dev.static
+                                ? "静态"
+                                : dev.source === "allowlist"
+                                  ? "白名单"
+                                  : dev.source === "ndp"
+                                    ? "NDP"
+                                    : "DHCP"}
                             </span>
                           </td>
                           <td>
@@ -780,10 +791,11 @@ export function MitmPage({
                       />
                     </div>
                     <div className="mb-3">
-                      <label className="form-label">授权设备 IP / CIDR（allowed_clients）</label>
+                      <label className="form-label">授权设备 IP / CIDR（allowed_clients，支持 IPv4 / IPv6）</label>
                       <textarea
                         className="form-control font-mono-num"
                         rows={3}
+                        placeholder={"127.0.0.1/32\n192.168.2.10/32\nfd00::10/128"}
                         value={clientsText}
                         onChange={(e) => setClientsText(e.target.value)}
                       />

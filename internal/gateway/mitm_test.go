@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -471,5 +472,61 @@ func TestMITMConfigAndModulesReadableUnderStrictUMask(t *testing.T) {
 		if st.Mode().Perm() != 0644 {
 			t.Fatalf("%s perm = %o, want 0644 even under umask 0027", f, st.Mode().Perm())
 		}
+	}
+}
+
+func TestMITMIPv6NDPDevicesAndTrustToggle(t *testing.T) {
+	p := tempMITMPaths(t)
+	cfg := defaultMITMConfig(p)
+	cfg.AllowedClients = []string{"127.0.0.1/32", "::1/128"}
+	if _, err := saveMITMConfig(p, cfg); err != nil {
+		t.Fatalf("saveMITMConfig failed: %v", err)
+	}
+
+	// Trust an IPv6 ULA device and confirm both loopback entries are preserved.
+	if err := toggleMITMDeviceTrust(p, "fd00::50", true); err != nil {
+		t.Fatalf("trust IPv6 device failed: %v", err)
+	}
+	cfg = loadMITMConfig(p)
+	if !slices.Contains(cfg.AllowedClients, "127.0.0.1/32") || !slices.Contains(cfg.AllowedClients, "::1/128") || !slices.Contains(cfg.AllowedClients, "fd00::50/128") {
+		t.Fatalf("unexpected allowed_clients after IPv6 trust: %+v", cfg.AllowedClients)
+	}
+
+	leases := []leaseEntry{{IP: "192.168.2.50", MAC: "aa:bb:cc:dd:ee:01", Hostname: "iPhone"}}
+	ndp := []neighEntry{
+		{IP: "fd00::50", MAC: "AA:BB:CC:DD:EE:01", State: "REACHABLE"},
+		{IP: "2001:db8::99", MAC: "aa:bb:cc:dd:ee:02", State: "STALE"},
+		{IP: "fe80::1", MAC: "aa:bb:cc:dd:ee:03", State: "REACHABLE"}, // link-local skipped
+	}
+	devs := buildMITMLANDevicesWithNDP(cfg, leases, nil, ndp)
+	var foundULA, foundGUA bool
+	for _, d := range devs {
+		if d.IP == "fe80::1" {
+			t.Fatal("link-local IPv6 address must not appear in MITM LAN devices")
+		}
+		if d.IP == "fd00::50" {
+			foundULA = true
+			if !d.Trusted || d.Source != "ndp" || d.Hostname != "iPhone" {
+				t.Fatalf("unexpected ULA NDP device: %+v", d)
+			}
+		}
+		if d.IP == "2001:db8::99" {
+			foundGUA = true
+			if d.Trusted || d.Source != "ndp" {
+				t.Fatalf("unexpected GUA NDP device: %+v", d)
+			}
+		}
+	}
+	if !foundULA || !foundGUA {
+		t.Fatalf("missing expected IPv6 NDP devices: ula=%v gua=%v devs=%+v", foundULA, foundGUA, devs)
+	}
+
+	// Untrust IPv6 device cleanly while preserving ::1/128.
+	if err := toggleMITMDeviceTrust(p, "fd00::50", false); err != nil {
+		t.Fatalf("untrust IPv6 device failed: %v", err)
+	}
+	cfg = loadMITMConfig(p)
+	if slices.Contains(cfg.AllowedClients, "fd00::50/128") || !slices.Contains(cfg.AllowedClients, "::1/128") {
+		t.Fatalf("unexpected allowed_clients after IPv6 untrust: %+v", cfg.AllowedClients)
 	}
 }

@@ -169,8 +169,8 @@ cargo clippy --manifest-path tools/lrk-mitm/Cargo.toml --all-targets -- -D warni
   - LAN-only IPv6 `:8443` listener support for the Web console (binds per-LAN-address only, never `[::]` or WAN IPv6, with hot-rebind and LAN-scoped `nftables` rules)
   - MAC-aggregated per-client dual-stack IPv4/IPv6 traffic accounting (`client_up6` / `client_down6` dynamic sets, combined totals + per-family breakdown, and stack toggle in Traffic UI)
   - Tailscale IPv6 subnet route advertisement & IPv6 Exit Node (strictly scoped to `fd7a:115c:a1e0::/48`, LAN IPv6 stays strictly non-NAT66)
+  - `lrk-mitm` IPv6 client allowlists & DAE `sip(...)` export (NDP GUA/ULA device discovery, `::1/128` preservation, IPv4/IPv6 CIDR normalization)
 - **Deferred to Phase 2**:
-  - `lrk-mitm` IPv6 interception & client allowlists
   - Stateful DHCPv6 (IA_NA server) / IPv6 static leases, and NAT66 / NDP Proxy evaluation (when upstream provides no PD)
   - AI-assisted configuration workflow phase 2 (expanding the installable `skills/linux-router-kit-config` Agent Skill and guided setup flow)
 

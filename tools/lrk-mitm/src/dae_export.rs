@@ -122,11 +122,24 @@ pub fn export_dae_rules(
     // Strip any excluded exact domains from exact list too.
     exact.retain(|d| !excluded.contains(d));
 
-    let sip_list: Vec<String> = allowed_clients
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !is_loopback_entry(s))
-        .collect();
+    let mut sip_list: Vec<String> = Vec::new();
+    for raw in allowed_clients {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_loopback_entry(trimmed) {
+            continue;
+        }
+        let normalized = if let Ok(net) = trimmed.parse::<IpNet>() {
+            let truncated = net.trunc();
+            truncated.to_string()
+        } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            ip.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        if !sip_list.contains(&normalized) {
+            sip_list.push(normalized);
+        }
+    }
     let has_lan_clients = !sip_list.is_empty();
     let sip_expr = sip_list.join(", ");
 
@@ -290,5 +303,41 @@ hostname = %APPEND% api.example.com, -pay.example.com, *.cdn.example.com
             ]
         );
         assert!(exp.render_snippet().contains("filter: name(mitm_local)"));
+    }
+
+    #[test]
+    fn exports_dual_stack_ipv6_clients_and_filters_loopback() {
+        let sg = r#"
+[MITM]
+hostname = %APPEND% api.example.com
+"#;
+        let rs = RuleSet::parse_str(sg, Path::new("."));
+        let exp = export_dae_rules(
+            &rs,
+            &[
+                "127.0.0.1/32".to_string(),
+                "::1/128".to_string(),
+                "::1".to_string(),
+                "192.168.2.10/32".to_string(),
+                "fd00::10/128".to_string(),
+                "2001:db8:1::1/64".to_string(),
+                "fd00::10/128".to_string(),
+            ],
+            &[],
+            "127.0.0.1:8888".parse().unwrap(),
+            ExportProto::Socks5,
+            false,
+        );
+        assert!(exp.has_lan_clients);
+        assert_eq!(
+            exp.allowed_clients,
+            vec!["192.168.2.10/32", "fd00::10/128", "2001:db8:1::/64"]
+        );
+        assert_eq!(
+            exp.routing_lines,
+            vec![
+                "sip(192.168.2.10/32, fd00::10/128, 2001:db8:1::/64) && domain(full: api.example.com) -> mitm_local",
+            ]
+        );
     }
 }

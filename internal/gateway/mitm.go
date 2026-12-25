@@ -756,8 +756,16 @@ func isMITMClientTrusted(allowed []string, addr netip.Addr) bool {
 }
 
 func buildMITMLANDevices(cfg mitmConfig, leases []leaseEntry, static []router.StaticLease) []mitmLANDevice {
+	return buildMITMLANDevicesWithNDP(cfg, leases, static, nil)
+}
+
+func buildMITMLANDevicesWithNDP(cfg mitmConfig, leases []leaseEntry, static []router.StaticLease, ndp []neighEntry) []mitmLANDevice {
 	byIP := map[string]*mitmLANDevice{}
+	macName := map[string]string{}
 	for _, l := range leases {
+		if l.MAC != "" && l.Hostname != "" {
+			macName[strings.ToLower(strings.TrimSpace(l.MAC))] = l.Hostname
+		}
 		addr, err := netip.ParseAddr(strings.TrimSpace(l.IP))
 		if err != nil || addr.IsLoopback() {
 			continue
@@ -774,6 +782,9 @@ func buildMITMLANDevices(cfg mitmConfig, leases []leaseEntry, static []router.St
 		}
 	}
 	for _, s := range static {
+		if s.MAC != "" && s.Name != "" {
+			macName[strings.ToLower(strings.TrimSpace(s.MAC))] = s.Name
+		}
 		addr, err := netip.ParseAddr(strings.TrimSpace(s.IP))
 		if err != nil || addr.IsLoopback() {
 			continue
@@ -794,6 +805,26 @@ func buildMITMLANDevices(cfg mitmConfig, leases []leaseEntry, static []router.St
 			Static:   true,
 			Trusted:  isMITMClientTrusted(cfg.AllowedClients, addr),
 			Source:   "static",
+		}
+	}
+	// Surface global and ULA IPv6 NDP neighbors (skipping link-local/loopback/multicast).
+	for _, n := range ndp {
+		addr, err := netip.ParseAddr(strings.TrimSpace(n.IP))
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+			continue
+		}
+		ip := addr.String()
+		if _, exists := byIP[ip]; exists {
+			continue
+		}
+		mac := strings.ToLower(strings.TrimSpace(n.MAC))
+		byIP[ip] = &mitmLANDevice{
+			IP:       ip,
+			CIDR:     netip.PrefixFrom(addr, addr.BitLen()).String(),
+			MAC:      mac,
+			Hostname: macName[mac],
+			Trusted:  isMITMClientTrusted(cfg.AllowedClients, addr),
+			Source:   "ndp",
 		}
 	}
 	for _, raw := range cfg.AllowedClients {
@@ -850,11 +881,23 @@ func buildMITMLANDevices(cfg mitmConfig, leases []leaseEntry, static []router.St
 
 func collectMITMLANDevices(cfg mitmConfig) []mitmLANDevice {
 	var static []router.StaticLease
-	if p, _, err := webPlan(); err == nil {
-		static = p.Config.LAN.StaticLeases
+	var p Plan
+	hasPlan := false
+	if cur, _, err := webPlan(); err == nil {
+		p = cur
+		static = cur.Config.LAN.StaticLeases
+		hasPlan = true
 	}
 	leases := parseLeases(textFile(leaseFile), static)
-	return buildMITMLANDevices(cfg, leases, static)
+	var ndp []neighEntry
+	if hasPlan && p.lan() != "" {
+		if tel, ok := readLiveTelemetry(p); ok {
+			ndp = ipv6NeighEntriesFromNetstate(tel.Snapshot.Neighbors, p.lan())
+		} else if out, err := run("", "ip", "-6", "-j", "neigh", "show", "dev", p.lan()); err == nil {
+			ndp = parseIP6Neigh(out)
+		}
+	}
+	return buildMITMLANDevicesWithNDP(cfg, leases, static, ndp)
 }
 
 func toggleMITMDeviceTrust(p mitmPaths, ipStr string, trust bool) error {
@@ -878,8 +921,12 @@ func toggleMITMDeviceTrust(p mitmPaths, ipStr string, trust bool) error {
 		}
 		if pfx, err := netip.ParsePrefix(item); err == nil {
 			norm := pfx.Masked().String()
-			if norm == "127.0.0.1/32" {
-				hasLoopback = true
+			if norm == "127.0.0.1/32" || norm == "::1/128" {
+				if norm == "127.0.0.1/32" {
+					hasLoopback = true
+				}
+				next = append(next, norm)
+				continue
 			}
 			if !trust && norm == targetCIDR {
 				continue
@@ -892,8 +939,12 @@ func toggleMITMDeviceTrust(p mitmPaths, ipStr string, trust bool) error {
 		}
 		if a, err := netip.ParseAddr(item); err == nil {
 			norm := netip.PrefixFrom(a, a.BitLen()).String()
-			if norm == "127.0.0.1/32" {
-				hasLoopback = true
+			if norm == "127.0.0.1/32" || norm == "::1/128" {
+				if norm == "127.0.0.1/32" {
+					hasLoopback = true
+				}
+				next = append(next, norm)
+				continue
 			}
 			if !trust && norm == targetCIDR {
 				continue
