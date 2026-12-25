@@ -110,30 +110,48 @@ func formatConsumerBlockError(unit, self string, others []string) error {
 	return fmt.Errorf("cannot stop %s requested by %s: still required by %s", unit, self, strings.Join(others, ", "))
 }
 
-// xrayConsumers reports explicit persisted demand when the registry exists, and
+// unitConsumers reports explicit persisted demand when the registry exists, and
 // preserves "unknown" on legacy hosts without consumer tracking.
-func xrayConsumers() []ServiceConsumer {
+func unitConsumers(unit string, known []string, extra []ServiceConsumer) []ServiceConsumer {
 	componentConsumersMu.Lock()
 	reg, exists, err := loadComponentConsumers()
 	componentConsumersMu.Unlock()
 	if err != nil || !exists {
-		return []ServiceConsumer{{"components xray", "unknown"}, {"addons", "unknown"}, {"node-dns", "dependency"}}
+		out := make([]ServiceConsumer, 0, len(known)+len(extra))
+		for _, name := range known {
+			out = append(out, ServiceConsumer{name, "unknown"})
+		}
+		return append(out, extra...)
 	}
 	activeSet := map[string]bool{}
-	for _, c := range reg[xrayService] {
+	for _, c := range reg[unit] {
 		activeSet[c] = true
 	}
-	stateFor := func(name string) string {
+	out := make([]ServiceConsumer, 0, len(known)+len(extra))
+	for _, name := range known {
+		state := "none"
 		if activeSet[name] {
-			return "requested"
+			state = "requested"
 		}
-		return "none"
+		out = append(out, ServiceConsumer{name, state})
 	}
-	return []ServiceConsumer{
-		{"components xray", stateFor("components")},
-		{"addons", stateFor("addons")},
-		{"node-dns", "dependency"},
+	return append(out, extra...)
+}
+
+func xrayConsumers() []ServiceConsumer {
+	return unitConsumers(xrayService, []string{"components", "addons"}, []ServiceConsumer{{"node-dns", "dependency"}})
+}
+
+func mitmConsumers() []ServiceConsumer {
+	return unitConsumers(mitmService, []string{"components"}, nil)
+}
+
+func tailscaleConsumers(configured bool) []ServiceConsumer {
+	var extra []ServiceConsumer
+	if configured {
+		extra = append(extra, ServiceConsumer{"tailscale-firewall", "configured"})
 	}
+	return unitConsumers(tailscaleUnit, []string{"external-integration"}, extra)
 }
 
 // rejectIfPendingTxn prevents component mutations from racing with an

@@ -1,18 +1,123 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
-const servicesUsage = "usage: router-kit services [status|list] [--json] | logs <unit>"
+const servicesUsage = "usage: router-kit services [status|list|audit] [--json] | logs <unit>"
 
-var servicesRun = runWithOutput
+var (
+	servicesRun       = runWithOutput
+	servicesAuditEtc  = systemdEtcDir
+	servicesAuditLib  = systemdLibDir
+	healthDialTimeout = func(network, addr string, d time.Duration) error {
+		c, err := net.DialTimeout(network, addr, d)
+		if err == nil {
+			_ = c.Close()
+		}
+		return err
+	}
+	daemonHealthMu      sync.RWMutex
+	daemonHealthCache   = map[string]HealthDiagnosis{}
+	daemonHealthBackoff = map[string]healthBackoffState{}
+)
+
+type healthBackoffState struct {
+	failures      int
+	nextAttemptAt time.Time
+}
+
+func lookupDaemonHealth(unit string) (HealthDiagnosis, bool) {
+	daemonHealthMu.RLock()
+	h, ok := daemonHealthCache[unit]
+	daemonHealthMu.RUnlock()
+	return h, ok
+}
+
+func recordDaemonHealth(unit string, diag HealthDiagnosis, now time.Time) time.Duration {
+	daemonHealthMu.Lock()
+	defer daemonHealthMu.Unlock()
+	daemonHealthCache[unit] = diag
+	if diag.ShouldRestart {
+		st := daemonHealthBackoff[unit]
+		wait := retryBackoff(st.failures)
+		st.failures++
+		st.nextAttemptAt = now.Add(wait)
+		daemonHealthBackoff[unit] = st
+		return wait
+	}
+	delete(daemonHealthBackoff, unit)
+	return 0
+}
+
+// runHealthProbePass performs lightweight, lock-free functional checks against
+// loopback listeners of active managed services and classifies local vs upstream
+// faults with bounded backoff. It never acquires nettxn locks or restarts healthy
+// services on upstream outages.
+func runHealthProbePass(inv serviceInventory, now time.Time) {
+	byUnit := map[string]ServiceStatus{}
+	for _, st := range inv.Services {
+		byUnit[st.Unit] = st
+	}
+	probes := []struct {
+		unit     string
+		addr     string
+		network  string
+		hasProbe bool
+	}{
+		{unit: daeService, addr: "127.0.0.1:15353", network: "tcp4", hasProbe: true},
+		{unit: homeDNSService, addr: "127.0.0.1:5354", network: "tcp4", hasProbe: true},
+		{unit: nodeDNSService, addr: "127.0.0.1:5355", network: "tcp4", hasProbe: true},
+		{unit: xrayService, addr: "127.0.0.1:10808", network: "tcp4", hasProbe: true},
+		{unit: mitmService, addr: "127.0.0.1:8888", network: "tcp4", hasProbe: true},
+	}
+	for _, pr := range probes {
+		st, ok := byUnit[pr.unit]
+		if !ok || st.ObservedState == "not-installed" || st.ObservedState == "unknown" {
+			continue
+		}
+		if st.ObservedState == "inactive" && st.DesiredState != "enabled" {
+			continue
+		}
+		procActive := st.ObservedState == "active"
+		localOK := false
+		if procActive && pr.hasProbe {
+			localOK = healthDialTimeout(pr.network, pr.addr, 500*time.Millisecond) == nil
+		}
+		diag := classifyComponentHealth(procActive, pr.hasProbe, localOK, false, false, false)
+		recordDaemonHealth(pr.unit, diag, now)
+	}
+}
+
+func startDaemonHealthProbe(ctx context.Context) {
+	go func() {
+		// Delay initial pass slightly so boot reconcile finishes first.
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				p, owned, err := live()
+				if err == nil {
+					inv := newServiceProbe(servicesRun).inventory(p, owned, timersDropInDir)
+					runHealthProbePass(inv, time.Now())
+				}
+				timer.Reset(30 * time.Second)
+			}
+		}
+	}()
+}
 
 func serviceImpact(unit string) string {
 	switch unit {
@@ -162,6 +267,41 @@ func servicesCommand(args []string, out io.Writer) error {
 		}
 		if inv.TimersErr != nil {
 			fmt.Fprintf(out, "warning: timer discovery: %v\n", inv.TimersErr)
+		}
+		return nil
+	case "audit":
+		asJSON := false
+		for _, a := range rest {
+			if a == "--json" || a == "-json" {
+				asJSON = true
+			} else {
+				return errors.New(servicesUsage)
+			}
+		}
+		reports := auditSystemdOverrides(servicesAuditEtc, servicesAuditLib)
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(map[string]any{"overrides": reports})
+		}
+		if len(reports) == 0 {
+			fmt.Fprintln(out, "No linux-router-kit systemd unit files found.")
+			return nil
+		}
+		for _, r := range reports {
+			state := "packaged-only"
+			if r.Masked {
+				state = "masked"
+			} else if r.ShadowsLib {
+				state = "shadows-lib"
+			} else if r.EtcPath != "" {
+				state = "etc-only"
+			}
+			line := fmt.Sprintf("%-40s state=%-13s drop_ins=%d", r.Unit, state, len(r.DropIns))
+			if r.ActionHint != "" {
+				line += " hint=" + r.ActionHint
+			}
+			fmt.Fprintln(out, line)
 		}
 		return nil
 	case "logs":

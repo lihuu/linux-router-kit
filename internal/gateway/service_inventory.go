@@ -33,6 +33,7 @@ type ServiceStatus struct {
 	Impact        string            `json:"impact,omitempty"`
 	DegradedMode  string            `json:"degraded_mode,omitempty"`
 	Reason        string            `json:"reason,omitempty"`
+	Health        *HealthDiagnosis  `json:"health,omitempty"`
 	FragmentPath  string            `json:"fragment_path,omitempty"`
 	DropInPaths   string            `json:"drop_in_paths,omitempty"`
 }
@@ -201,12 +202,14 @@ func (s *serviceProbe) inventory(p Plan, configured bool, timerDir string) servi
 			st.planIntent(configured, p.Config.Tailscale != nil && p.Config.Tailscale.Enabled)
 			if st.DesiredState == "enabled" {
 				st.Ownership = "external-integration"
-				st.Consumers = []ServiceConsumer{{"tailscale-firewall", "configured"}}
 			}
+			st.Consumers = tailscaleConsumers(st.DesiredState == "enabled")
 		case xrayService:
 			// Use persisted consumer records when present; otherwise keep demand
 			// uncertain because legacy commands wrote the same systemd state.
 			st.Consumers = xrayConsumers()
+		case mitmService:
+			st.Consumers = mitmConsumers()
 		case nodeDNSService, homeDNSService:
 			st.Kind = "addon"
 			st.Consumers = []ServiceConsumer{{"addons", "unknown"}}
@@ -238,6 +241,12 @@ func (s *serviceProbe) inventory(p Plan, configured bool, timerDir string) servi
 		if st.ObservedState != "not-installed" && st.ObservedState != "unknown" {
 			st.Ownership = "unmanaged"
 			inv.Services = append(inv.Services, st)
+		}
+	}
+	for i := range inv.Services {
+		if h, ok := lookupDaemonHealth(inv.Services[i].Unit); ok {
+			copyH := h
+			inv.Services[i].Health = &copyH
 		}
 	}
 	return inv

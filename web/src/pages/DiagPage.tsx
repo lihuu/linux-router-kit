@@ -12,7 +12,7 @@ import {
 } from "@tabler/icons-react";
 import { api } from "../api/client";
 import { copyText } from "../lib/format";
-import type { IPv6NeighborEntry } from "../types";
+import type { IPv6NeighborEntry, ServiceStatus } from "../types";
 
 type ActiveTool =
   | "ping"
@@ -32,12 +32,16 @@ export function DiagPage({
   routes6Live,
   ipv6Neighbors = [],
   ipv6Enabled = false,
+  services = [],
+  serviceInventoryWarning,
   onNotice,
 }: {
   links?: string;
   routes6Live?: string;
   ipv6Neighbors?: IPv6NeighborEntry[];
   ipv6Enabled?: boolean;
+  services?: ServiceStatus[];
+  serviceInventoryWarning?: string;
   onNotice: (msg: string) => void;
 }) {
   const [host, setHost] = useState("");
@@ -94,6 +98,43 @@ export function DiagPage({
       setOutput(msg);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const runServiceLogs = async (unit: string) => {
+    setActiveTool("logs");
+    setBusy(true);
+    setOutput(`正在读取 ${unit} 脱敏日志，请稍候…`);
+    onNotice("");
+    try {
+      const res = await api<{ logs?: string }>("service_logs", { service_unit: unit });
+      setOutput(res?.logs?.trim() ? res.logs : `暂无 ${unit} 服务日志`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotice(msg);
+      setOutput(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const serviceBadge = (state?: string) => {
+    switch (state) {
+      case "active":
+      case "healthy":
+      case "enabled":
+        return "bg-green-lt";
+      case "failed":
+      case "local-fault":
+      case "process-down":
+        return "bg-red-lt";
+      case "waiting-dependency":
+      case "restricted":
+      case "degraded-ordinary-only":
+      case "upstream-down":
+        return "bg-yellow-lt";
+      default:
+        return "bg-secondary-lt";
     }
   };
 
@@ -328,6 +369,95 @@ export function DiagPage({
               <pre className="lrk-pre" style={{ maxHeight: 480 }}>
                 {output}
               </pre>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="col-12">
+        <div className="card">
+          <div className="card-header d-flex align-items-center justify-content-between flex-wrap gap-2">
+            <h3 className="card-title m-0">服务清单与依赖（只读）</h3>
+            <span className="badge bg-secondary-lt">{services.length} 个实例</span>
+          </div>
+          {serviceInventoryWarning && (
+            <div className="card-body py-2 border-bottom">
+              <div className="alert alert-warning mb-0 py-2 small">{serviceInventoryWarning}</div>
+            </div>
+          )}
+          {!services.length ? (
+            <div className="card-body">
+              <div className="text-secondary small">暂无服务清单数据</div>
+            </div>
+          ) : (
+            <div className="table-responsive">
+              <table className="table table-vcenter card-table table-hover">
+                <thead>
+                  <tr>
+                    <th>单元</th>
+                    <th>归属</th>
+                    <th>期望 / 运行 / 功能</th>
+                    <th>依赖与使用者</th>
+                    <th>影响范围</th>
+                    <th className="w-1">日志</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {services.map((s) => (
+                    <tr key={s.unit}>
+                      <td>
+                        <div className="font-mono-num small fw-medium">{s.unit}</div>
+                        <div className="text-secondary small">{s.kind} · {s.source}</div>
+                      </td>
+                      <td>
+                        <span className={`badge ${s.ownership === "unmanaged" ? "bg-yellow-lt" : "bg-secondary-lt"}`}>
+                          {s.ownership}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="d-flex flex-wrap gap-1">
+                          <span className={`badge ${serviceBadge(s.desired_state)}`}>{s.desired_state}</span>
+                          <span className={`badge ${serviceBadge(s.observed_state)}`}>{s.observed_state}</span>
+                          <span className={`badge ${serviceBadge(s.health?.state || s.function_state)}`}>
+                            {s.health?.state || s.function_state}
+                          </span>
+                          {s.degraded_mode && s.degraded_mode !== "healthy" && s.degraded_mode !== "none" && (
+                            <span className={`badge ${serviceBadge(s.degraded_mode)}`}>{s.degraded_mode}</span>
+                          )}
+                        </div>
+                        {s.last_result && s.last_result !== "success" && (
+                          <div className="text-danger small font-mono-num mt-1">
+                            result={s.last_result}{s.last_exit_code ? ` (${s.last_exit_code})` : ""}
+                          </div>
+                        )}
+                      </td>
+                      <td className="small text-secondary">
+                        {s.dependencies && s.dependencies.length > 0 && (
+                          <div>依赖: {s.dependencies.join(", ")}</div>
+                        )}
+                        {s.consumers && s.consumers.length > 0 && (
+                          <div>使用: {s.consumers.map((c) => `${c.name}(${c.state})`).join(", ")}</div>
+                        )}
+                        {!s.dependencies?.length && !s.consumers?.length && "—"}
+                      </td>
+                      <td className="small text-secondary">
+                        <div>{s.impact || "—"}</div>
+                        {s.reason && <div className="text-warning">{s.reason}</div>}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-outline-secondary"
+                          disabled={busy}
+                          onClick={() => runServiceLogs(s.unit)}
+                        >
+                          日志
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </div>

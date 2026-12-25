@@ -142,6 +142,42 @@ export interface UnitStatus {
   active: boolean;
 }
 
+export interface ServiceConsumer {
+  name: string;
+  state: string;
+}
+
+export interface ServiceHealthDiagnosis {
+  state: string;
+  cause: string;
+  should_restart: boolean;
+  detail?: string;
+}
+
+export interface ServiceStatus {
+  unit: string;
+  kind: string;
+  source: string;
+  ownership: string;
+  consumers?: ServiceConsumer[];
+  dependencies?: string[];
+  desired_state: string;
+  desired_source?: string;
+  observed_state: string;
+  function_state: string;
+  load_state?: string;
+  unit_file_state?: string;
+  active_state?: string;
+  last_result?: string;
+  last_exit_code?: string;
+  impact?: string;
+  degraded_mode?: string;
+  reason?: string;
+  health?: ServiceHealthDiagnosis;
+  fragment_path?: string;
+  drop_in_paths?: string;
+}
+
 export interface LeaseEntry {
   expiry: number;
   mac: string;
@@ -268,6 +304,8 @@ export interface StatusPayload {
   error: string;
   system: SystemInfo;
   addons: UnitStatus[];
+  services?: ServiceStatus[];
+  service_inventory_warning?: string;
   tailscale: TailscaleStatus;
   pppoe: PPPoEStatus;
   ssh_audit: SSHAudit;

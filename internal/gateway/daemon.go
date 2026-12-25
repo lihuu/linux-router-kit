@@ -355,9 +355,10 @@ func runDaemon() error {
 		setDaemonWebAddr("")
 	}()
 
-	// 1. Start background Netlink telemetry sampler.
+	// 1. Start background Netlink telemetry sampler and read-only service health probe.
 	startWebSampler(ctx)
 	defer setWebSampler(nil)
+	startDaemonHealthProbe(ctx)
 
 	// 2. Prepare embedded Web UI supervisor (lockdown can shut it down cleanly without self-deadlock).
 	webSup := &webSupervisor{}

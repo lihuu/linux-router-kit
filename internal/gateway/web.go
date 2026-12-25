@@ -32,6 +32,7 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -567,6 +568,7 @@ type request struct {
 	MITMURL           string           `json:"mitm_url"`
 	MITMFlowID        uint64           `json:"mitm_flow_id"`
 	MITMCapture       bool             `json:"mitm_capture"`
+	ServiceUnit       string           `json:"service_unit"`
 }
 
 type portInfo struct {
@@ -1654,6 +1656,21 @@ func api(q request) (any, error) {
 		return run("", "journalctl", "--no-pager", "-o", "cat", "-n", "35", "-u", "linux-router-kit-guard", "-u", "linux-router-kit", "-u", "linux-router-kit-lease", "-u", "linux-router-kit-online")
 	case "dhcp6c_logs":
 		return map[string]any{"logs": webReadLogs(dhcp6cService, 120)}, nil
+	case "service_logs":
+		p, _, e := webPlan()
+		if e != nil {
+			return nil, e
+		}
+		unit := strings.TrimSpace(q.ServiceUnit)
+		inv := newServiceProbe(runWithOutput).inventory(p, true, timersDropInDir)
+		if !slices.ContainsFunc(inv.Services, func(st ServiceStatus) bool { return st.Unit == unit }) {
+			return nil, fmt.Errorf("unit %q is not in the router-kit service inventory", unit)
+		}
+		raw, err := runWithOutput("", "journalctl", "--no-pager", "-o", "short-iso", "-n", "60", "-u", unit)
+		if err != nil && raw == "" {
+			return map[string]any{"unit": unit, "logs": err.Error()}, nil
+		}
+		return map[string]any{"unit": unit, "logs": redactSecrets(raw)}, nil
 	case "rules":
 		return run("", "nft", "list", "table", "inet", "lrk")
 	case "capture":

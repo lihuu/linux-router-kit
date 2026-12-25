@@ -681,6 +681,8 @@ export default function App() {
           routes6Live={status.routes6_live}
           ipv6Neighbors={status.ipv6_neighbors || []}
           ipv6Enabled={Boolean(status.plan.Config.ipv6?.enabled)}
+          services={status.services || []}
+          serviceInventoryWarning={status.service_inventory_warning}
           onNotice={setNotice}
         />
       )}

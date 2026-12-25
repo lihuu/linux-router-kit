@@ -167,6 +167,9 @@ func enableComponent(name string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if _, err := setComponentConsumer(tailscaleUnit, "external-integration", true); err != nil {
+			return err
+		}
 		fmt.Fprintf(out, "tailscale enabled (active=%t, backend=%s)\n", st.UnitActive, st.BackendState)
 		return nil
 	case "dae":
@@ -198,6 +201,9 @@ func enableComponent(name string, out io.Writer) error {
 		return nil
 	case "lrk-mitm":
 		if _, err := handleMITMOp(request{MITMAction: "enable"}); err != nil {
+			return err
+		}
+		if _, err := setComponentConsumer(mitmService, "components", true); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "lrk-mitm enabled, started, and synced with DAE.")
@@ -232,6 +238,9 @@ func disableComponent(name string, out io.Writer) error {
 	case "tailscale":
 		_, err := setTailscaleComponentState(false)
 		if err == nil {
+			_, err = setComponentConsumer(tailscaleUnit, "external-integration", false)
+		}
+		if err == nil {
 			fmt.Fprintln(out, "tailscale disabled.")
 		}
 		return err
@@ -245,6 +254,9 @@ func disableComponent(name string, out io.Writer) error {
 		return nil
 	case "lrk-mitm":
 		if _, err := handleMITMOp(request{MITMAction: "disable"}); err != nil {
+			return err
+		}
+		if _, err := setComponentConsumer(mitmService, "components", false); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "lrk-mitm disabled and unsynced from DAE.")

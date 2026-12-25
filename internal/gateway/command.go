@@ -39,7 +39,8 @@ func Run(args []string, out io.Writer) error {
 	if os.Getenv("DAE_LOCATION_ASSET") == "" {
 		os.Setenv("DAE_LOCATION_ASSET", resolveDAEAssetDir())
 	}
-	if args[0] != "status" && args[0] != "services" {
+	readOnlyTimers := args[0] == "timers" && (len(args) == 1 || args[1] == "status" || args[1] == "list" || strings.HasPrefix(args[1], "-"))
+	if args[0] != "status" && args[0] != "services" && !readOnlyTimers {
 		if err := os.MkdirAll(state, 0700); err != nil {
 			return err
 		}
