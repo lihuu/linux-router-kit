@@ -98,7 +98,7 @@ export function OverviewPage({
     ...topClients.map((c) => c.rx_bytes + c.tx_bytes),
   );
 
-  const daeMode = status.plan.custom_dae ? "生产配置" : status.plan.Proxy ? "内建策略" : "未启用";
+  const daeMode = status.plan.custom_dae || status.plan.Proxy ? "已启用" : "未启用";
 
   return (
     <div className="row row-deck row-cards g-3">
