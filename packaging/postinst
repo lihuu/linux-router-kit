@@ -31,14 +31,24 @@ if [ "$1" = configure ]; then
   if [ -e /etc/netplan/90-linux-router-kit.yaml ]; then
    # Keep on-demand units (dns, pppoe, dhcp6c) and optional components/timers
    # under explicit coordinator intent rather than auto-enabling them here.
-   systemctl enable linux-router-kit-guard.service linux-router-kit.service >/dev/null 2>&1 || true
-   if [ -f /usr/lib/systemd/system/linux-router-kit-core.target ]; then
-    systemctl enable linux-router-kit-core.target >/dev/null 2>&1 || true
+   if ! systemctl enable linux-router-kit-guard.service linux-router-kit.service >/dev/null 2>&1; then
+    echo "WARNING: failed to enable linux-router-kit-guard.service or linux-router-kit.service" >&2
    fi
-   systemctl restart linux-router-kit.service >/dev/null 2>&1 || true
+   if [ -f /usr/lib/systemd/system/linux-router-kit-core.target ]; then
+    if ! systemctl enable linux-router-kit-core.target >/dev/null 2>&1; then
+     echo "WARNING: failed to enable linux-router-kit-core.target" >&2
+    fi
+   fi
+   if ! systemctl restart linux-router-kit.service; then
+    echo "ERROR: failed to restart linux-router-kit.service" >&2
+    exit 1
+   fi
   elif systemctl is-active --quiet linux-router-kit.service; then
    # Restart an already-running daemon on upgrade so it matches the new CLI/config schema.
-   systemctl restart linux-router-kit.service >/dev/null 2>&1 || true
+   if ! systemctl restart linux-router-kit.service; then
+    echo "ERROR: failed to restart linux-router-kit.service" >&2
+    exit 1
+   fi
   fi
  fi
 fi

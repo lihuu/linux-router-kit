@@ -14,7 +14,7 @@ case "$1" in
     for t in dae-sub dae-geo dae-rules; do
       if [ -f "/usr/lib/systemd/system/linux-router-kit-$t.timer" ]; then systemctl disable --now "linux-router-kit-$t.timer" >/dev/null 2>&1 || true; fi
     done
-    for core in linux-router-kit.service linux-router-kit-guard.service linux-router-kit-web.service linux-router-kit-lease.path linux-router-kit-lease.timer linux-router-kit-online.service; do
+    for core in linux-router-kit.service linux-router-kit-guard.service linux-router-kit-core.target linux-router-kit-components.target linux-router-kit-web.service linux-router-kit-lease.path linux-router-kit-lease.timer linux-router-kit-online.service; do
       systemctl disable --now "$core" >/dev/null 2>&1 || true
     done
   fi

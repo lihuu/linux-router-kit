@@ -162,6 +162,7 @@ func TestTailscaleComponentSubprocessHelper(t *testing.T) {
 	}
 	store = nettxn.Store{Netplan: netplanDir, State: stateDir}
 	componentConsumersFile = filepath.Join(dir, "component-consumers.json")
+	componentOwnershipFile = filepath.Join(dir, "component-ownership.json")
 	cloud = filepath.Join(dir, "cloud.cfg")
 	checkRootDir = rootDir
 
@@ -316,6 +317,14 @@ func TestTailscaleComponentSubprocessHelper(t *testing.T) {
 	case "disable":
 		actErr = disableComponent("tailscale", io.Discard)
 	case "remove":
+		if err := recordComponentOwnership("tailscale", componentOwnershipEntry{
+			Ownership:   "router-kit",
+			InstalledAt: time.Now().UTC().Format(time.RFC3339),
+			Source:      "apt:pkgs.tailscale.com",
+			Package:     "tailscale",
+		}); err != nil {
+			t.Fatalf("seed tailscale ownership: %v", err)
+		}
 		actErr = removeComponent("tailscale", false, io.Discard)
 	default:
 		t.Fatalf("unknown helper action %q", action)
@@ -360,6 +369,13 @@ func TestTailscaleComponentSubprocessHelper(t *testing.T) {
 		}
 		if action == "remove" && (!aptCalled || removeCalled) {
 			t.Fatalf("remove side effects unexpected: apt=%t remove=%t", aptCalled, removeCalled)
+		}
+		if action == "remove" {
+			if m, _, err := loadComponentOwnershipLocked(); err != nil {
+				t.Fatalf("load ownership manifest after remove: %v", err)
+			} else if _, exists := m["tailscale"]; exists {
+				t.Fatalf("expected tailscale ownership cleared after remove, got %+v", m)
+			}
 		}
 	}
 	if err := store.Inspect(func(files nettxn.Snapshot, pending bool) error {

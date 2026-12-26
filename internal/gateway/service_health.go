@@ -2,11 +2,13 @@ package gateway
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,7 +37,10 @@ var (
 		}
 		return err
 	}
-	healthMITMListen    = func() string { return loadMITMConfig(defaultMITMPaths()).Listen }
+	healthProbeDNS        = probeDNSUDP
+	healthProbeSOCKS5     = probeSOCKS5Greeting
+	healthBaseDNSEndpoint = defaultBaseDNSEndpoint
+	healthMITMListen      = func() string { return loadMITMConfig(defaultMITMPaths()).Listen }
 	daemonHealthMu      sync.RWMutex
 	daemonHealthCache   = map[string]HealthDiagnosis{}
 	daemonHealthBackoff = map[string]healthBackoffState{}
@@ -251,8 +256,94 @@ func canAttemptRecovery(unit string, now time.Time) bool {
 	return !ok || !now.Before(st.nextAttemptAt)
 }
 
+// probeDNSUDP sends a minimal RFC 1035 A query for localhost. and verifies a
+// matching TXID with the QR response bit set.
+func probeDNSUDP(addr string, timeout time.Duration) error {
+	conn, err := net.DialTimeout("udp", addr, timeout)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	var txID [2]byte
+	if _, err := rand.Read(txID[:]); err != nil {
+		return err
+	}
+	query := []byte{
+		txID[0], txID[1], // ID
+		0x01, 0x00, // Flags: RD=1
+		0x00, 0x01, // QDCOUNT=1
+		0x00, 0x00, // ANCOUNT=0
+		0x00, 0x00, // NSCOUNT=0
+		0x00, 0x00, // ARCOUNT=0
+		9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x00,
+		0x00, 0x01, // QTYPE=A
+		0x00, 0x01, // QCLASS=IN
+	}
+	if _, err := conn.Write(query); err != nil {
+		return err
+	}
+	var reply [512]byte
+	n, err := conn.Read(reply[:])
+	if err != nil {
+		return err
+	}
+	if n < 12 {
+		return fmt.Errorf("short DNS reply (%d bytes)", n)
+	}
+	if reply[0] != txID[0] || reply[1] != txID[1] {
+		return errors.New("DNS reply TXID mismatch")
+	}
+	if reply[2]&0x80 == 0 {
+		return errors.New("DNS reply missing QR response bit")
+	}
+	return nil
+}
+
+// probeSOCKS5Greeting verifies a SOCKS5 listener responds with version 0x05
+// to a minimal no-auth greeting.
+func probeSOCKS5Greeting(addr string, timeout time.Duration) error {
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		return err
+	}
+	var reply [2]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil {
+		return err
+	}
+	if reply[0] != 0x05 {
+		return fmt.Errorf("unexpected SOCKS5 reply version 0x%02x", reply[0])
+	}
+	return nil
+}
+
+// defaultBaseDNSEndpoint returns the LAN IP:53 endpoint for dnsmasq.
+// Because dnsmasq sets except-interface=lo, 127.0.0.1:53 must never be probed.
+func defaultBaseDNSEndpoint() string {
+	p, owned, err := sysLive()
+	if err != nil || !owned {
+		return ""
+	}
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(p.Config.LAN.AddressCIDR))
+	if err != nil || !prefix.Addr().IsValid() {
+		return ""
+	}
+	return net.JoinHostPort(prefix.Addr().String(), "53")
+}
+
 func configuredHealthEndpoint(unit string) string {
 	switch unit {
+	case dnsService:
+		return healthBaseDNSEndpoint()
 	case daeService:
 		return "127.0.0.1:15353"
 	case homeDNSService:
@@ -271,15 +362,30 @@ func configuredHealthEndpoint(unit string) string {
 	}
 }
 
-// runHealthProbePass performs lightweight, lock-free functional checks against
-// loopback listeners of active managed services and publishes timestamped samples
+func probeComponentEndpoint(unit, endpoint string) (bool, bool) {
+	if endpoint == "" {
+		return false, false
+	}
+	const timeout = 500 * time.Millisecond
+	switch unit {
+	case dnsService, homeDNSService, nodeDNSService, daeService:
+		return true, healthProbeDNS(endpoint, timeout) == nil
+	case xrayService, mitmService:
+		return true, healthProbeSOCKS5(endpoint, timeout) == nil
+	default:
+		return false, false
+	}
+}
+
+// runHealthProbePass performs lightweight, lock-free protocol-level functional
+// checks against active managed services and publishes timestamped samples
 // shared by both CLI and Web. Stale/disabled/removed entries are invalidated.
 func runHealthProbePass(inv serviceInventory, now time.Time) {
 	byUnit := map[string]ServiceStatus{}
 	for _, st := range inv.Services {
 		byUnit[st.Unit] = st
 	}
-	units := []string{daeService, homeDNSService, nodeDNSService, xrayService, mitmService}
+	units := []string{dnsService, daeService, homeDNSService, nodeDNSService, xrayService, mitmService}
 	activeUnits := map[string]bool{}
 	for _, unit := range units {
 		st, ok := byUnit[unit]
@@ -292,11 +398,12 @@ func runHealthProbePass(inv serviceInventory, now time.Time) {
 		activeUnits[unit] = true
 		endpoint := configuredHealthEndpoint(unit)
 		procActive := st.ObservedState == "active"
+		localKnown := endpoint != ""
 		localOK := false
-		if procActive && endpoint != "" {
-			localOK = healthDialTimeout("tcp4", endpoint, 500*time.Millisecond) == nil
+		if procActive && localKnown {
+			localKnown, localOK = probeComponentEndpoint(unit, endpoint)
 		}
-		diag := classifyComponentHealth(procActive, endpoint != "", localOK, false, false, false)
+		diag := classifyComponentHealth(procActive, localKnown, localOK, false, false, false)
 		diag.Endpoint = endpoint
 		if diag.ShouldRestart && !canAttemptRecovery(unit, now) {
 			diag.Detail += " (in retry backoff window)"

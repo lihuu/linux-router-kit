@@ -78,7 +78,8 @@ func TestAuditSystemdOverridesReadOnly(t *testing.T) {
 }
 
 func TestDaemonHealthProbeAndExtendedConsumers(t *testing.T) {
-	origDial := healthDialTimeout
+	origDNS := healthProbeDNS
+	origSOCKS := healthProbeSOCKS5
 	origFile := componentConsumersFile
 	origHealthFile := healthStateFile
 	origNow := healthNow
@@ -88,7 +89,8 @@ func TestDaemonHealthProbeAndExtendedConsumers(t *testing.T) {
 	origGuard := sysCheckGuard
 	origLan := sysLanLink
 	t.Cleanup(func() {
-		healthDialTimeout = origDial
+		healthProbeDNS = origDNS
+		healthProbeSOCKS5 = origSOCKS
 		componentConsumersFile = origFile
 		healthStateFile = origHealthFile
 		healthNow = origNow
@@ -109,8 +111,14 @@ func TestDaemonHealthProbeAndExtendedConsumers(t *testing.T) {
 	healthNow = func() time.Time { return baseNow }
 	healthMITMListen = func() string { return "127.0.0.1:9999" }
 
-	healthDialTimeout = func(_, addr string, _ time.Duration) error {
-		if addr == "127.0.0.1:5354" || addr == "127.0.0.1:9999" {
+	healthProbeDNS = func(addr string, _ time.Duration) error {
+		if addr == "127.0.0.1:5354" {
+			return nil
+		}
+		return errors.New("connection refused")
+	}
+	healthProbeSOCKS5 = func(addr string, _ time.Duration) error {
+		if addr == "127.0.0.1:9999" {
 			return nil
 		}
 		return errors.New("connection refused")

@@ -361,12 +361,27 @@ func removeComponentLocked(canon string, purge bool, out io.Writer, ls *nettxn.L
 			return formatConsumerBlockError(xrayService, "components", others)
 		}
 	}
+	// Verify component ownership manifest before disabling or deleting anything.
+	ownership, _, err := loadComponentOwnershipLocked()
+	if err != nil {
+		return err
+	}
+	entry, ok := ownership[canon]
+	if !ok {
+		return fmt.Errorf("refusing to remove %s: ownership is unknown (not recorded as router-kit managed); disable integration or remove manually", canon)
+	}
+	if entry.Ownership != "router-kit" {
+		return fmt.Errorf("refusing to remove %s: ownership is %q (not router-kit managed); disable integration or remove manually", canon, entry.Ownership)
+	}
 	if err := disableComponentLocked(canon, io.Discard, ls, files); err != nil {
 		return err
 	}
 	switch canon {
 	case "tailscale":
 		if err := componentAptRemove("tailscale"); err != nil {
+			return err
+		}
+		if err := clearComponentOwnershipLocked(canon); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "tailscale removed.")
@@ -386,6 +401,9 @@ func removeComponentLocked(canon string, purge bool, out io.Writer, ls *nettxn.L
 					return err
 				}
 			}
+		}
+		if err := clearComponentOwnershipLocked(canon); err != nil {
+			return err
 		}
 		fmt.Fprintln(out, "dae removed.")
 		return nil
@@ -410,6 +428,9 @@ func removeComponentLocked(canon string, purge bool, out io.Writer, ls *nettxn.L
 		if err := componentDo("systemctl", "daemon-reload"); err != nil {
 			return err
 		}
+		if err := clearComponentOwnershipLocked(canon); err != nil {
+			return err
+		}
 		fmt.Fprintln(out, "lrk-mitm removed.")
 		return nil
 	case "xray":
@@ -425,6 +446,9 @@ func removeComponentLocked(canon string, purge bool, out io.Writer, ls *nettxn.L
 			if err := removeManagedDir("/usr/local/share/xray"); err != nil {
 				return err
 			}
+		}
+		if err := clearComponentOwnershipLocked(canon); err != nil {
+			return err
 		}
 		fmt.Fprintln(out, "xray removed.")
 		return nil
@@ -473,12 +497,26 @@ func installDAEComponent(opts componentActionOpts, out io.Writer) error {
 		if err := copyExecutableFile(opts.FromFile, targetBin); err != nil {
 			return fmt.Errorf("install dae from %s: %w", opts.FromFile, err)
 		}
+		if err := recordComponentOwnership("dae", componentOwnershipEntry{
+			Ownership:   "router-kit",
+			InstalledAt: time.Now().UTC().Format(time.RFC3339),
+			Source:      "from-file",
+			Paths:       []string{targetBin},
+		}); err != nil {
+			return err
+		}
 		fmt.Fprintf(out, "Installed dae binary from %s -> %s\n", opts.FromFile, targetBin)
-	} else if resolveDAEExecutable() != "" {
+	} else if existing := resolveDAEExecutable(); existing != "" {
+		if err := recordExternalOwnershipIfAbsent("dae", componentOwnershipEntry{
+			Source: "preexisting",
+			Paths:  []string{existing},
+		}); err != nil {
+			return err
+		}
 		if strings.TrimSpace(opts.Repo) != "" || strings.TrimSpace(opts.Version) != "" {
-			fmt.Fprintf(out, "dae binary already installed at %s (skipping --repo/--version; run `router-kit components remove dae` first to switch)\n", resolveDAEExecutable())
+			fmt.Fprintf(out, "dae binary already installed at %s (skipping --repo/--version; run `router-kit components remove dae` first to switch)\n", existing)
 		} else {
-			fmt.Fprintf(out, "dae binary already installed at %s\n", resolveDAEExecutable())
+			fmt.Fprintf(out, "dae binary already installed at %s\n", existing)
 		}
 	} else {
 		archName, err := daeReleaseArch(goruntime.GOARCH)
@@ -527,6 +565,14 @@ func installDAEComponent(opts componentActionOpts, out io.Writer) error {
 			return base == "dae" || strings.HasPrefix(base, "dae-linux-")
 		}); err != nil {
 			return fmt.Errorf("extract dae binary: %w", err)
+		}
+		if err := recordComponentOwnership("dae", componentOwnershipEntry{
+			Ownership:   "router-kit",
+			InstalledAt: time.Now().UTC().Format(time.RFC3339),
+			Source:      fmt.Sprintf("github:%s/%s@%s", owner, repo, tag),
+			Paths:       []string{targetBin},
+		}); err != nil {
+			return err
 		}
 		fmt.Fprintf(out, "Installed dae %s -> %s\n", tag, targetBin)
 	}
@@ -580,9 +626,24 @@ func installMITMComponent(opts componentActionOpts, out io.Writer) error {
 		}
 		_ = os.Remove("/usr/bin/lrk-mitm")
 		_ = os.Symlink("/usr/lib/linux-router-kit/lrk-mitm", "/usr/bin/lrk-mitm")
+		if err := recordComponentOwnership("lrk-mitm", componentOwnershipEntry{
+			Ownership:   "router-kit",
+			InstalledAt: time.Now().UTC().Format(time.RFC3339),
+			Source:      "from-file",
+			Paths:       []string{"/usr/lib/linux-router-kit/lrk-mitm", "/usr/bin/lrk-mitm"},
+		}); err != nil {
+			return err
+		}
 		fmt.Fprintf(out, "Installed lrk-mitm from %s\n", opts.FromFile)
-	} else if resolveMITMExecutable() == "" {
+	} else if existing := resolveMITMExecutable(); existing == "" {
 		return errors.New("lrk-mitm binary not found; install full deb package or pass --from-file /path/to/lrk-mitm")
+	} else {
+		if err := recordExternalOwnershipIfAbsent("lrk-mitm", componentOwnershipEntry{
+			Source: "preexisting",
+			Paths:  []string{existing},
+		}); err != nil {
+			return err
+		}
 	}
 	if !unitInstalled(mitmService) {
 		if err := os.WriteFile("/etc/systemd/system/"+mitmService, []byte(mitmServiceUnitContent), 0644); err != nil {
@@ -613,9 +674,23 @@ func installXrayComponent(opts componentActionOpts, out io.Writer) error {
 		if err := copyExecutableFile(opts.FromFile, targetBin); err != nil {
 			return fmt.Errorf("install xray from %s: %w", opts.FromFile, err)
 		}
+		if err := recordComponentOwnership("xray", componentOwnershipEntry{
+			Ownership:   "router-kit",
+			InstalledAt: time.Now().UTC().Format(time.RFC3339),
+			Source:      "from-file",
+			Paths:       []string{targetBin},
+		}); err != nil {
+			return err
+		}
 		fmt.Fprintf(out, "Installed xray from %s -> %s\n", opts.FromFile, targetBin)
-	} else if resolveXrayExecutable() != "" {
-		fmt.Fprintf(out, "xray binary already installed at %s\n", resolveXrayExecutable())
+	} else if existing := resolveXrayExecutable(); existing != "" {
+		if err := recordExternalOwnershipIfAbsent("xray", componentOwnershipEntry{
+			Source: "preexisting",
+			Paths:  []string{existing},
+		}); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "xray binary already installed at %s\n", existing)
 	} else {
 		archName, err := xrayReleaseArch(goruntime.GOARCH)
 		if err != nil {
@@ -650,6 +725,14 @@ func installXrayComponent(opts componentActionOpts, out io.Writer) error {
 			return filepath.Base(name) == "xray"
 		}); err != nil {
 			return fmt.Errorf("extract xray binary: %w", err)
+		}
+		if err := recordComponentOwnership("xray", componentOwnershipEntry{
+			Ownership:   "router-kit",
+			InstalledAt: time.Now().UTC().Format(time.RFC3339),
+			Source:      fmt.Sprintf("github:XTLS/Xray-core@%s", tag),
+			Paths:       []string{targetBin},
+		}); err != nil {
+			return err
 		}
 		fmt.Fprintf(out, "Installed xray %s -> %s\n", tag, targetBin)
 	}

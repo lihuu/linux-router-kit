@@ -89,12 +89,14 @@ func TestEnableWithOptsIsolatesOptionalComponents(t *testing.T) {
 
 func TestSharedXrayConsumerDemandAndPendingTxnGuard(t *testing.T) {
 	origFile := componentConsumersFile
+	origOwnershipFile := componentOwnershipFile
 	origStat := componentStat
 	origLook := componentLookPath
 	origDo := componentDo
 	origStore := store
 	t.Cleanup(func() {
 		componentConsumersFile = origFile
+		componentOwnershipFile = origOwnershipFile
 		componentStat = origStat
 		componentLookPath = origLook
 		componentDo = origDo
@@ -103,6 +105,7 @@ func TestSharedXrayConsumerDemandAndPendingTxnGuard(t *testing.T) {
 
 	dir := t.TempDir()
 	componentConsumersFile = filepath.Join(dir, "consumers.json")
+	componentOwnershipFile = filepath.Join(dir, "ownership.json")
 	store = nettxn.Store{Netplan: filepath.Join(dir, "netplan"), State: filepath.Join(dir, "state")}
 	if err := os.MkdirAll(store.Netplan, 0755); err != nil {
 		t.Fatal(err)
@@ -239,6 +242,9 @@ func TestSharedXrayConsumerDemandAndPendingTxnGuard(t *testing.T) {
 	}
 
 	// 5. disableComponent failure aborts removeComponent with zero file removal.
+	if err := recordComponentOwnership("xray", componentOwnershipEntry{Ownership: "router-kit", Source: "from-file"}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := setComponentConsumer(xrayService, "addons", false); err != nil {
 		t.Fatal(err)
 	}
@@ -259,6 +265,10 @@ func TestSharedXrayConsumerDemandAndPendingTxnGuard(t *testing.T) {
 	}
 	if after := xrayConsumers(); after[0].State != "requested" {
 		t.Fatalf("failed disable must keep components demand intact, got %+v", after)
+	}
+	// Ownership must remain intact when disable/removal fails.
+	if m, _, err := loadComponentOwnershipLocked(); err != nil || m["xray"].Ownership != "router-kit" {
+		t.Fatalf("failed removal must preserve router-kit ownership, got %+v err=%v", m, err)
 	}
 
 	// 6. Pending network transaction rejects component enable and remove.
@@ -284,5 +294,125 @@ func TestSharedXrayConsumerDemandAndPendingTxnGuard(t *testing.T) {
 	}
 	if removed || aptCalled || reloadCalled {
 		t.Fatal("pending transaction removeComponent had side effects")
+	}
+}
+
+func TestComponentOwnershipManifestGuards(t *testing.T) {
+	origConsumers := componentConsumersFile
+	origOwnership := componentOwnershipFile
+	origDo := componentDo
+	origRemove := componentRemove
+	origRemoveAll := componentRemoveAll
+	origApt := componentAptRemove
+	origUnitInst := componentUnitInstalled
+	origRunTO := componentRunTimeout
+	origStore := store
+	t.Cleanup(func() {
+		componentConsumersFile = origConsumers
+		componentOwnershipFile = origOwnership
+		componentDo = origDo
+		componentRemove = origRemove
+		componentRemoveAll = origRemoveAll
+		componentAptRemove = origApt
+		componentUnitInstalled = origUnitInst
+		componentRunTimeout = origRunTO
+		store = origStore
+	})
+
+	dir := t.TempDir()
+	componentConsumersFile = filepath.Join(dir, "consumers.json")
+	componentOwnershipFile = filepath.Join(dir, "ownership.json")
+	store = nettxn.Store{Netplan: filepath.Join(dir, "netplan"), State: filepath.Join(dir, "state")}
+	if err := os.MkdirAll(store.Netplan, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(store.State, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := setComponentConsumer(xrayService, "components", true); err != nil {
+		t.Fatal(err)
+	}
+	var removed, aptCalled, disabled, reloaded bool
+	componentRemove = func(string) error { removed = true; return nil }
+	componentRemoveAll = func(string) error { removed = true; return nil }
+	componentAptRemove = func(string) error { aptCalled = true; return nil }
+	componentUnitInstalled = func(string) bool { return true }
+	componentRunTimeout = func(_ time.Duration, _, _ string, _ ...string) (string, error) { removed = true; return "", nil }
+	componentDo = func(_ string, args ...string) error {
+		if len(args) > 0 && args[0] == "disable" {
+			disabled = true
+		}
+		if len(args) > 0 && args[0] == "daemon-reload" {
+			reloaded = true
+		}
+		return nil
+	}
+
+	assertNoSideEffects := func(label string) {
+		t.Helper()
+		if removed || aptCalled || disabled || reloaded {
+			t.Fatalf("%s had side effects: removed=%t apt=%t disabled=%t reloaded=%t", label, removed, aptCalled, disabled, reloaded)
+		}
+		if x := xrayConsumers(); x[0].State != "requested" {
+			t.Fatalf("%s mutated consumer demand: %+v", label, x)
+		}
+	}
+
+	var buf bytes.Buffer
+	// 1. Unknown ownership (no manifest file yet) is refused with zero side effects.
+	if err := removeComponent("xray", true, &buf); err == nil || !strings.Contains(err.Error(), "xray") || !strings.Contains(err.Error(), "unknown") {
+		t.Fatalf("expected unknown ownership refusal for xray, got %v", err)
+	}
+	assertNoSideEffects("unknown ownership")
+
+	// 2. External ownership is refused with zero side effects.
+	if err := recordExternalOwnershipIfAbsent("xray", componentOwnershipEntry{Source: "preexisting", Paths: []string{"/usr/local/bin/xray"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeComponent("xray", true, &buf); err == nil || !strings.Contains(err.Error(), "xray") || !strings.Contains(err.Error(), "external") {
+		t.Fatalf("expected external ownership refusal for xray, got %v", err)
+	}
+	assertNoSideEffects("external ownership")
+
+	// 3. Corrupt ownership manifest (invalid JSON and JSON null) fails closed.
+	for _, raw := range []string{"{broken", "null"} {
+		if err := os.WriteFile(componentOwnershipFile, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeComponent("xray", true, &buf); err == nil {
+			t.Fatalf("expected corrupt ownership manifest %q to fail closed", raw)
+		}
+		assertNoSideEffects("corrupt manifest " + raw)
+	}
+
+	// 4. Verified router-kit ownership succeeds, is not downgraded by recordExternalOwnershipIfAbsent, and is cleared on remove.
+	if err := os.Remove(componentOwnershipFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordComponentOwnership("xray", componentOwnershipEntry{
+		Ownership:   "router-kit",
+		InstalledAt: time.Now().UTC().Format(time.RFC3339),
+		Source:      "from-file",
+		Paths:       []string{"/usr/local/bin/xray"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordExternalOwnershipIfAbsent("xray", componentOwnershipEntry{Source: "preexisting"}); err != nil {
+		t.Fatal(err)
+	}
+	if m, _, err := loadComponentOwnershipLocked(); err != nil || m["xray"].Ownership != "router-kit" {
+		t.Fatalf("recordExternalOwnershipIfAbsent overwrote router-kit ownership: %+v err=%v", m, err)
+	}
+	if err := removeComponent("xray", true, &buf); err != nil {
+		t.Fatalf("expected verified router-kit xray removal to succeed, got %v", err)
+	}
+	if !disabled || !removed || !reloaded {
+		t.Fatalf("expected removal actions to run: disabled=%t removed=%t reloaded=%t", disabled, removed, reloaded)
+	}
+	if m, _, err := loadComponentOwnershipLocked(); err != nil {
+		t.Fatalf("load manifest after remove: %v", err)
+	} else if _, exists := m["xray"]; exists {
+		t.Fatalf("expected xray ownership cleared after removal, got %+v", m)
 	}
 }

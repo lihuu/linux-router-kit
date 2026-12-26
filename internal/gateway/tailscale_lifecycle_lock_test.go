@@ -86,6 +86,7 @@ func newTailscaleLockFixture(t *testing.T) *tailscaleLockFixture {
 	t.Helper()
 	origStore := store
 	origConsumers := componentConsumersFile
+	origOwnership := componentOwnershipFile
 	origMatches := sysMatches
 	origPrepare := prepareDirectCommit
 	origRuntimes := directCommitRuntimes
@@ -100,6 +101,7 @@ func newTailscaleLockFixture(t *testing.T) *tailscaleLockFixture {
 	t.Cleanup(func() {
 		store = origStore
 		componentConsumersFile = origConsumers
+		componentOwnershipFile = origOwnership
 		sysMatches = origMatches
 		prepareDirectCommit = origPrepare
 		directCommitRuntimes = origRuntimes
@@ -130,6 +132,7 @@ func newTailscaleLockFixture(t *testing.T) *tailscaleLockFixture {
 	}
 	store = f.store
 	componentConsumersFile = filepath.Join(dir, "component-consumers.json")
+	componentOwnershipFile = filepath.Join(dir, "component-ownership.json")
 	sysMatches = func(router.Config) error { return nil }
 
 	// Real store snapshot + journal transition logic, fake system runtime.
@@ -383,6 +386,14 @@ func TestTailscaleComponentLifecycleNoLockReentrancy(t *testing.T) {
 		f := newTailscaleLockFixture(t)
 		f.unitEnabled, f.unitActive = true, true
 		f.setCommitted(tailscaleLifecyclePlan(true, true))
+		if err := recordComponentOwnership("tailscale", componentOwnershipEntry{
+			Ownership:   "router-kit",
+			InstalledAt: time.Now().UTC().Format(time.RFC3339),
+			Source:      "apt:pkgs.tailscale.com",
+			Package:     "tailscale",
+		}); err != nil {
+			t.Fatal(err)
+		}
 		var out bytes.Buffer
 		if err := runWithLockTimeout(t, "components remove tailscale", func() error {
 			return removeComponent("tailscale", false, &out)
@@ -394,6 +405,11 @@ func TestTailscaleComponentLifecycleNoLockReentrancy(t *testing.T) {
 		}
 		if f.removeCalled {
 			t.Fatal("tailscale remove must not delete generic managed files/dirs")
+		}
+		if m, _, err := loadComponentOwnershipLocked(); err != nil {
+			t.Fatalf("load ownership manifest after tailscale remove: %v", err)
+		} else if _, exists := m["tailscale"]; exists {
+			t.Fatalf("expected tailscale ownership cleared after remove, got %+v", m)
 		}
 		calls := strings.Join(f.snapshotCalls(), "\n")
 		if !strings.Contains(calls, "systemctl stop tailscaled.service") ||
@@ -447,6 +463,9 @@ func TestTailscaleComponentPendingRejectedWithoutSideEffects(t *testing.T) {
 	}
 	if _, err := os.Stat(componentConsumersFile); !os.IsNotExist(err) {
 		t.Fatalf("pending rejection must not mutate consumer registry (err=%v)", err)
+	}
+	if _, err := os.Stat(componentOwnershipFile); !os.IsNotExist(err) {
+		t.Fatalf("pending rejection must not mutate ownership manifest (err=%v)", err)
 	}
 	journalAfter, err := os.ReadFile(filepath.Join(f.store.State, "journal.json"))
 	if err != nil {

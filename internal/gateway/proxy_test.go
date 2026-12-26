@@ -98,6 +98,7 @@ func TestConfigureDAEDualStackSysctlExecution(t *testing.T) {
 	origDo := daeDo
 	origEnv := daeEnvFile
 	origKernel := daeKernelFile
+	origActive := daeIsActive
 	t.Cleanup(func() {
 		daeResolveExecutable = origResolve
 		daeMkdirAll = origMkdir
@@ -106,6 +107,7 @@ func TestConfigureDAEDualStackSysctlExecution(t *testing.T) {
 		daeDo = origDo
 		daeEnvFile = origEnv
 		daeKernelFile = origKernel
+		daeIsActive = origActive
 	})
 
 	for _, tc := range []struct {
@@ -144,6 +146,7 @@ func TestConfigureDAEDualStackSysctlExecution(t *testing.T) {
 			daeResolveExecutable = func() string { return "/usr/bin/dae" }
 			daeMkdirAll = func(string, os.FileMode) error { return nil }
 			daeWritePrivate = private
+			daeIsActive = func() bool { return false }
 			daeRun = func(_ string, name string, args ...string) (string, error) {
 				if name == "sysctl" && len(args) == 2 && args[0] == "-n" {
 					return "0", nil
@@ -188,4 +191,165 @@ func TestConfigureDAEDualStackSysctlExecution(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfigureDAESkipsRestartWhenHealthyAndRestartsOnDrift(t *testing.T) {
+	origResolve := daeResolveExecutable
+	origMkdir := daeMkdirAll
+	origWrite := daeWritePrivate
+	origRun := daeRun
+	origDo := daeDo
+	origEnv := daeEnvFile
+	origKernel := daeKernelFile
+	origActive := daeIsActive
+	origConfigFile := daeConfigFile
+	origBuild := daeBuildConfig
+	t.Cleanup(func() {
+		daeResolveExecutable = origResolve
+		daeMkdirAll = origMkdir
+		daeWritePrivate = origWrite
+		daeRun = origRun
+		daeDo = origDo
+		daeEnvFile = origEnv
+		daeKernelFile = origKernel
+		daeIsActive = origActive
+		daeConfigFile = origConfigFile
+		daeBuildConfig = origBuild
+	})
+
+	basePlan := Plan{
+		CustomDAE: customDAEFile,
+		Config: router.Config{
+			WAN: router.WAN{Interface: "enp1s0", Mode: "dhcp"},
+			LAN: router.LAN{Interfaces: []string{"enp2s0", "enp3s0"}, AddressCIDR: "192.168.2.1/24"},
+		},
+	}
+
+	makeEnv := func(t *testing.T, envContent string, active bool, sysctlMap map[string]string) (*[]string, *[]string) {
+		t.Helper()
+		tmp := t.TempDir()
+		daeEnvFile = filepath.Join(tmp, "dae.env")
+		daeKernelFile = filepath.Join(tmp, "kernel.json")
+		if envContent != "" {
+			if err := os.WriteFile(daeEnvFile, []byte(envContent), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		daeResolveExecutable = func() string { return "/usr/bin/dae" }
+		daeMkdirAll = func(string, os.FileMode) error { return nil }
+		daeIsActive = func() bool { return active }
+		var writes []string
+		daeWritePrivate = func(path string, data []byte) error {
+			writes = append(writes, path)
+			return private(path, data)
+		}
+		daeRun = func(_ string, name string, args ...string) (string, error) {
+			if name == "sysctl" && len(args) == 2 && args[0] == "-n" {
+				return sysctlMap[args[1]], nil
+			}
+			return "", nil
+		}
+		var cmds []string
+		daeDo = func(name string, args ...string) error {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			return nil
+		}
+		return &cmds, &writes
+	}
+
+	matchingSysctls := map[string]string{
+		"net.ipv6.conf.br-lan.disable_ipv6":   "1",
+		"net.ipv6.conf.br-lan.forwarding":     "1",
+		"net.ipv4.conf.br-lan.send_redirects": "0",
+		"net.ipv4.conf.all.send_redirects":    "0",
+	}
+
+	t.Run("active-matching-skips-write-and-restart", func(t *testing.T) {
+		cmds, writes := makeEnv(t, "DAE_CONFIG="+customDAEFile+"\n", true, matchingSysctls)
+		if err := basePlan.configureDAE(); err != nil {
+			t.Fatalf("configureDAE failed: %v", err)
+		}
+		if len(*writes) != 0 {
+			t.Fatalf("expected no file writes for healthy matching DAE, got %v", *writes)
+		}
+		if slices.Contains(*cmds, "systemctl restart "+daeService) {
+			t.Fatalf("expected no systemctl restart for healthy matching DAE, got %v", *cmds)
+		}
+		if !slices.Contains(*cmds, "/usr/bin/dae validate -c "+customDAEFile) {
+			t.Fatalf("expected validate to still run for CustomDAE, got %v", *cmds)
+		}
+	})
+
+	t.Run("inactive-restarts", func(t *testing.T) {
+		cmds, _ := makeEnv(t, "DAE_CONFIG="+customDAEFile+"\n", false, matchingSysctls)
+		if err := basePlan.configureDAE(); err != nil {
+			t.Fatalf("configureDAE failed: %v", err)
+		}
+		if !slices.Contains(*cmds, "systemctl restart "+daeService) {
+			t.Fatalf("expected restart when DAE is inactive, got %v", *cmds)
+		}
+	})
+
+	t.Run("env-drift-restarts", func(t *testing.T) {
+		cmds, _ := makeEnv(t, "DAE_CONFIG=/run/other.dae\n", true, matchingSysctls)
+		if err := basePlan.configureDAE(); err != nil {
+			t.Fatalf("configureDAE failed: %v", err)
+		}
+		if !slices.Contains(*cmds, "systemctl restart "+daeService) {
+			t.Fatalf("expected restart when dae env file drifted, got %v", *cmds)
+		}
+	})
+
+	t.Run("sysctl-drift-restarts", func(t *testing.T) {
+		drifted := map[string]string{
+			"net.ipv6.conf.br-lan.disable_ipv6":   "0",
+			"net.ipv6.conf.br-lan.forwarding":     "1",
+			"net.ipv4.conf.br-lan.send_redirects": "0",
+			"net.ipv4.conf.all.send_redirects":    "0",
+		}
+		cmds, _ := makeEnv(t, "DAE_CONFIG="+customDAEFile+"\n", true, drifted)
+		if err := basePlan.configureDAE(); err != nil {
+			t.Fatalf("configureDAE failed: %v", err)
+		}
+		if !slices.Contains(*cmds, "systemctl restart "+daeService) {
+			t.Fatalf("expected restart when sysctl drifted, got %v", *cmds)
+		}
+	})
+
+	t.Run("managed-config-match-skips-restart", func(t *testing.T) {
+		managedPlan := basePlan
+		managedPlan.CustomDAE = ""
+		tmpCfg := filepath.Join(t.TempDir(), "router-kit.dae")
+		wantCfg := "global { lan_interface: br-lan }\n"
+		if err := os.WriteFile(tmpCfg, []byte(wantCfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+		daeConfigFile = tmpCfg
+		daeBuildConfig = func(Plan) (string, error) { return wantCfg, nil }
+		cmds, writes := makeEnv(t, "DAE_CONFIG="+tmpCfg+"\n", true, matchingSysctls)
+		if err := managedPlan.configureDAE(); err != nil {
+			t.Fatalf("configureDAE failed: %v", err)
+		}
+		if len(*writes) != 0 || slices.Contains(*cmds, "systemctl restart "+daeService) {
+			t.Fatalf("expected no write/restart when managed DAE config matches, writes=%v cmds=%v", *writes, *cmds)
+		}
+	})
+
+	t.Run("managed-config-drift-restarts", func(t *testing.T) {
+		managedPlan := basePlan
+		managedPlan.CustomDAE = ""
+		tmpCfg := filepath.Join(t.TempDir(), "router-kit.dae")
+		if err := os.WriteFile(tmpCfg, []byte("global { lan_interface: old }\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		daeConfigFile = tmpCfg
+		daeBuildConfig = func(Plan) (string, error) { return "global { lan_interface: br-lan }\n", nil }
+		cmds, writes := makeEnv(t, "DAE_CONFIG="+tmpCfg+"\n", true, matchingSysctls)
+		if err := managedPlan.configureDAE(); err != nil {
+			t.Fatalf("configureDAE failed: %v", err)
+		}
+		if !slices.Contains(*writes, tmpCfg) || !slices.Contains(*cmds, "systemctl restart "+daeService) {
+			t.Fatalf("expected write and restart when managed DAE config changed, writes=%v cmds=%v", *writes, *cmds)
+		}
+	})
 }

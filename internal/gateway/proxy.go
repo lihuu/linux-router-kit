@@ -176,10 +176,16 @@ var (
 	daeResolveExecutable = resolveDAEExecutable
 	daeMkdirAll          = os.MkdirAll
 	daeWritePrivate      = private
-	daeRun               = run
-	daeDo                = do
-	daeEnvFile           = daeEnvPath
-	daeKernelFile        = kernelFile
+	daeReadFile          = func(p string) (string, error) {
+		raw, err := os.ReadFile(p)
+		return string(raw), err
+	}
+	daeConfigFile  = daePath
+	daeBuildConfig = func(p Plan) (string, error) { return p.daeConfig() }
+	daeRun         = run
+	daeDo          = do
+	daeEnvFile     = daeEnvPath
+	daeKernelFile  = kernelFile
 )
 
 func (p Plan) daeSysctls() []daeSysctl {
@@ -196,12 +202,36 @@ func (p Plan) daeSysctls() []daeSysctl {
 	}
 }
 
+func (p Plan) daeMatchesRunning(wantConfig, wantEnv string, sysctls []daeSysctl) bool {
+	if !daeIsActive() {
+		return false
+	}
+	envRaw, err := daeReadFile(daeEnvFile)
+	if err != nil || envRaw != wantEnv {
+		return false
+	}
+	if p.CustomDAE == "" {
+		cfgRaw, err := daeReadFile(daeConfigFile)
+		if err != nil || cfgRaw != wantConfig {
+			return false
+		}
+	}
+	for _, kv := range sysctls {
+		value, err := daeRun("", "sysctl", "-n", kv.key)
+		if err != nil || strings.TrimSpace(value) != kv.value {
+			return false
+		}
+	}
+	return true
+}
+
 func (p Plan) configureDAE() error {
 	bin := daeResolveExecutable()
 	if bin == "" {
 		return errors.New("optional component 'dae' is not installed")
 	}
-	target := daePath
+	target := daeConfigFile
+	var text string
 	if p.CustomDAE != "" {
 		if p.CustomDAE != customDAEFile {
 			return errors.New("unsupported custom dae path")
@@ -214,19 +244,26 @@ func (p Plan) configureDAE() error {
 		}
 		target = customDAEFile
 	} else {
-		text, e := p.daeConfig()
+		var e error
+		text, e = daeBuildConfig(p)
 		if e != nil {
 			return e
 		}
-		if e = daeWritePrivate(daePath, []byte(text)); e != nil {
+	}
+	wantEnv := "DAE_CONFIG=" + target + "\n"
+	sysctls := p.daeSysctls()
+	if p.daeMatchesRunning(text, wantEnv, sysctls) {
+		return nil
+	}
+	if p.CustomDAE == "" {
+		if e := daeWritePrivate(daeConfigFile, []byte(text)); e != nil {
 			return e
 		}
 	}
-	if e := daeWritePrivate(daeEnvFile, []byte("DAE_CONFIG="+target+"\n")); e != nil {
+	if e := daeWritePrivate(daeEnvFile, []byte(wantEnv)); e != nil {
 		return e
 	}
 	// The kernel interface flag is required by dae even with IPv6 disabled.
-	sysctls := p.daeSysctls()
 	if _, err := os.Stat(daeKernelFile); os.IsNotExist(err) {
 		var old []string
 		for _, kv := range sysctls {

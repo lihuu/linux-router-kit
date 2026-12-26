@@ -14,12 +14,28 @@ import (
 	"syscall"
 )
 
-const defaultComponentConsumersFile = "/etc/linux-router-kit/component-consumers.json"
+const (
+	defaultComponentConsumersFile = "/etc/linux-router-kit/component-consumers.json"
+	defaultComponentOwnershipFile = "/var/lib/linux-router-kit/component-ownership.json"
+)
 
 var (
 	componentConsumersFile = defaultComponentConsumersFile
+	componentOwnershipFile = defaultComponentOwnershipFile
 	componentConsumersMu   sync.Mutex
 )
+
+// componentOwnershipEntry records whether a component was installed by
+// router-kit itself or detected as preexisting/externally managed.
+type componentOwnershipEntry struct {
+	Ownership   string   `json:"ownership"` // "router-kit" | "external"
+	InstalledAt string   `json:"installed_at,omitempty"`
+	Source      string   `json:"source,omitempty"`
+	Paths       []string `json:"paths,omitempty"`
+	Package     string   `json:"package,omitempty"`
+}
+
+type componentOwnershipManifest map[string]componentOwnershipEntry
 
 // consumerRegistry persists explicit per-unit demand by caller (e.g.
 // "components", "addons"). A missing unit key means legacy/unknown state (never
@@ -120,6 +136,76 @@ func saveComponentConsumersLocked(reg consumerRegistry) error {
 		return err
 	}
 	return private(componentConsumersFile, append(data, '\n'))
+}
+
+func loadComponentOwnershipLocked() (componentOwnershipManifest, bool, error) {
+	raw, err := os.ReadFile(componentOwnershipFile)
+	if os.IsNotExist(err) {
+		return componentOwnershipManifest{}, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var manifest componentOwnershipManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return nil, false, fmt.Errorf("parse %s: %w", componentOwnershipFile, err)
+	}
+	if manifest == nil {
+		return nil, false, fmt.Errorf("parse %s: expected JSON object", componentOwnershipFile)
+	}
+	return manifest, true, nil
+}
+
+func saveComponentOwnershipLocked(manifest componentOwnershipManifest) error {
+	if err := os.MkdirAll(filepath.Dir(componentOwnershipFile), 0700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	return private(componentOwnershipFile, append(data, '\n'))
+}
+
+func recordComponentOwnershipLocked(canon string, entry componentOwnershipEntry) error {
+	manifest, _, err := loadComponentOwnershipLocked()
+	if err != nil {
+		return err
+	}
+	manifest[canon] = entry
+	return saveComponentOwnershipLocked(manifest)
+}
+
+func clearComponentOwnershipLocked(canon string) error {
+	manifest, _, err := loadComponentOwnershipLocked()
+	if err != nil {
+		return err
+	}
+	delete(manifest, canon)
+	return saveComponentOwnershipLocked(manifest)
+}
+
+func recordComponentOwnership(canon string, entry componentOwnershipEntry) error {
+	return withComponentLock(func() error {
+		return recordComponentOwnershipLocked(canon, entry)
+	})
+}
+
+// recordExternalOwnershipIfAbsent records "external" ownership when reusing a
+// preexisting binary/package without overwriting an existing ownership entry.
+func recordExternalOwnershipIfAbsent(canon string, entry componentOwnershipEntry) error {
+	return withComponentLock(func() error {
+		manifest, _, err := loadComponentOwnershipLocked()
+		if err != nil {
+			return err
+		}
+		if _, exists := manifest[canon]; exists {
+			return nil
+		}
+		entry.Ownership = "external"
+		manifest[canon] = entry
+		return saveComponentOwnershipLocked(manifest)
+	})
 }
 
 type consumerSnapshot struct {

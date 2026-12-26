@@ -397,6 +397,12 @@ func parseOSCodename(raw string) (string, error) {
 
 func installTailscaleOfficial(out io.Writer) error {
 	if tailscaleInstalled() {
+		if err := recordExternalOwnershipIfAbsent("tailscale", componentOwnershipEntry{
+			Source:  "preexisting",
+			Package: "tailscale",
+		}); err != nil {
+			return err
+		}
 		fmt.Fprintln(out, "tailscale is already installed.")
 		return nil
 	}
@@ -439,6 +445,15 @@ func installTailscaleOfficial(out io.Writer) error {
 	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
 	if raw, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("apt-get install tailscale: %w: %s", err, strings.TrimSpace(string(raw)))
+	}
+	if err := recordComponentOwnership("tailscale", componentOwnershipEntry{
+		Ownership:   "router-kit",
+		InstalledAt: time.Now().UTC().Format(time.RFC3339),
+		Source:      "apt:pkgs.tailscale.com",
+		Package:     "tailscale",
+		Paths:       []string{tailscaleKeyring, tailscaleSource},
+	}); err != nil {
+		return err
 	}
 	fmt.Fprintln(out, "tailscale installed. Run 'sudo router-kit tailscale enable' (and 'sudo tailscale up' if login is needed).")
 	return nil
