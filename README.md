@@ -94,14 +94,14 @@ See [docs/usage/readonly-cli.md](docs/usage/readonly-cli.md) for exit codes and 
 
 ### 2. Build a `.deb` Package (Linux)
 
-Requires Go 1.25+, `dpkg-deb`, Node.js 20+ / `pnpm` (if rebuilding `web/`), and Rust (if bundling `lrk-mitm`):
+Requires Go 1.26+, `dpkg-deb`, Node.js 20+ / `pnpm` (if rebuilding `web/`), and Rust (if bundling `lrk-mitm`):
 
 ```sh
 # Build core + optional lrk-mitm
-sh packaging/build-deb.sh 0.5.0 output
+sh packaging/build-deb.sh 0.6.0 output
 
 # Skip optional lrk-mitm or reuse existing internal/gateway/webdist/
-ROUTER_KIT_SKIP_MITM=1 ROUTER_KIT_SKIP_WEB_BUILD=1 sh packaging/build-deb.sh 0.5.0 output
+ROUTER_KIT_SKIP_MITM=1 ROUTER_KIT_SKIP_WEB_BUILD=1 sh packaging/build-deb.sh 0.6.0 output
 ```
 
 Supported build variables: `ROUTER_KIT_BIN`, `ROUTER_KIT_MITM_BIN`, `ROUTER_KIT_MITM_TARGET`, `ROUTER_KIT_SKIP_MITM`, `ROUTER_KIT_SKIP_WEB_BUILD`, `ROUTER_KIT_DAE` + `ROUTER_KIT_DAE_ASSETS`, and `ROUTER_KIT_ADDONS`.
@@ -109,7 +109,7 @@ Supported build variables: `ROUTER_KIT_BIN`, `ROUTER_KIT_MITM_BIN`, `ROUTER_KIT_
 ### 3. Install & Bootstrap on Ubuntu Server 26.04 LTS
 
 ```sh
-sudo apt install ./linux-router-kit_0.5.0_amd64.deb
+sudo apt install ./linux-router-kit_0.6.0_amd64.deb
 sudo router-kit init       # Optional interactive component setup
 sudo router-kit bootstrap  # Detect WAN/LAN, preview plan, apply with 120s rollback
 ```

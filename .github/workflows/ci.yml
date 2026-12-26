@@ -29,7 +29,65 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
       - run: pnpm --dir web install --frozen-lockfile
+      - run: pnpm --dir web run typecheck
+      - run: pnpm --dir web run test
       - run: pnpm --dir web run build
+      - name: Verify embedded webdist is up to date
+        run: |
+          if [ -n "$(git status --porcelain internal/gateway/webdist)" ]; then
+            echo "ERROR: internal/gateway/webdist is stale; rebuild and commit embedded assets." >&2
+            git status --short internal/gateway/webdist >&2
+            git diff --stat internal/gateway/webdist >&2
+            exit 1
+          fi
+
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Shell syntax checks
+        run: |
+          bash -n packaging/verify-hyperv.sh
+          sh -n packaging/build-deb.sh \
+            packaging/postinst \
+            packaging/prerm \
+            packaging/postrm \
+            packaging/dhcp6c-hook \
+            packaging/ppp-ip-up \
+            packaging/ppp-ip-down \
+            packaging/ppp-ipv6-up \
+            packaging/ppp-ipv6-down
+      - name: Build and inspect smoke .deb
+        run: |
+          ROUTER_KIT_SKIP_MITM=1 ROUTER_KIT_SKIP_WEB_BUILD=1 sh packaging/build-deb.sh 0.6.0~ci /tmp/lrk-deb-ci
+          DEB=/tmp/lrk-deb-ci/linux-router-kit_0.6.0~ci_amd64.deb
+          dpkg-deb -I "$DEB"
+          CONTENTS="$(dpkg-deb -c "$DEB")"
+          echo "$CONTENTS"
+          for required in \
+            /usr/bin/router-kit \
+            linux-router-kit.slice \
+            linux-router-kit-core.target \
+            linux-router-kit-components.target \
+            linux-router-kit.service \
+            linux-router-kit-guard.service \
+            linux-router-kit-dns.service \
+            linux-router-kit-pppoe.service \
+            linux-router-kit-dhcp6c.service \
+            90-linux-router-kit.conf \
+            /etc/ppp/ip-up.d/90-linux-router-kit \
+            /etc/ppp/ip-down.d/90-linux-router-kit \
+            /etc/ppp/ipv6-up.d/90-linux-router-kit \
+            /etc/ppp/ipv6-down.d/90-linux-router-kit \
+            /usr/lib/linux-router-kit/dhcp6c-hook; do
+            if ! echo "$CONTENTS" | grep -Fq "$required"; then
+              echo "ERROR: missing required package entry: $required" >&2
+              exit 1
+            fi
+          done
 
   mitm:
     runs-on: ubuntu-latest

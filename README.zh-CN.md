@@ -64,20 +64,20 @@ go build -o /tmp/router-kit ./cmd/router-kit
 
 ### 2. 构建 `.deb` 安装包（Linux）
 
-需要 Go 1.25+、`dpkg-deb`；重编前端需 Node.js 20+ / `pnpm`，包含 `lrk-mitm` 需 Rust 工具链：
+需要 Go 1.26+、`dpkg-deb`；重编前端需 Node.js 20+ / `pnpm`，包含 `lrk-mitm` 需 Rust 工具链：
 
 ```sh
 # 默认构建（含 lrk-mitm）
-sh packaging/build-deb.sh 0.5.0 output
+sh packaging/build-deb.sh 0.6.0 output
 
 # 跳过 lrk-mitm 或复用已有 internal/gateway/webdist/
-ROUTER_KIT_SKIP_MITM=1 ROUTER_KIT_SKIP_WEB_BUILD=1 sh packaging/build-deb.sh 0.5.0 output
+ROUTER_KIT_SKIP_MITM=1 ROUTER_KIT_SKIP_WEB_BUILD=1 sh packaging/build-deb.sh 0.6.0 output
 ```
 
 ### 3. 在 Ubuntu Server 26.04 LTS 上安装与初始化
 
 ```sh
-sudo apt install ./linux-router-kit_0.5.0_amd64.deb
+sudo apt install ./linux-router-kit_0.6.0_amd64.deb
 sudo router-kit init       # 交互式选择可选组件
 sudo router-kit bootstrap  # 自动识别 WAN/LAN，预览后带 120 秒回滚接管
 ```
