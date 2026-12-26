@@ -28,7 +28,7 @@ After=linux-router-kit-guard.service linux-router-kit-core.target systemd-networ
 [Service]
 Slice=linux-router-kit.slice
 EnvironmentFile=-/run/linux-router-kit-dae.env
-ExecStart=/bin/sh -c 'if [ -z "${DAE_LOCATION_ASSET:-}" ]; then for d in /usr/local/share/dae /usr/share/linux-router-kit/dae /usr/share/dae; do [ -f "$d/geoip.dat" ] && export DAE_LOCATION_ASSET="$d" && break; done; fi; for b in /usr/lib/linux-router-kit/dae /usr/local/bin/dae /usr/bin/dae; do [ -x "$b" ] && exec "$b" run --disable-pidfile -c "${DAE_CONFIG:-/run/linux-router-kit.dae}"; done; echo "optional dae binary not found" >&2; exit 127'
+ExecStart=/bin/sh -c 'if [ -z "${DAE_LOCATION_ASSET:-}" ]; then for d in /usr/local/share/dae /usr/share/linux-router-kit/dae /usr/share/dae; do [ -f "$d/geoip.dat" ] && export DAE_LOCATION_ASSET="$d" && break; done; fi; for b in /usr/lib/linux-router-kit/dae /usr/local/bin/dae /usr/bin/dae; do [ -x "$b" ] && exec "$b" run --disable-pidfile -c "${DAE_CONFIG:-/etc/dae/config.dae}"; done; echo "optional dae binary not found" >&2; exit 127'
 ExecReload=/bin/sh -c 'for b in /usr/lib/linux-router-kit/dae /usr/local/bin/dae /usr/bin/dae; do [ -x "$b" ] && exec "$b" reload $MAINPID; done; exit 127'
 Restart=on-failure
 RestartSec=5s

@@ -132,18 +132,8 @@ func Run(args []string, out io.Writer) error {
 			return e
 		}
 		plan := Plan{Config: c, LinkOnly: args[2] == "links"}
-		if args[2] == "proxy" {
-			file, err := os.Open("/etc/linux-router-kit/policy.json")
-			if err != nil {
-				return err
-			}
-			defer file.Close()
-			q, err := router.Decode[Policy](file)
-			if err != nil {
-				return err
-			}
-			plan.Proxy = &q
-		} else if args[2] == "dae" {
+		if args[2] == "proxy" || args[2] == "dae" {
+			// Single DAE config file: always use /etc/dae/config.dae (preset or user-edited).
 			plan.CustomDAE = customDAEFile
 		}
 		v, e := Prepare(plan)
