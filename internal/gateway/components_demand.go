@@ -55,16 +55,32 @@ func withComponentLock(fn func() error) error {
 // withComponentGuard enforces the global lock order (store lock -> componentLock)
 // and rejects mutations whenever a network transaction is pending or corrupted.
 func withComponentGuard(fn func() error) error {
-	if _, err := os.Stat(journalPath()); os.IsNotExist(err) {
-		return withComponentLock(fn)
-	} else if err != nil {
-		return err
-	}
-	return store.Inspect(func(_ nettxn.Snapshot, pending bool) error {
-		if pending {
-			return errors.New("pending network transaction")
-		}
-		return withComponentLock(fn)
+	return withComponentGuardTxn(func(_ *nettxn.LockedStore, _ nettxn.Snapshot) error {
+		return fn()
+	})
+}
+
+// withComponentGuardTxn is withComponentGuard plus a lock-bound store view and
+// verified snapshot. Callbacks that update the journal must use the supplied
+// LockedStore instead of reacquiring the exclusive store lock.
+func withComponentGuardTxn(fn func(*nettxn.LockedStore, nettxn.Snapshot) error) error {
+	// Always take the store lock first, including unmanaged hosts without a
+	// journal. That keeps one lock order (store -> component) and makes a
+	// concurrent first takeover serialize instead of racing this guard.
+	return store.WithLocked(func(ls *nettxn.LockedStore) error {
+		return ls.InspectGuard(func(files nettxn.Snapshot, initialized, pending bool) error {
+			if pending {
+				return errors.New("pending network transaction")
+			}
+			if !initialized {
+				if _, ok := files[nettxn.Managed]; ok {
+					return errors.New("unowned project file")
+				}
+			}
+			return withComponentLock(func() error {
+				return fn(ls, files)
+			})
+		})
 	})
 }
 

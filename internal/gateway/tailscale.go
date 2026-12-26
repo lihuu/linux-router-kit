@@ -31,6 +31,7 @@ var (
 	tsUnitEnabled = unitEnabled
 	tsUnitActive  = active
 	tsRunTimeout  = runTimeout
+	tsDo          = do
 )
 
 type tailscaleStatus struct {
@@ -91,7 +92,7 @@ func parseTailscaleStatusJSON(statusRaw, prefsRaw []byte, st *tailscaleStatus) {
 			BackendState string   `json:"BackendState"`
 			AuthURL      string   `json:"AuthURL"`
 			TailscaleIPs []string `json:"TailscaleIPs"`
-			Self struct {
+			Self         struct {
 				HostName string `json:"HostName"`
 				DNSName  string `json:"DNSName"`
 				Relay    string `json:"Relay"`
@@ -193,7 +194,7 @@ func readTailscaleStatus(p Plan) tailscaleStatus {
 
 func waitTailscaleDaemon() {
 	for i := 0; i < 15; i++ {
-		if _, err := runTimeout(2*time.Second, "", "tailscale", "debug", "prefs"); err == nil {
+		if _, err := tsRunTimeout(2*time.Second, "", "tailscale", "debug", "prefs"); err == nil {
 			return
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -229,85 +230,98 @@ func clonePlan(p Plan) Plan {
 	return out
 }
 
-func commitPlanDirect(next Plan) error {
-	v, err := Prepare(next)
+var (
+	prepareDirectCommit  = Prepare
+	directCommitRuntimes = func(v Preview) (nettxn.Runtime, nettxn.Runtime) {
+		return runtime{preview: &v}, runtime{}
+	}
+)
+
+func commitPlanDirect(next Plan, ls *nettxn.LockedStore) error {
+	v, err := prepareDirectCommit(next)
 	if err != nil {
 		return err
 	}
-	r := runtime{preview: &v}
-	id, err := store.Begin(v.Before, v.After, v.Source, time.Now().Add(120*time.Second), r)
-	if err != nil {
-		syncManagedMarkerAfterTxn()
-		return err
-	}
-	if id != "" {
-		if err := store.Confirm(id, runtime{}); err != nil {
-			syncManagedMarkerAfterTxn()
-			return err
+	beginRuntime, confirmRuntime := directCommitRuntimes(v)
+	var id string
+	if ls != nil {
+		id, err = ls.Begin(v.Before, v.After, v.Source, time.Now().Add(120*time.Second), beginRuntime)
+		if err == nil && id != "" {
+			err = ls.Confirm(id, confirmRuntime)
+		}
+	} else {
+		id, err = store.Begin(v.Before, v.After, v.Source, time.Now().Add(120*time.Second), beginRuntime)
+		if err == nil && id != "" {
+			err = store.Confirm(id, confirmRuntime)
 		}
 	}
-	syncManagedMarkerAfterTxn()
-	return nil
+	syncManagedMarkerAfterTxnLocked(ls)
+	return err
+}
+
+func planFromComponentGuard(_ *nettxn.LockedStore, files nettxn.Snapshot) (Plan, bool, error) {
+	f, ok := files[nettxn.Managed]
+	if !ok {
+		return Plan{}, false, nil
+	}
+	p, err := decode(f)
+	return p, true, err
 }
 
 func restoreUnitState(unit string, wasEnabled, wasActive bool) {
 	if wasActive {
-		_ = do("systemctl", "start", unit)
+		_ = tsDo("systemctl", "start", unit)
 	} else {
-		_ = do("systemctl", "stop", unit)
+		_ = tsDo("systemctl", "stop", unit)
 	}
 	if wasEnabled {
-		_ = do("systemctl", "enable", unit)
+		_ = tsDo("systemctl", "enable", unit)
 	} else {
-		_ = do("systemctl", "disable", unit)
+		_ = tsDo("systemctl", "disable", unit)
 	}
 }
 
 func setTailscaleComponentState(enable bool) (tailscaleStatus, error) {
-	current, owned, err := live()
-	if err != nil {
-		return readTailscaleStatus(Plan{}), err
-	}
-	if owned {
-		var pendingErr error
-		if err := store.Inspect(func(_ nettxn.Snapshot, pending bool) error {
-			if pending {
-				pendingErr = errors.New("pending network transaction")
-			}
-			return nil
-		}); err != nil {
-			return readTailscaleStatus(current), err
+	var status tailscaleStatus
+	err := withComponentGuardTxn(func(ls *nettxn.LockedStore, files nettxn.Snapshot) error {
+		current, owned, err := planFromComponentGuard(ls, files)
+		if err != nil {
+			status = readTailscaleStatus(Plan{})
+			return err
 		}
-		if pendingErr != nil {
-			return readTailscaleStatus(current), pendingErr
-		}
-		if current.LinkOnly {
-			return readTailscaleStatus(current), errors.New("complete router setup before managing Tailscale component")
-		}
+		status, err = setTailscaleComponentStateLocked(enable, current, owned, ls)
+		return err
+	})
+	return status, err
+}
+
+func setTailscaleComponentStateLocked(enable bool, current Plan, owned bool, ls *nettxn.LockedStore) (tailscaleStatus, error) {
+	if owned && current.LinkOnly {
+		return readTailscaleStatus(current), errors.New("complete router setup before managing Tailscale component")
 	}
 
 	if enable {
-		if !tailscaleInstalled() {
+		if !tsInstalled() {
 			return readTailscaleStatus(current), errors.New("tailscale is not installed (run: sudo router-kit tailscale install)")
 		}
-		wasEnabled, wasActive := unitEnabled(tailscaleUnit), active(tailscaleUnit)
+		wasEnabled, wasActive := tsUnitEnabled(tailscaleUnit), tsUnitActive(tailscaleUnit)
 		if !wasEnabled {
-			if err := do("systemctl", "enable", tailscaleUnit); err != nil {
+			if err := tsDo("systemctl", "enable", tailscaleUnit); err != nil {
 				return readTailscaleStatus(current), err
 			}
 		}
 		if !wasActive {
-			if err := do("systemctl", "start", tailscaleUnit); err != nil {
+			if err := tsDo("systemctl", "start", tailscaleUnit); err != nil {
 				restoreUnitState(tailscaleUnit, wasEnabled, wasActive)
 				return readTailscaleStatus(current), err
 			}
 		}
 		waitTailscaleDaemon()
 		var st tailscaleStatus
-		raw, _ := runTimeout(4*time.Second, "", "tailscale", "status", "--json")
+		raw, _ := tsRunTimeout(4*time.Second, "", "tailscale", "status", "--json")
 		parseTailscaleStatusJSON([]byte(raw), nil, &st)
 		if st.BackendState == "Stopped" {
-			_, _ = runTimeout(6*time.Second, "", "tailscale", "up", "--accept-dns=false", "--timeout=4s")
+			_, _ = tsRunTimeout(6*time.Second, "", "tailscale", "up", "--accept-dns=false", "--timeout=4s")
 		}
 		if owned {
 			next := clonePlan(current)
@@ -321,7 +335,7 @@ func setTailscaleComponentState(enable bool) (tailscaleStatus, error) {
 				ts.Enabled = true
 				next.Config.Tailscale = &ts
 			}
-			if err := commitPlanDirect(next); err != nil {
+			if err := commitPlanDirect(next, ls); err != nil {
 				restoreUnitState(tailscaleUnit, wasEnabled, wasActive)
 				return readTailscaleStatus(current), err
 			}
@@ -331,18 +345,18 @@ func setTailscaleComponentState(enable bool) (tailscaleStatus, error) {
 	}
 
 	// Disable component and reclaim firewall exposure.
-	installed := tailscaleInstalled()
+	installed := tsInstalled()
 	wasEnabled, wasActive := false, false
 	if installed {
-		wasEnabled, wasActive = unitEnabled(tailscaleUnit), active(tailscaleUnit)
+		wasEnabled, wasActive = tsUnitEnabled(tailscaleUnit), tsUnitActive(tailscaleUnit)
 		if wasActive {
-			_, _ = runTimeout(5*time.Second, "", "tailscale", "down")
-			if err := do("systemctl", "stop", tailscaleUnit); err != nil {
+			_, _ = tsRunTimeout(5*time.Second, "", "tailscale", "down")
+			if err := tsDo("systemctl", "stop", tailscaleUnit); err != nil {
 				return readTailscaleStatus(current), err
 			}
 		}
 		if wasEnabled {
-			if err := do("systemctl", "disable", tailscaleUnit); err != nil {
+			if err := tsDo("systemctl", "disable", tailscaleUnit); err != nil {
 				restoreUnitState(tailscaleUnit, wasEnabled, wasActive)
 				return readTailscaleStatus(current), err
 			}
@@ -356,7 +370,7 @@ func setTailscaleComponentState(enable bool) (tailscaleStatus, error) {
 			ts.Enabled = false
 			next.Config.Tailscale = &ts
 		}
-		if err := commitPlanDirect(next); err != nil {
+		if err := commitPlanDirect(next, ls); err != nil {
 			if installed {
 				restoreUnitState(tailscaleUnit, wasEnabled, wasActive)
 			}

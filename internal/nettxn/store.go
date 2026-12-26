@@ -30,6 +30,13 @@ type Snapshot map[string]File
 
 // Dirs must be trusted, distinct directories. State is private to router-kit.
 type Store struct{ Netplan, State string }
+
+// LockedStore represents journal operations scoped to an already-held store lock.
+type LockedStore struct {
+	s   Store
+	j   *journal
+	err error
+}
 type change struct {
 	ID            string
 	Deadline      time.Time
@@ -123,12 +130,51 @@ func atomic(path string, f File) error {
 	}
 	return syncDir(dir)
 }
+
+// JournalWriteHook lets tests inject journal persistence failures while keeping
+// the real atomic writer as the next function. Production leaves it nil.
+var JournalWriteHook func(path string, f File, write func(string, File) error) error
+
+func (s Store) loadJournal(requireExists bool) (journal, error) {
+	f, e := read(filepath.Join(s.State, "journal.json"))
+	if e != nil {
+		if !requireExists && errors.Is(e, fs.ErrNotExist) {
+			return journal{}, nil
+		}
+		return journal{}, e
+	}
+	var j journal
+	if e = json.Unmarshal(f.Data, &j); e != nil {
+		return journal{}, e
+	}
+	if j.Original == nil || j.Current == nil || (j.Pending != nil && (j.Pending.ID == "" || j.Pending.After == nil || !equal(j.Current, j.Pending.Before))) {
+		return journal{}, errors.New("invalid journal")
+	}
+	return j, nil
+}
+
+func (l *LockedStore) reload(requireExists bool) error {
+	j, e := l.s.loadJournal(requireExists)
+	if e != nil {
+		*l.j = journal{}
+		l.err = e
+		return e
+	}
+	*l.j = j
+	l.err = nil
+	return nil
+}
+
 func (s Store) save(j *journal) error {
 	b, e := json.Marshal(j)
 	if e != nil {
 		return e
 	}
-	return atomic(filepath.Join(s.State, "journal.json"), File{b, 0600})
+	path := filepath.Join(s.State, "journal.json")
+	if JournalWriteHook != nil {
+		return JournalWriteHook(path, File{b, 0600}, atomic)
+	}
+	return atomic(path, File{b, 0600})
 }
 func (s Store) locked(fn func(*journal) error) error {
 	return s.withLock(syscall.LOCK_EX|syscall.LOCK_NB, fn)
@@ -149,19 +195,21 @@ func (s Store) withLock(flags int, fn func(*journal) error) error {
 	if e = syscall.Flock(int(d.Fd()), flags); e != nil {
 		return fmt.Errorf("transaction lock: %w", e)
 	}
-	var j journal
-	f, e := read(filepath.Join(s.State, "journal.json"))
-	if e == nil {
-		if e = json.Unmarshal(f.Data, &j); e != nil {
-			return e
-		}
-		if j.Original == nil || j.Current == nil || (j.Pending != nil && (j.Pending.ID == "" || j.Pending.After == nil || !equal(j.Current, j.Pending.Before))) {
-			return errors.New("invalid journal")
-		}
-	} else if !errors.Is(e, fs.ErrNotExist) {
+	j, e := s.loadJournal(false)
+	if e != nil {
 		return e
 	}
 	return fn(&j)
+}
+
+// WithLocked runs fn while holding the exclusive store lock and exposes the
+// already-locked journal operations on LockedStore. Callers must not retain the
+// LockedStore after fn returns. This lets composite operations keep the
+// documented lock ownership without reacquiring the OS lock.
+func (s Store) WithLocked(fn func(*LockedStore) error) error {
+	return s.withLock(syscall.LOCK_EX, func(j *journal) error {
+		return fn(&LockedStore{s: s, j: j})
+	})
 }
 
 // A crash can leave either version of each file. Refuse any third version
@@ -247,49 +295,67 @@ func (s Store) rollback(j *journal, r Runtime) error {
 func (s Store) Begin(before, after Snapshot, confirmedSource string, deadline time.Time, r Runtime) (string, error) {
 	var token string
 	err := s.locked(func(j *journal) error {
-		if j.Pending != nil {
-			return errors.New("pending transaction")
-		}
-		if !deadline.After(time.Now()) {
-			return errors.New("expired deadline")
-		}
-		if e := s.expect(before); e != nil {
-			return e
-		}
-		if j.Current != nil && !equal(j.Current, before) {
-			return ErrConflict
-		}
-		if _, ok := before[Managed]; ok && j.Current == nil {
-			return errors.New("unowned project file")
-		}
-		if f, ok := after[Managed]; !ok || f.Mode != 0600 || len(f.Data) == 0 {
-			return errors.New("invalid project file")
-		}
-		for k, f := range before {
-			if k == Managed || k == confirmedSource {
-				continue
-			}
-			g, ok := after[k]
-			if !ok || g.Mode != f.Mode || !bytes.Equal(g.Data, f.Data) {
-				return ErrConflict
-			}
-		}
-		for k := range after {
-			if _, ok := before[k]; !ok && k != Managed {
-				return ErrConflict
-			}
-		}
-		if confirmedSource != "" {
-			if _, ok := before[confirmedSource]; !ok || confirmedSource == Managed {
-				return ErrConflict
-			}
-			if f, ok := after[confirmedSource]; ok && f.Mode != before[confirmedSource].Mode {
-				return ErrConflict
-			}
-		}
-		return s.start(j, before, after, deadline, r, &token)
+		var e error
+		token, e = (&LockedStore{s: s, j: j}).Begin(before, after, confirmedSource, deadline, r)
+		return e
 	})
 	return token, err
+}
+
+// Begin performs the same validation and activation as Store.Begin while the
+// caller already holds the store lock.
+func (l *LockedStore) Begin(before, after Snapshot, confirmedSource string, deadline time.Time, r Runtime) (string, error) {
+	if l.err != nil {
+		return "", l.err
+	}
+	s, j := l.s, l.j
+	var token string
+	if j.Pending != nil {
+		return "", errors.New("pending transaction")
+	}
+	if !deadline.After(time.Now()) {
+		return "", errors.New("expired deadline")
+	}
+	if e := s.expect(before); e != nil {
+		return "", e
+	}
+	if j.Current != nil && !equal(j.Current, before) {
+		return "", ErrConflict
+	}
+	if _, ok := before[Managed]; ok && j.Current == nil {
+		return "", errors.New("unowned project file")
+	}
+	if f, ok := after[Managed]; !ok || f.Mode != 0600 || len(f.Data) == 0 {
+		return "", errors.New("invalid project file")
+	}
+	for k, f := range before {
+		if k == Managed || k == confirmedSource {
+			continue
+		}
+		g, ok := after[k]
+		if !ok || g.Mode != f.Mode || !bytes.Equal(g.Data, f.Data) {
+			return "", ErrConflict
+		}
+	}
+	for k := range after {
+		if _, ok := before[k]; !ok && k != Managed {
+			return "", ErrConflict
+		}
+	}
+	if confirmedSource != "" {
+		if _, ok := before[confirmedSource]; !ok || confirmedSource == Managed {
+			return "", ErrConflict
+		}
+		if f, ok := after[confirmedSource]; ok && f.Mode != before[confirmedSource].Mode {
+			return "", ErrConflict
+		}
+	}
+	wasInitialized := j.Current != nil
+	if e := s.start(j, before, after, deadline, r, &token); e != nil {
+		reloadErr := l.reload(wasInitialized)
+		return "", errors.Join(e, reloadErr)
+	}
+	return token, nil
 }
 
 // RestoreOriginal starts a confirmable transaction back to the pre-takeover
@@ -354,30 +420,46 @@ func (s Store) Confirm(token string, r Runtime) error {
 	// A networkd event may be auditing the change just made. Wait for its
 	// short inspection, then recheck the deadline under the same lock.
 	return s.withLock(syscall.LOCK_EX, func(j *journal) error {
-		p := j.Pending
-		if p == nil || p.ID != token || token == "" {
-			return errors.New("unknown transaction")
-		}
-		if p.Stopped {
-			return ErrManual
-		}
-		e := s.expect(p.After)
-		if e == nil {
-			e = r.Verify()
-		}
-		if e == nil {
-			e = s.expect(p.After)
-		}
-		if !time.Now().Before(p.Deadline) {
-			e = errors.Join(e, errors.New("confirmation timed out"))
-		}
-		if e != nil {
-			return errors.Join(e, s.rollback(j, r))
-		}
-		j.Current = p.After
-		j.Pending = nil
-		return s.save(j)
+		return (&LockedStore{s: s, j: j}).Confirm(token, r)
 	})
+}
+
+// Confirm performs the same verification and rollback as Store.Confirm while
+// the caller already holds the store lock.
+func (l *LockedStore) Confirm(token string, r Runtime) error {
+	if l.err != nil {
+		return l.err
+	}
+	s, j := l.s, l.j
+	p := j.Pending
+	if p == nil || p.ID != token || token == "" {
+		return errors.New("unknown transaction")
+	}
+	if p.Stopped {
+		return ErrManual
+	}
+	e := s.expect(p.After)
+	if e == nil {
+		e = r.Verify()
+	}
+	if e == nil {
+		e = s.expect(p.After)
+	}
+	if !time.Now().Before(p.Deadline) {
+		e = errors.Join(e, errors.New("confirmation timed out"))
+	}
+	if e != nil {
+		e = errors.Join(e, s.rollback(j, r))
+		reloadErr := l.reload(true)
+		return errors.Join(e, reloadErr)
+	}
+	j.Current = p.After
+	j.Pending = nil
+	if e := s.save(j); e != nil {
+		reloadErr := l.reload(true)
+		return errors.Join(e, reloadErr)
+	}
+	return nil
 }
 
 // Recover is invoked by the timeout job with its token, or at boot with
@@ -399,22 +481,62 @@ func (s Store) Recover(token string, boot bool, r Runtime) error {
 // Inspect holds the writer lock while a system hook checks the expected files.
 // Never consume a third-party replacement as committed policy.
 func (s Store) Inspect(check func(Snapshot, bool) error) error {
-	return s.withLock(syscall.LOCK_EX, func(j *journal) error {
-		if j.Current == nil {
-			return nil
+	return s.WithLocked(func(l *LockedStore) error {
+		return l.Inspect(check)
+	})
+}
+
+// Inspect performs the same journal/file consistency check as Store.Inspect
+// while the caller already holds the store lock.
+func (l *LockedStore) Inspect(check func(Snapshot, bool) error) error {
+	if l.err != nil {
+		return l.err
+	}
+	s, j := l.s, l.j
+	if j.Current == nil {
+		return nil
+	}
+	want := j.Current
+	if j.Pending != nil {
+		if j.Pending.Stopped {
+			return ErrManual
 		}
-		want := j.Current
-		if j.Pending != nil {
-			if j.Pending.Stopped {
-				return ErrManual
-			}
-			want = j.Pending.After
-		}
-		if e := s.expect(want); e != nil {
+		want = j.Pending.After
+	}
+	if e := s.expect(want); e != nil {
+		return e
+	}
+	return check(want, j.Pending != nil)
+}
+
+// InspectGuard validates the committed/pending snapshot while the store lock is
+// already held. Unlike Inspect, an uninitialized store (no journal/Current)
+// still invokes check with the live Netplan snapshot and initialized=false, so
+// component guards can keep the store->component lock order on unmanaged hosts
+// and see concurrent first-takeover as an ordinary locked transaction.
+func (l *LockedStore) InspectGuard(check func(files Snapshot, initialized, pending bool) error) error {
+	if l.err != nil {
+		return l.err
+	}
+	s, j := l.s, l.j
+	if j.Current == nil {
+		files, e := s.Snapshot()
+		if e != nil {
 			return e
 		}
-		return check(want, j.Pending != nil)
-	})
+		return check(files, false, j.Pending != nil)
+	}
+	want := j.Current
+	if j.Pending != nil {
+		if j.Pending.Stopped {
+			return ErrManual
+		}
+		want = j.Pending.After
+	}
+	if e := s.expect(want); e != nil {
+		return e
+	}
+	return check(want, true, j.Pending != nil)
 }
 
 // Retry is an explicit operator action after fixing a failed restoration.

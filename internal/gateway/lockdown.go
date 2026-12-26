@@ -110,7 +110,17 @@ func writeManagedState(wan, mode string) error {
 }
 
 func syncManagedMarkerAfterTxn() {
-	_ = store.Inspect(func(files nettxn.Snapshot, pending bool) error {
+	syncManagedMarkerAfterTxnLocked(nil)
+}
+
+func syncManagedMarkerAfterTxnLocked(ls *nettxn.LockedStore) {
+	inspect := func(check func(nettxn.Snapshot, bool) error) error {
+		if ls != nil {
+			return ls.Inspect(check)
+		}
+		return store.Inspect(check)
+	}
+	_ = inspect(func(files nettxn.Snapshot, pending bool) error {
 		if pending {
 			return nil
 		}

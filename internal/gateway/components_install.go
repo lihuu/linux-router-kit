@@ -17,6 +17,8 @@ import (
 	goruntime "runtime"
 	"strings"
 	"time"
+
+	"linux-router-kit/internal/nettxn"
 )
 
 const daeServiceUnitContent = `[Unit]
@@ -194,15 +196,19 @@ func enableComponent(name string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return withComponentGuard(func() error {
-		return enableComponentLocked(canon, out)
+	return withComponentGuardTxn(func(ls *nettxn.LockedStore, files nettxn.Snapshot) error {
+		return enableComponentLocked(canon, out, ls, files)
 	})
 }
 
-func enableComponentLocked(canon string, out io.Writer) error {
+func enableComponentLocked(canon string, out io.Writer, ls *nettxn.LockedStore, files nettxn.Snapshot) error {
 	switch canon {
 	case "tailscale":
-		st, err := setTailscaleComponentState(true)
+		current, owned, err := planFromComponentGuard(ls, files)
+		if err != nil {
+			return err
+		}
+		st, err := setTailscaleComponentStateLocked(true, current, owned, ls)
 		if err != nil {
 			return err
 		}
@@ -270,15 +276,19 @@ func disableComponent(name string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return withComponentGuard(func() error {
-		return disableComponentLocked(canon, out)
+	return withComponentGuardTxn(func(ls *nettxn.LockedStore, files nettxn.Snapshot) error {
+		return disableComponentLocked(canon, out, ls, files)
 	})
 }
 
-func disableComponentLocked(canon string, out io.Writer) error {
+func disableComponentLocked(canon string, out io.Writer, ls *nettxn.LockedStore, files nettxn.Snapshot) error {
 	switch canon {
 	case "tailscale":
-		if _, err := setTailscaleComponentState(false); err != nil {
+		current, owned, err := planFromComponentGuard(ls, files)
+		if err != nil {
+			return err
+		}
+		if _, err := setTailscaleComponentStateLocked(false, current, owned, ls); err != nil {
 			return err
 		}
 		if _, _, err := setComponentConsumerLocked(tailscaleUnit, "external-integration", false); err != nil {
@@ -332,12 +342,12 @@ func removeComponent(name string, purge bool, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return withComponentGuard(func() error {
-		return removeComponentLocked(canon, purge, out)
+	return withComponentGuardTxn(func(ls *nettxn.LockedStore, files nettxn.Snapshot) error {
+		return removeComponentLocked(canon, purge, out, ls, files)
 	})
 }
 
-func removeComponentLocked(canon string, purge bool, out io.Writer) error {
+func removeComponentLocked(canon string, purge bool, out io.Writer, ls *nettxn.LockedStore, files nettxn.Snapshot) error {
 	// Validate registry integrity and shared consumers before any destructive action.
 	if _, _, err := loadComponentConsumersLocked(); err != nil {
 		return err
@@ -351,7 +361,7 @@ func removeComponentLocked(canon string, purge bool, out io.Writer) error {
 			return formatConsumerBlockError(xrayService, "components", others)
 		}
 	}
-	if err := disableComponentLocked(canon, io.Discard); err != nil {
+	if err := disableComponentLocked(canon, io.Discard, ls, files); err != nil {
 		return err
 	}
 	switch canon {

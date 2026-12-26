@@ -22,7 +22,9 @@ import (
 
 const state = "/var/lib/linux-router-kit"
 const bin = "/usr/bin/router-kit"
-const cloud = "/etc/cloud/cloud.cfg.d/99-linux-router-kit.cfg"
+
+var cloud = "/etc/cloud/cloud.cfg.d/99-linux-router-kit.cfg"
+
 const cloudOff = "network: {config: disabled}\n"
 const dnsPath = "/run/linux-router-kit.conf"
 const dnsService = "linux-router-kit-dns.service"
@@ -34,6 +36,8 @@ var store = nettxn.Store{Netplan: "/etc/netplan", State: state}
 var (
 	sysRun           = run
 	sysDo            = do
+	sysDiscover      = router.Discover
+	checkRootDir     = "/run"
 	sysTextFile      = textFile
 	sysActive        = active
 	sysGlob          = filepath.Glob
@@ -250,7 +254,7 @@ func decode(f nettxn.File) (Plan, error) {
 	if e != nil || !bytes.Equal(f.Data, again.Data) {
 		return p, nettxn.ErrConflict
 	}
-	return p, matches(p.Config)
+	return p, sysMatches(p.Config)
 }
 func checkSources() error {
 	for _, glob := range []string{"/run/netplan/*.yaml", "/lib/netplan/*.yaml", "/etc/systemd/network/*.network", "/etc/NetworkManager/system-connections/*"} {
@@ -273,7 +277,7 @@ func checkSources() error {
 	return nil
 }
 func networkFile(n string) (string, error) {
-	out, e := run("", "networkctl", "status", n, "--json=short")
+	out, e := sysRun("", "networkctl", "status", n, "--json=short")
 	if e != nil {
 		return "", e
 	}
@@ -300,21 +304,21 @@ func Prepare(p Plan) (Preview, error) {
 	if e := checkSources(); e != nil {
 		return v, e
 	}
-	if e := matches(c); e != nil {
+	if e := sysMatches(c); e != nil {
 		return v, e
 	}
 	b, e := store.Snapshot()
 	if e != nil {
 		return v, e
 	}
-	inv, e := router.Discover(context.Background())
+	inv, e := sysDiscover(context.Background())
 	if e != nil {
 		return v, e
 	}
 	if len(c.LAN.Interfaces) == 0 {
 		return v, errors.New("LAN required")
 	}
-	if c.TailscaleEnabled() && !active("tailscaled.service") {
+	if c.TailscaleEnabled() && !sysActive("tailscaled.service") {
 		return v, errors.New("tailscaled.service required for tailscale")
 	}
 	if c.WAN.Mode == "pppoe" {
@@ -348,16 +352,16 @@ func Prepare(p Plan) (Preview, error) {
 		if _, e := os.Lstat(cloud); !os.IsNotExist(e) {
 			return v, errors.New("cloud-init override already present")
 		}
-		if textFile("/proc/sys/net/ipv4/ip_forward") != "0" {
+		if sysTextFile("/proc/sys/net/ipv4/ip_forward") != "0" {
 			return v, errors.New("existing forwarding")
 		}
-		rules, e := run("", "nft", "list", "ruleset")
+		rules, e := sysRun("", "nft", "list", "ruleset")
 		if e != nil {
 			return v, errors.New("existing or unreadable firewall")
 		}
 		if rules != "" {
-			tables, te := run("", "nft", "list", "tables")
-			if te != nil || !c.LAN.TailscaleManagement || !active("tailscaled.service") || !isTailscaleOnlyFirewall(tables, rules) {
+			tables, te := sysRun("", "nft", "list", "tables")
+			if te != nil || !c.LAN.TailscaleManagement || !sysActive("tailscaled.service") || !isTailscaleOnlyFirewall(tables, rules) {
 				return v, errors.New("existing or unreadable firewall")
 			}
 		}
@@ -378,10 +382,10 @@ func Prepare(p Plan) (Preview, error) {
 			continue
 		}
 		n := it.Name
-		if n == "dae0" && owned && active(daeService) {
+		if n == "dae0" && owned && sysActive(daeService) {
 			continue
 		}
-		if n == "tailscale0" && c.TailscaleEnabled() && active("tailscaled.service") {
+		if n == "tailscale0" && c.TailscaleEnabled() && sysActive("tailscaled.service") {
 			continue
 		}
 		if n == pppoeInterface && (c.WAN.Mode == "pppoe" || prevMode == "pppoe") {
@@ -399,13 +403,13 @@ func Prepare(p Plan) (Preview, error) {
 		if e != nil {
 			return v, e
 		}
-		writers = append(writers, f, textFile(f))
+		writers = append(writers, f, sysTextFile(f))
 		if owned || n == c.WAN.Interface {
 			if f != "/run/systemd/network/10-netplan-"+n+".network" {
 				return v, fmt.Errorf("unexpected network file %s", f)
 			}
 		} else if f != "" {
-			if f != "/run/systemd/network/zzzz-dracut-default.network" || !strings.Contains(textFile(f), "DHCP=yes") {
+			if f != "/run/systemd/network/zzzz-dracut-default.network" || !strings.Contains(sysTextFile(f), "DHCP=yes") {
 				return v, fmt.Errorf("unrecognized LAN fallback %s", f)
 			}
 			for _, a := range it.Addresses {
@@ -421,7 +425,7 @@ func Prepare(p Plan) (Preview, error) {
 			it.Sources = []string{f}
 		}
 	}
-	if owned && active(dnsService) {
+	if owned && sysActive(dnsService) {
 		if e := attributeDNS(&inv); e != nil {
 			return v, e
 		}
@@ -496,7 +500,7 @@ func (r runtime) Check(a nettxn.Snapshot) error {
 			return nettxn.ErrConflict
 		}
 	}
-	root, e := os.MkdirTemp("/run", "lrk-check-")
+	root, e := os.MkdirTemp(checkRootDir, "lrk-check-")
 	if e != nil {
 		return e
 	}
@@ -510,7 +514,7 @@ func (r runtime) Check(a nettxn.Snapshot) error {
 			return e
 		}
 	}
-	if e = do("netplan", "generate", "--root-dir", root); e != nil {
+	if e = sysDo("netplan", "generate", "--root-dir", root); e != nil {
 		return e
 	}
 	if f, ok := a[nettxn.Managed]; ok {
@@ -518,7 +522,7 @@ func (r runtime) Check(a nettxn.Snapshot) error {
 		if e != nil {
 			return e
 		}
-		if _, e = run(p.rules(), "nft", "--check", "-f", "-"); e != nil {
+		if _, e = sysRun(p.rules(), "nft", "--check", "-f", "-"); e != nil {
 			return e
 		}
 		if p.Proxy != nil {
@@ -534,7 +538,7 @@ func (r runtime) Check(a nettxn.Snapshot) error {
 			if bin == "" {
 				return errors.New("optional component 'dae' is not installed")
 			}
-			if do(bin, "validate", "-c", path) != nil {
+			if sysDo(bin, "validate", "-c", path) != nil {
 				return errors.New("dae rejected private configuration")
 			}
 		} else if p.CustomDAE != "" {
@@ -542,7 +546,7 @@ func (r runtime) Check(a nettxn.Snapshot) error {
 			if bin == "" {
 				return errors.New("optional component 'dae' is not installed")
 			}
-			if p.CustomDAE != customDAEFile || do(bin, "validate", "-c", customDAEFile) != nil {
+			if p.CustomDAE != customDAEFile || sysDo(bin, "validate", "-c", customDAEFile) != nil {
 				return errors.New("dae rejected custom configuration")
 			}
 		}
@@ -560,26 +564,26 @@ func (r runtime) Check(a nettxn.Snapshot) error {
 			}
 		}
 		if !p.LinkOnly {
-			_, e = run(addonDNS(p.dns()), "dnsmasq", "--test", "--conf-file=-")
+			_, e = sysRun(addonDNS(p.dns()), "dnsmasq", "--test", "--conf-file=-")
 			return e
 		}
 	}
 	return nil
 }
 func (r runtime) Arm(token string, end time.Time) error {
-	if !active("linux-router-kit-guard.service") {
+	if !sysActive("linux-router-kit-guard.service") {
 		return errors.New("install boot recovery first")
 	}
 	if e := capture(token); e != nil {
 		return e
 	}
-	return do("systemd-run", "--collect", "--unit=lrk-rollback-"+token, "--on-active="+fmt.Sprint(time.Until(end).Milliseconds()+250)+"ms", "--timer-property=AccuracySec=100ms", bin, "recover", token)
+	return sysDo("systemd-run", "--collect", "--unit=lrk-rollback-"+token, "--on-active="+fmt.Sprint(time.Until(end).Milliseconds()+250)+"ms", "--timer-property=AccuracySec=100ms", bin, "recover", token)
 }
 func capture(token string) error {
 	m := map[string]string{}
 	for _, cmd := range []string{"ip -j address", "ip -j route show table all", "nft list ruleset", "netplan get", "systemctl list-unit-files --type=service", "systemctl list-units --type=service --all", "sysctl net.ipv4.ip_forward net.ipv4.conf.all.send_redirects net.ipv4.conf.default.send_redirects net.ipv6.conf.all.forwarding"} {
 		a := strings.Fields(cmd)
-		out, e := run("", a[0], a[1:]...)
+		out, e := sysRun("", a[0], a[1:]...)
 		if e != nil {
 			return e
 		}
@@ -589,7 +593,7 @@ func capture(token string) error {
 	if e != nil {
 		return e
 	}
-	return private(state+"/"+token+".json", b)
+	return private(filepath.Join(store.State, token+".json"), b)
 }
 func suspendWAN() error {
 	if sysTextFile(ipv4ForwardPath) != "0" {
