@@ -263,3 +263,95 @@ func TestPPPoEDraftSaveAndRead(t *testing.T) {
 		t.Fatalf("unexpected draft: %+v", got)
 	}
 }
+
+func TestRemovePPPSecretsBlockCheckedAndSafeCleanup(t *testing.T) {
+	t.Run("untouched file without markers is byte-identical", func(t *testing.T) {
+		orig := "# custom\r\nalice * \"pw1\" *\r\n\r\n"
+		cleaned, changed, err := removePPPSecretsBlockChecked(orig)
+		if err != nil || changed || cleaned != orig {
+			t.Fatalf("got (%q, %v, %v), want (%q, false, nil)", cleaned, changed, err, orig)
+		}
+		noTrail := "bob * \"pw2\" *"
+		cleaned2, changed2, err2 := removePPPSecretsBlockChecked(noTrail)
+		if err2 != nil || changed2 || cleaned2 != noTrail {
+			t.Fatalf("got (%q, %v, %v), want (%q, false, nil)", cleaned2, changed2, err2, noTrail)
+		}
+	})
+
+	t.Run("removes valid block and preserves surrounding third-party lines", func(t *testing.T) {
+		orig := "top * \"t\" *\r\n" +
+			pppoeSecretBegin + "\n" +
+			"\"u\" lrk-wan \"p\" *\n" +
+			pppoeSecretEnd + "\n" +
+			"bottom * \"b\" *\r\n"
+		want := "top * \"t\" *\r\nbottom * \"b\" *\r\n"
+		cleaned, changed, err := removePPPSecretsBlockChecked(orig)
+		if err != nil || !changed || cleaned != want {
+			t.Fatalf("got (%q, %v, %v), want (%q, true, nil)", cleaned, changed, err, want)
+		}
+		// Repeated cleanup is a no-op.
+		cleaned2, changed2, err2 := removePPPSecretsBlockChecked(cleaned)
+		if err2 != nil || changed2 || cleaned2 != want {
+			t.Fatalf("repeat got (%q, %v, %v), want (%q, false, nil)", cleaned2, changed2, err2, want)
+		}
+	})
+
+	t.Run("malformed markers return errors without stripping entries", func(t *testing.T) {
+		cases := map[string]string{
+			"orphan end": "keep * \"pw\" *\n" + pppoeSecretEnd + "\n",
+			"unclosed begin": pppoeSecretBegin + "\nkeep * \"pw\" *\n",
+			"nested begin": pppoeSecretBegin + "\n" + pppoeSecretBegin + "\nkeep * \"pw\" *\n" + pppoeSecretEnd + "\n",
+		}
+		for name, content := range cases {
+			cleaned, changed, err := removePPPSecretsBlockChecked(content)
+			if err == nil || changed || cleaned != content {
+				t.Errorf("%s: got (%q, %v, %v), want unchanged content with error", name, cleaned, changed, err)
+			}
+			if _, merr := mergePPPSecretsBlockChecked(content, "u", "p"); merr == nil {
+				t.Errorf("%s: mergePPPSecretsBlockChecked expected error", name)
+			}
+		}
+	})
+
+	t.Run("cleanupPPPoEFiles skips rewrite when unchanged and leaves malformed file untouched", func(t *testing.T) {
+		origSecret := pppoeSecretFile
+		origPeer := pppoePeerFile
+		origPAP := pppoePAPSecretsFile
+		origCHAP := pppoeCHAPSecretsFile
+		origWaitOnline := pppoeWaitOnlineDropIn
+		t.Cleanup(func() {
+			pppoeSecretFile = origSecret
+			pppoePeerFile = origPeer
+			pppoePAPSecretsFile = origPAP
+			pppoeCHAPSecretsFile = origCHAP
+			pppoeWaitOnlineDropIn = origWaitOnline
+		})
+
+		tmp := t.TempDir()
+		pppoeSecretFile = filepath.Join(tmp, "pppoe.secret")
+		pppoePeerFile = filepath.Join(tmp, "peer")
+		pppoePAPSecretsFile = filepath.Join(tmp, "pap-secrets")
+		pppoeCHAPSecretsFile = filepath.Join(tmp, "chap-secrets")
+		pppoeWaitOnlineDropIn = filepath.Join(tmp, "wait.conf")
+
+		untouched := "thirdparty * \"keep\" *\r\n"
+		malformed := pppoeSecretBegin + "\nthirdparty * \"keep\" *\n"
+		if err := os.WriteFile(pppoePAPSecretsFile, []byte(untouched), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pppoeCHAPSecretsFile, []byte(malformed), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := cleanupPPPoEFiles(); err == nil {
+			t.Fatal("expected cleanupPPPoEFiles to return error on malformed chap-secrets")
+		}
+		gotPAP, _ := os.ReadFile(pppoePAPSecretsFile)
+		if string(gotPAP) != untouched {
+			t.Fatalf("untouched pap-secrets modified: got %q, want %q", string(gotPAP), untouched)
+		}
+		gotCHAP, _ := os.ReadFile(pppoeCHAPSecretsFile)
+		if string(gotCHAP) != malformed {
+			t.Fatalf("malformed chap-secrets modified: got %q, want %q", string(gotCHAP), malformed)
+		}
+	})
+}

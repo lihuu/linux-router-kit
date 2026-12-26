@@ -695,6 +695,25 @@ func hasChainLineContaining(lines []string, subs ...string) bool {
 	return false
 }
 
+func hasChainDropRule(lines []string, subs ...string) bool {
+	for _, s := range lines {
+		if !strings.HasSuffix(s, " drop") && s != "drop" {
+			continue
+		}
+		ok := true
+		for _, sub := range subs {
+			if !strings.Contains(s, sub) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
 func hasIPv6PinholeRule(forwardLines []string, matchMode, target, proto, portExpr string) bool {
 	portNeedle := proto + " dport " + portExpr + " "
 	for _, line := range forwardLines {
@@ -772,13 +791,25 @@ func checkGuardRules(p Plan, out string) error {
 		}
 	}
 
-	if p.Proxy != nil && (!strings.Contains(out, "chain protect_output") || !strings.Contains(out, "ip daddr !=")) {
-		return errors.New("missing independent proxy protection")
+	if p.Proxy != nil {
+		protectLines, ok := chains["protect_output"]
+		if !ok || !hasChainDropRule(protectLines, "ip daddr") {
+			return errors.New("missing independent proxy protection")
+		}
+		if !hasChainDropRule(forwardLines, "ip daddr !=") || !hasChainDropRule(forwardLines, "th dport 53") {
+			return errors.New("missing independent proxy protection")
+		}
 	}
-	if p.CustomDAE != "" && !strings.Contains(out, "th dport 53") {
-		return errors.New("missing independent DNS bypass protection")
+	if p.CustomDAE != "" {
+		subs := []string{"th dport 53"}
+		if len(p.Config.LAN.Interfaces) > 0 {
+			subs = append(subs, fmt.Sprintf("iifname %q", p.lan()))
+		}
+		if !hasChainDropRule(forwardLines, subs...) {
+			return errors.New("missing independent DNS bypass protection")
+		}
 	}
-	if !p.LinkOnly && !strings.Contains(out, "masquerade") {
+	if !p.LinkOnly && !hasChainLineContaining(chains["postrouting"], "masquerade") {
 		return errors.New("missing NAT")
 	}
 	if !p.LinkOnly && p.Config.WAN.Mode == "pppoe" {
@@ -801,8 +832,11 @@ func checkGuardRules(p Plan, out string) error {
 			return errors.New("missing PPPoE MSS clamp")
 		}
 	}
-	if !p.LinkOnly && hasActivePortForward(p.Config.PortForwards) && (!strings.Contains(out, "chain prerouting_nat") || !strings.Contains(out, "dnat")) {
-		return errors.New("missing port forwarding DNAT")
+	if !p.LinkOnly && hasActivePortForward(p.Config.PortForwards) {
+		natLines, ok := chains["prerouting_nat"]
+		if !ok || !hasChainLineContaining(natLines, "dnat") {
+			return errors.New("missing port forwarding DNAT")
+		}
 	}
 	if !p.LinkOnly && lanIPv6Active {
 		for _, rule := range p.Config.IPv6Rules {

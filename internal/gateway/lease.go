@@ -160,7 +160,7 @@ func reconcile() error {
 			}
 		}
 		if e = sysLink(p); e != nil {
-			if p.Config.WAN.Mode == "pppoe" && sysLanLink(p) == nil && !strings.Contains(e.Error(), "overlaps LAN") {
+			if sysLanLink(p) == nil && !strings.Contains(e.Error(), "overlaps LAN") {
 				if err := sysSuspendWAN(); err != nil {
 					return errors.Join(e, err)
 				}
@@ -169,7 +169,7 @@ func reconcile() error {
 						return errors.Join(e, err)
 					}
 				}
-				fmt.Fprintln(os.Stderr, "PPPoE WAN unavailable; forwarding suspended while LAN DHCP stays active:", e)
+				fmt.Fprintf(os.Stderr, "%s WAN unavailable; forwarding suspended while LAN DHCP stays active: %v\n", p.Config.WAN.Mode, e)
 				return nil
 			}
 			if err := sysQuiet(); err != nil {

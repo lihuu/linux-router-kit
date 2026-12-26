@@ -771,3 +771,127 @@ func TestReadIPv6Status(t *testing.T) {
 		}
 	})
 }
+
+func TestDHCP6CHookRenewRebindWithdrawal(t *testing.T) {
+	origState := ipv6StatePath
+	origLive := dhcp6cLivePlan
+	origRun := dhcp6cRun
+	origDo := dhcp6cDo
+	origNow := dhcp6cNow
+	t.Cleanup(func() {
+		ipv6StatePath = origState
+		dhcp6cLivePlan = origLive
+		dhcp6cRun = origRun
+		dhcp6cDo = origDo
+		dhcp6cNow = origNow
+	})
+
+	tmp := t.TempDir()
+	ipv6StatePath = filepath.Join(tmp, "ipv6-state.json")
+	dhcp6cNow = func() time.Time { return time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC) }
+
+	p := testIPv6Plan("dhcp", "auto", "slaac", boolPtr(true), 60, []string{"eth1"})
+	dhcp6cLivePlan = func() (Plan, bool, error) { return p, true, nil }
+
+	currentDNS := "Link 2 (eth0): 223.5.5.5 2400:3200::1"
+	var doCalls []string
+	dhcp6cRun = func(_ string, name string, args ...string) (string, error) {
+		if name == "resolvectl" && len(args) >= 2 && args[0] == "dns" {
+			return currentDNS, nil
+		}
+		return "", nil
+	}
+	dhcp6cDo = func(name string, args ...string) error {
+		doCalls = append(doCalls, name+" "+strings.Join(args, " "))
+		if name == "resolvectl" && len(args) >= 2 && args[0] == "dns" {
+			if len(args) == 3 && args[2] == "" {
+				currentDNS = "Link 2 (eth0): "
+			} else {
+				currentDNS = "Link 2 (eth0): " + strings.Join(args[2:], " ")
+			}
+		}
+		return nil
+	}
+
+	runEnv := func(kv map[string]string) {
+		t.Helper()
+		environ := make([]string, 0, len(kv))
+		for k, v := range kv {
+			environ = append(environ, k+"="+v)
+		}
+		if err := runDHCP6CHookWithEnv(func(k string) string { return kv[k] }, environ); err != nil {
+			t.Fatalf("hook(%s) failed: %v", kv["reason"], err)
+		}
+	}
+
+	// Seed active PD + DNS state.
+	if err := saveIPv6RuntimeState(ipv6RuntimeState{
+		Interface:      "eth0",
+		WANAddresses:   []string{"2001:db8:1::100"},
+		WANGateway:     "fe80::1",
+		WANDNS:         []string{"2400:3200::1"},
+		PDPrefix:       "2001:db8:2::/60",
+		PDLength:       60,
+		PDPreferredLft: 3600,
+		PDValidLft:     7200,
+		LANPrefixes:    []string{"2001:db8:2::/64"},
+		NoPDWarning:    false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. RENEW6 without PD and with DNS withdrawn (old_dhcp6_name_servers set, new empty).
+	doCalls = nil
+	runEnv(map[string]string{
+		"reason":                    "RENEW6",
+		"interface":                 "eth0",
+		"new_dhcp6_ia_na1_ia_addr1": "2001:db8:1::100",
+		"old_dhcp6_name_servers":    "2400:3200::1",
+	})
+	st := loadIPv6RuntimeState()
+	if st.PDPrefix != "" || st.PDLength != 0 || st.PDPreferredLft != 0 || st.PDValidLft != 0 || len(st.LANPrefixes) != 0 {
+		t.Fatalf("expected stale PD cleared on RENEW6, got %+v", st)
+	}
+	if !st.NoPDWarning {
+		t.Fatalf("expected NoPDWarning=true after PD withdrawal on RENEW6, got %+v", st)
+	}
+	if len(st.WANDNS) != 0 {
+		t.Fatalf("expected WANDNS cleared on RENEW6 DNS withdrawal, got %v", st.WANDNS)
+	}
+	if !slices.Contains(doCalls, "resolvectl dns eth0 223.5.5.5") {
+		t.Fatalf("expected IPv6 DNS cleared while preserving IPv4 DNS, got calls: %v", doCalls)
+	}
+	if !slices.Contains(doCalls, "systemctl kill -s HUP "+daemonService) {
+		t.Fatalf("expected SIGHUP after PD withdrawal, got calls: %v", doCalls)
+	}
+
+	// 2. INFORM6 must NOT wipe PD state even when pdExpected is true and IA_PD is absent.
+	if err := saveIPv6RuntimeState(ipv6RuntimeState{
+		Interface:    "eth0",
+		WANAddresses: []string{"2001:db8:1::100"},
+		PDPrefix:     "2001:db8:2::/60",
+		PDLength:     60,
+		LANPrefixes:  []string{"2001:db8:2::/64"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runEnv(map[string]string{
+		"reason":    "INFORM6",
+		"interface": "eth0",
+	})
+	st = loadIPv6RuntimeState()
+	if st.PDPrefix != "2001:db8:2::/60" || len(st.LANPrefixes) != 1 {
+		t.Fatalf("INFORM6 must not clear existing PD state, got %+v", st)
+	}
+
+	// 3. REBIND6 without PD also clears stale PD and sets NoPDWarning=true.
+	runEnv(map[string]string{
+		"reason":                    "REBIND6",
+		"interface":                 "eth0",
+		"new_dhcp6_ia_na1_ia_addr1": "2001:db8:1::100",
+	})
+	st = loadIPv6RuntimeState()
+	if st.PDPrefix != "" || len(st.LANPrefixes) != 0 || !st.NoPDWarning {
+		t.Fatalf("expected stale PD cleared and NoPDWarning=true on REBIND6, got %+v", st)
+	}
+}

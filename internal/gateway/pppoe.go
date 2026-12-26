@@ -209,32 +209,75 @@ nodetach
 `, c.WAN.Interface, pppoeInterface, escapePPPSecret(username), pppoeRemoteName, pppoeIPParam, mtu, mtu, ipv6Lines)
 }
 
-func removePPPSecretsBlock(existing string) string {
+func splitLinesKeepEnding(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var lines []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			lines = append(lines, s[start:i+1])
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		lines = append(lines, s[start:])
+	}
+	return lines
+}
+
+func removePPPSecretsBlockChecked(existing string) (cleaned string, changed bool, err error) {
+	if existing == "" {
+		return "", false, nil
+	}
 	var out []string
 	inBlock := false
-	for _, line := range strings.Split(strings.ReplaceAll(existing, "\r\n", "\n"), "\n") {
+	sawMarker := false
+	for i, line := range splitLinesKeepEnding(existing) {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == pppoeSecretBegin {
+		switch trimmed {
+		case pppoeSecretBegin:
+			if inBlock {
+				return existing, false, fmt.Errorf("malformed PPP secrets file: nested %q at line %d", pppoeSecretBegin, i+1)
+			}
 			inBlock = true
+			sawMarker = true
 			continue
-		}
-		if trimmed == pppoeSecretEnd {
+		case pppoeSecretEnd:
+			if !inBlock {
+				return existing, false, fmt.Errorf("malformed PPP secrets file: unexpected %q at line %d", pppoeSecretEnd, i+1)
+			}
 			inBlock = false
+			sawMarker = true
 			continue
 		}
 		if !inBlock {
 			out = append(out, line)
 		}
 	}
-	joined := strings.TrimRight(strings.Join(out, "\n"), "\n")
-	if joined == "" {
-		return ""
+	if inBlock {
+		return existing, false, fmt.Errorf("malformed PPP secrets file: unclosed %q marker", pppoeSecretBegin)
 	}
-	return joined + "\n"
+	if !sawMarker {
+		return existing, false, nil
+	}
+	return strings.Join(out, ""), true, nil
 }
 
-func mergePPPSecretsBlock(existing, username, password string) string {
-	base := removePPPSecretsBlock(existing)
+func removePPPSecretsBlock(existing string) string {
+	cleaned, _, err := removePPPSecretsBlockChecked(existing)
+	if err != nil {
+		return existing
+	}
+	return cleaned
+}
+
+func mergePPPSecretsBlockChecked(existing, username, password string) (string, error) {
+	base, _, err := removePPPSecretsBlockChecked(existing)
+	if err != nil {
+		return "", err
+	}
 	block := fmt.Sprintf("%s\n%s %s %s *\n%s\n",
 		pppoeSecretBegin,
 		escapePPPSecret(username),
@@ -243,9 +286,20 @@ func mergePPPSecretsBlock(existing, username, password string) string {
 		pppoeSecretEnd,
 	)
 	if base == "" {
-		return block
+		return block, nil
 	}
-	return base + block
+	if !strings.HasSuffix(base, "\n") {
+		base += "\n"
+	}
+	return base + block, nil
+}
+
+func mergePPPSecretsBlock(existing, username, password string) string {
+	updated, err := mergePPPSecretsBlockChecked(existing, username, password)
+	if err != nil {
+		return existing
+	}
+	return updated
 }
 
 func checkPPPoEBinariesImpl() error {
@@ -269,6 +323,22 @@ func syncPPPoEFiles(c router.Config) error {
 	if err != nil {
 		return err
 	}
+	type pendingSecretWrite struct {
+		path string
+		data []byte
+	}
+	secretWrites := make([]pendingSecretWrite, 0, 2)
+	for _, secretPath := range []string{pppoePAPSecretsFile, pppoeCHAPSecretsFile} {
+		raw, err := os.ReadFile(secretPath)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		updated, err := mergePPPSecretsBlockChecked(string(raw), c.WAN.PPPoE.Username, pw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", secretPath, err)
+		}
+		secretWrites = append(secretWrites, pendingSecretWrite{path: secretPath, data: []byte(updated)})
+	}
 	if err := os.MkdirAll(filepath.Dir(pppoePeerFile), 0755); err != nil {
 		return err
 	}
@@ -278,19 +348,14 @@ func syncPPPoEFiles(c router.Config) error {
 	if err := os.Chmod(pppoePeerFile, 0600); err != nil {
 		return err
 	}
-	for _, secretPath := range []string{pppoePAPSecretsFile, pppoeCHAPSecretsFile} {
-		if err := os.MkdirAll(filepath.Dir(secretPath), 0755); err != nil {
+	for _, sw := range secretWrites {
+		if err := os.MkdirAll(filepath.Dir(sw.path), 0755); err != nil {
 			return err
 		}
-		raw, err := os.ReadFile(secretPath)
-		if err != nil && !os.IsNotExist(err) {
+		if err := private(sw.path, sw.data); err != nil {
 			return err
 		}
-		updated := mergePPPSecretsBlock(string(raw), c.WAN.PPPoE.Username, pw)
-		if err := private(secretPath, []byte(updated)); err != nil {
-			return err
-		}
-		if err := os.Chmod(secretPath, 0600); err != nil {
+		if err := os.Chmod(sw.path, 0600); err != nil {
 			return err
 		}
 	}
@@ -341,8 +406,12 @@ func cleanupPPPoEFiles() error {
 			errs = append(errs, err)
 			continue
 		}
-		cleaned := removePPPSecretsBlock(string(raw))
-		if cleaned == string(raw) {
+		cleaned, changed, err := removePPPSecretsBlockChecked(string(raw))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", secretPath, err))
+			continue
+		}
+		if !changed {
 			continue
 		}
 		if err := private(secretPath, []byte(cleaned)); err != nil {

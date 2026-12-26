@@ -713,6 +713,12 @@ func runDHCP6CHookWithEnv(getenv func(string) string, environ []string) error {
 			}
 			if extractPD() {
 				st.NoPDWarning = false
+			} else if pdExpected && reason != "INFORM6" {
+				st.PDPrefix = ""
+				st.PDLength = 0
+				st.PDPreferredLft = 0
+				st.PDValidLft = 0
+				st.LANPrefixes = nil
 			}
 			rawDNS := extractDNS()
 			lanV6 := collectLANIPv6Prefixes(p, hasPlan, st)
@@ -720,6 +726,9 @@ func runDHCP6CHookWithEnv(getenv func(string) string, environ []string) error {
 				st.WANDNS = filtered
 				dnsToSync = filtered
 				syncDNS = true
+			} else if (reason == "RENEW6" || reason == "REBIND6") && strings.TrimSpace(getenv("old_dhcp6_name_servers")) != "" {
+				st.WANDNS = nil
+				clearDNS = true
 			}
 		}
 

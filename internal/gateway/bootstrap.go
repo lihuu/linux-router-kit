@@ -17,7 +17,30 @@ import (
 	"strings"
 	"time"
 
+	"linux-router-kit/internal/nettxn"
 	"linux-router-kit/internal/router"
+)
+
+var (
+	bootstrapLive     = live
+	bootstrapDiscover = router.Discover
+	bootstrapRun      = run
+	bootstrapDo       = do
+	bootstrapActive   = active
+	bootstrapPrepare  = Prepare
+	bootstrapCheck    = func(r runtime, after nettxn.Snapshot) error { return r.Check(after) }
+	bootstrapWriteState = writeManagedState
+	bootstrapSyncMarker = syncManagedMarkerAfterTxn
+	bootstrapBegin      = func(before, after nettxn.Snapshot, source string, deadline time.Time, r runtime) (string, error) {
+		return store.Begin(before, after, source, deadline, r)
+	}
+	bootstrapConfirm       = func(id string, r runtime) error { return store.Confirm(id, r) }
+	bootstrapWebInit       = webInit
+	bootstrapEnableCore    = enableCoreUnits
+	bootstrapRestartDaemon = func() error { return bootstrapDo("systemctl", "restart", daemonService) }
+	bootstrapDialTCP       = net.DialTimeout
+	bootstrapProbeTimeout  = 8 * time.Second
+	bootstrapProbeInterval = 150 * time.Millisecond
 )
 
 const (
@@ -741,28 +764,28 @@ func runBootstrap(args []string, out io.Writer) error {
 		return nil
 	}
 
-	if _, owned, e := live(); e != nil {
+	if _, owned, e := bootstrapLive(); e != nil {
 		return e
 	} else if owned && !opts.DryRun {
 		return errors.New("router-kit is already active; manage via Web UI (:8443), `configure`, or `uninstall --restore-original` first")
 	}
 
-	inv, err := router.Discover(context.Background())
+	inv, err := bootstrapDiscover(context.Background())
 	if err != nil {
 		return err
 	}
-	routeRaw, _ := run("", "ip", "-4", "-j", "route", "show", "default")
+	routeRaw, _ := bootstrapRun("", "ip", "-4", "-j", "route", "show", "default")
 	defaultRoutes, err := parseDefaultRoutes(routeRaw)
 	if err != nil {
 		return fmt.Errorf("decode default routes: %w", err)
 	}
-	ssRaw, _ := run("", "ss", "-H", "-tn", "state", "established", "(", "sport", "=", ":22", ")")
-	tsActive := active("tailscaled.service")
+	ssRaw, _ := bootstrapRun("", "ss", "-H", "-tn", "state", "established", "(", "sport", "=", ":22", ")")
+	tsActive := bootstrapActive("tailscaled.service")
 	daeValid := false
 	daeExec := resolveDAEExecutable()
 	if _, e := os.Stat(customDAEFile); e == nil {
 		if daeExec != "" {
-			daeValid = do(daeExec, "validate", "-c", customDAEFile) == nil
+			daeValid = bootstrapDo(daeExec, "validate", "-c", customDAEFile) == nil
 		}
 		if opts.DAE {
 			if daeExec == "" {
@@ -841,58 +864,83 @@ func runBootstrap(args []string, out io.Writer) error {
 		}
 	}
 
-	if err := enableCoreUnits(); err != nil {
+	if err := bootstrapEnableCore(); err != nil {
 		return err
 	}
 	plan := Plan{Config: bp.Config}
 	if bp.UseDAE {
 		plan.CustomDAE = customDAEFile
 	}
-	v, err := Prepare(plan)
+	v, err := bootstrapPrepare(plan)
 	if err != nil {
 		return err
 	}
 	r := runtime{preview: &v}
-	if err := r.Check(v.After); err != nil {
+	if err := bootstrapCheck(r, v.After); err != nil {
 		return err
 	}
-	if err := writeManagedState(bp.Config.WAN.Interface, bp.Config.WAN.Mode); err != nil {
+	if err := bootstrapWriteState(bp.Config.WAN.Interface, bp.Config.WAN.Mode); err != nil {
 		return err
 	}
-	id, err := store.Begin(v.Before, v.After, v.Source, time.Now().Add(120*time.Second), r)
+	id, err := bootstrapBegin(v.Before, v.After, v.Source, time.Now().Add(120*time.Second), r)
 	if err != nil {
-		syncManagedMarkerAfterTxn()
-		return err
-	}
-	if id != "" {
-		if err := store.Confirm(id, r); err != nil {
-			syncManagedMarkerAfterTxn()
-			return err
-		}
-	}
-	syncManagedMarkerAfterTxn()
-	if !opts.NoWeb {
-		if err := webInit(out); err != nil {
-			return err
-		}
-	}
-	if err := enableCoreUnits(); err != nil {
-		return err
-	}
-	if err := do("systemctl", "restart", daemonService); err != nil {
+		bootstrapSyncMarker()
 		return err
 	}
 	lanIP := netip.MustParsePrefix(bp.Config.LAN.AddressCIDR).Addr().String()
+	rollbackErr := func(step string, cause error) error {
+		rollbackHint := "120-second automatic rollback remains armed"
+		if id != "" {
+			rollbackHint = fmt.Sprintf("120-second automatic rollback remains armed (token %s)", id)
+		}
+		if cause != nil {
+			return fmt.Errorf("bootstrap management verification failed at %s: %w; %s", step, cause, rollbackHint)
+		}
+		return fmt.Errorf("bootstrap management verification failed at %s; %s", step, rollbackHint)
+	}
 	if !opts.NoWeb {
+		if err := bootstrapWebInit(out); err != nil {
+			return rollbackErr("web init", err)
+		}
+		if err := bootstrapEnableCore(); err != nil {
+			return rollbackErr("enable core units", err)
+		}
+		if err := bootstrapRestartDaemon(); err != nil {
+			return rollbackErr("restart daemon", err)
+		}
 		addr := net.JoinHostPort(lanIP, fmt.Sprint(webPort))
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if conn, err := net.DialTimeout("tcp", addr, 250*time.Millisecond); err == nil {
+		deadline := time.Now().Add(bootstrapProbeTimeout)
+		reachable := false
+		for {
+			if conn, err := bootstrapDialTCP("tcp", addr, 250*time.Millisecond); err == nil {
 				_ = conn.Close()
+				reachable = true
 				break
 			}
-			time.Sleep(150 * time.Millisecond)
+			if !time.Now().Before(deadline) {
+				break
+			}
+			time.Sleep(bootstrapProbeInterval)
 		}
+		if !reachable {
+			return rollbackErr(fmt.Sprintf("management port %s reachability probe", addr), nil)
+		}
+	} else {
+		if err := bootstrapEnableCore(); err != nil {
+			return rollbackErr("enable core units", err)
+		}
+		if err := bootstrapRestartDaemon(); err != nil {
+			return rollbackErr("restart daemon", err)
+		}
+	}
+	if id != "" {
+		if err := bootstrapConfirm(id, r); err != nil {
+			bootstrapSyncMarker()
+			return err
+		}
+	}
+	bootstrapSyncMarker()
+	if !opts.NoWeb {
 		fmt.Fprintf(out, "Bootstrap complete. Connect a LAN cable and open https://%s/ (or https://%s:%d/) (default admin / admin on first setup).\n", lanIP, lanIP, webPort)
 	} else {
 		fmt.Fprintf(out, "Bootstrap complete. LAN gateway %s active.\n", lanIP)

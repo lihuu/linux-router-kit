@@ -208,3 +208,101 @@ func TestNeedrestartProtected(t *testing.T) {
 		t.Fatal("incomplete drop-in must return false")
 	}
 }
+
+func TestReconcileWANOutageKeepsLANAliveForAllModes(t *testing.T) {
+	origStore := store
+	origLockdown := failClosedLockdown
+	origDecode := sysDecode
+	origCheckGuard := sysCheckGuard
+	origLink := sysLink
+	origLanLink := sysLanLink
+	origQuiet := sysQuiet
+	origSuspendWAN := sysSuspendWAN
+	origEnsureLANDNS := sysEnsureLANDNS
+	t.Cleanup(func() {
+		store = origStore
+		failClosedLockdown = origLockdown
+		sysDecode = origDecode
+		sysCheckGuard = origCheckGuard
+		sysLink = origLink
+		sysLanLink = origLanLink
+		sysQuiet = origQuiet
+		sysSuspendWAN = origSuspendWAN
+		sysEnsureLANDNS = origEnsureLANDNS
+	})
+
+	for _, tc := range []struct {
+		name         string
+		mode         string
+		linkErr      error
+		lanErr       error
+		wantQuiet    bool
+		wantSuspend  bool
+		wantLANDNS   bool
+	}{
+		{
+			name:        "dhcp wan outage keeps lan dhcp alive",
+			mode:        "dhcp",
+			linkErr:     errors.New("no default route"),
+			wantSuspend: true,
+			wantLANDNS:  true,
+		},
+		{
+			name:        "static wan outage keeps lan dhcp alive",
+			mode:        "static",
+			linkErr:     errors.New("no upstream DNS"),
+			wantSuspend: true,
+			wantLANDNS:  true,
+		},
+		{
+			name:        "pppoe wan outage keeps lan dhcp alive",
+			mode:        "pppoe",
+			linkErr:     errors.New("pppoe link down"),
+			wantSuspend: true,
+			wantLANDNS:  true,
+		},
+		{
+			name:      "wan overlaps lan still calls quiet",
+			mode:      "dhcp",
+			linkErr:   errors.New("WAN subnet overlaps LAN"),
+			wantQuiet: true,
+		},
+		{
+			name:      "broken lan link still calls quiet",
+			mode:      "static",
+			linkErr:   errors.New("no default route"),
+			lanErr:    errors.New("wrong LAN address"),
+			wantQuiet: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := setupReconcileTestStore(t, []byte("# managed\nnetwork:\n  version: 2\n"))
+			plan.Config.WAN.Mode = tc.mode
+			plan.CustomDAE = ""
+
+			var quietCalled, suspendCalled, lanDNSCalled, locked bool
+			failClosedLockdown = func(reason, wan string) error {
+				locked = true
+				return errors.New("lockdown:" + reason)
+			}
+			sysDecode = func(nettxn.File) (Plan, error) { return plan, nil }
+			sysCheckGuard = func(Plan) error { return nil }
+			sysLink = func(Plan) error { return tc.linkErr }
+			sysLanLink = func(Plan) error { return tc.lanErr }
+			sysQuiet = func() error { quietCalled = true; return nil }
+			sysSuspendWAN = func() error { suspendCalled = true; return nil }
+			sysEnsureLANDNS = func(Plan) error { lanDNSCalled = true; return nil }
+
+			if err := reconcile(); err != nil {
+				t.Fatalf("reconcile returned unexpected error: %v", err)
+			}
+			if locked {
+				t.Fatal("WAN outage must not trigger lockdown")
+			}
+			if quietCalled != tc.wantQuiet || suspendCalled != tc.wantSuspend || lanDNSCalled != tc.wantLANDNS {
+				t.Fatalf("got quiet=%v suspend=%v lanDNS=%v, want quiet=%v suspend=%v lanDNS=%v",
+					quietCalled, suspendCalled, lanDNSCalled, tc.wantQuiet, tc.wantSuspend, tc.wantLANDNS)
+			}
+		})
+	}
+}

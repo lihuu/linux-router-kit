@@ -2,10 +2,16 @@ package gateway
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
+	"linux-router-kit/internal/nettxn"
 	"linux-router-kit/internal/router"
 )
 
@@ -226,4 +232,184 @@ func TestBootstrapPPPoEPlanAndFlags(t *testing.T) {
 	if res.Config.WAN.Mode != "pppoe" || res.Config.WAN.PPPoE == nil || res.Config.WAN.PPPoE.Username != "user@isp" || res.Config.WAN.PPPoE.MTU != 1480 || pw != "secretpw1" {
 		t.Fatalf("unexpected interactive pppoe result: %+v pw=%q", res.Config.WAN, pw)
 	}
+}
+
+func setupRunBootstrapHooks(t *testing.T) *[]string {
+	t.Helper()
+	origLive := bootstrapLive
+	origDiscover := bootstrapDiscover
+	origRun := bootstrapRun
+	origActive := bootstrapActive
+	origPrepare := bootstrapPrepare
+	origCheck := bootstrapCheck
+	origWriteState := bootstrapWriteState
+	origSyncMarker := bootstrapSyncMarker
+	origBegin := bootstrapBegin
+	origConfirm := bootstrapConfirm
+	origWebInit := bootstrapWebInit
+	origEnableCore := bootstrapEnableCore
+	origRestart := bootstrapRestartDaemon
+	origDial := bootstrapDialTCP
+	origTimeout := bootstrapProbeTimeout
+	origInterval := bootstrapProbeInterval
+	t.Cleanup(func() {
+		bootstrapLive = origLive
+		bootstrapDiscover = origDiscover
+		bootstrapRun = origRun
+		bootstrapActive = origActive
+		bootstrapPrepare = origPrepare
+		bootstrapCheck = origCheck
+		bootstrapWriteState = origWriteState
+		bootstrapSyncMarker = origSyncMarker
+		bootstrapBegin = origBegin
+		bootstrapConfirm = origConfirm
+		bootstrapWebInit = origWebInit
+		bootstrapEnableCore = origEnableCore
+		bootstrapRestartDaemon = origRestart
+		bootstrapDialTCP = origDial
+		bootstrapProbeTimeout = origTimeout
+		bootstrapProbeInterval = origInterval
+	})
+
+	var events []string
+	inv := sampleInventory("192.168.1.50/24")
+	bootstrapLive = func() (Plan, bool, error) { return Plan{}, false, nil }
+	bootstrapDiscover = func(_ context.Context) (router.Inventory, error) { return inv, nil }
+	bootstrapRun = func(_ string, name string, args ...string) (string, error) {
+		if name == "ip" {
+			return `[{"dev":"enp1s0","gateway":"192.168.1.1"}]`, nil
+		}
+		return "", nil
+	}
+	bootstrapActive = func(string) bool { return false }
+	bootstrapPrepare = func(p Plan) (Preview, error) { return Preview{Plan: p}, nil }
+	bootstrapCheck = func(runtime, nettxn.Snapshot) error { return nil }
+	bootstrapWriteState = func(string, string) error { events = append(events, "writeState"); return nil }
+	bootstrapSyncMarker = func() { events = append(events, "syncMarker") }
+	bootstrapBegin = func(nettxn.Snapshot, nettxn.Snapshot, string, time.Time, runtime) (string, error) {
+		events = append(events, "begin")
+		return "tok-123", nil
+	}
+	bootstrapConfirm = func(id string, _ runtime) error {
+		events = append(events, "confirm:"+id)
+		return nil
+	}
+	bootstrapWebInit = func(io.Writer) error { events = append(events, "webInit"); return nil }
+	bootstrapEnableCore = func() error { events = append(events, "enableCore"); return nil }
+	bootstrapRestartDaemon = func() error { events = append(events, "restartDaemon"); return nil }
+	bootstrapDialTCP = func(string, string, time.Duration) (net.Conn, error) {
+		events = append(events, "dial")
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+	bootstrapProbeTimeout = 50 * time.Millisecond
+	bootstrapProbeInterval = 5 * time.Millisecond
+	return &events
+}
+
+func TestRunBootstrapDeferredConfirmation(t *testing.T) {
+	t.Run("probe failure leaves transaction unconfirmed", func(t *testing.T) {
+		events := setupRunBootstrapHooks(t)
+		bootstrapDialTCP = func(string, string, time.Duration) (net.Conn, error) {
+			*events = append(*events, "dial-fail")
+			return nil, errors.New("connection refused")
+		}
+		var out bytes.Buffer
+		err := runBootstrap([]string{"--yes", "--confirm-wan-disconnect"}, &out)
+		if err == nil {
+			t.Fatal("expected error when management probe fails")
+		}
+		if !strings.Contains(err.Error(), "120-second") || !strings.Contains(err.Error(), "tok-123") {
+			t.Fatalf("expected rollback and token hint in error, got %v", err)
+		}
+		if strings.Contains(out.String(), "Bootstrap complete") {
+			t.Fatalf("must not print Bootstrap complete on probe failure:\n%s", out.String())
+		}
+		for _, ev := range *events {
+			if strings.HasPrefix(ev, "confirm:") {
+				t.Fatalf("Confirm must NOT be called when probe fails (events=%v)", *events)
+			}
+		}
+	})
+
+	t.Run("webInit failure leaves transaction unconfirmed", func(t *testing.T) {
+		events := setupRunBootstrapHooks(t)
+		bootstrapWebInit = func(io.Writer) error {
+			*events = append(*events, "webInit-fail")
+			return errors.New("cert write failed")
+		}
+		var out bytes.Buffer
+		err := runBootstrap([]string{"--yes", "--confirm-wan-disconnect"}, &out)
+		if err == nil || !strings.Contains(err.Error(), "120-second") || !strings.Contains(err.Error(), "tok-123") {
+			t.Fatalf("expected rollback error with token, got %v", err)
+		}
+		if strings.Contains(out.String(), "Bootstrap complete") {
+			t.Fatalf("must not print Bootstrap complete on webInit failure:\n%s", out.String())
+		}
+		for _, ev := range *events {
+			if strings.HasPrefix(ev, "confirm:") {
+				t.Fatalf("Confirm must NOT be called when webInit fails (events=%v)", *events)
+			}
+		}
+	})
+
+	t.Run("daemon restart failure leaves transaction unconfirmed", func(t *testing.T) {
+		events := setupRunBootstrapHooks(t)
+		bootstrapRestartDaemon = func() error {
+			*events = append(*events, "restart-fail")
+			return errors.New("unit failed")
+		}
+		var out bytes.Buffer
+		err := runBootstrap([]string{"--yes", "--confirm-wan-disconnect"}, &out)
+		if err == nil || !strings.Contains(err.Error(), "120-second") || !strings.Contains(err.Error(), "tok-123") {
+			t.Fatalf("expected rollback error with token, got %v", err)
+		}
+		for _, ev := range *events {
+			if strings.HasPrefix(ev, "confirm:") {
+				t.Fatalf("Confirm must NOT be called when daemon restart fails (events=%v)", *events)
+			}
+		}
+	})
+
+	t.Run("no-web restart failure leaves transaction unconfirmed", func(t *testing.T) {
+		events := setupRunBootstrapHooks(t)
+		bootstrapRestartDaemon = func() error {
+			*events = append(*events, "restart-fail")
+			return errors.New("unit failed")
+		}
+		var out bytes.Buffer
+		err := runBootstrap([]string{"--yes", "--confirm-wan-disconnect", "--no-web"}, &out)
+		if err == nil || !strings.Contains(err.Error(), "120-second") || !strings.Contains(err.Error(), "tok-123") {
+			t.Fatalf("expected rollback error with token, got %v", err)
+		}
+		for _, ev := range *events {
+			if strings.HasPrefix(ev, "confirm:") {
+				t.Fatalf("Confirm must NOT be called when --no-web restart fails (events=%v)", *events)
+			}
+		}
+	})
+
+	t.Run("probe success confirms after dial and prints completion", func(t *testing.T) {
+		events := setupRunBootstrapHooks(t)
+		var out bytes.Buffer
+		if err := runBootstrap([]string{"--yes", "--confirm-wan-disconnect"}, &out); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out.String(), "Bootstrap complete") {
+			t.Fatalf("expected Bootstrap complete output, got:\n%s", out.String())
+		}
+		dialIdx, confirmIdx := -1, -1
+		for i, ev := range *events {
+			if ev == "dial" {
+				dialIdx = i
+			}
+			if ev == "confirm:tok-123" {
+				confirmIdx = i
+			}
+		}
+		if dialIdx < 0 || confirmIdx < 0 || confirmIdx <= dialIdx {
+			t.Fatalf("expected confirm after dial, got events=%v", *events)
+		}
+	})
 }
