@@ -36,7 +36,8 @@ if [ "${ROUTER_KIT_SKIP_WEB_BUILD:-0}" != "1" ] && [ -f "web/package.json" ]; th
 fi
 
 if [ -z "${ROUTER_KIT_BIN:-}" ]; then
- GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$stage/usr/bin/router-kit" ./cmd/router-kit
+ commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X linux-router-kit/internal/gateway.BuildVersion=$version -X linux-router-kit/internal/gateway.BuildCommit=$commit" -o "$stage/usr/bin/router-kit" ./cmd/router-kit
 else
  install -m755 "$ROUTER_KIT_BIN" "$stage/usr/bin/router-kit"
 fi

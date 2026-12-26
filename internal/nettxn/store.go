@@ -31,6 +31,34 @@ type Snapshot map[string]File
 // Dirs must be trusted, distinct directories. State is private to router-kit.
 type Store struct{ Netplan, State string }
 
+// PendingStatus describes the currently pending transaction without mutating state.
+type PendingStatus struct {
+	Active   bool      `json:"active"`
+	ID       string    `json:"id,omitempty"`
+	Deadline time.Time `json:"deadline,omitempty"`
+	Stopped  bool      `json:"stopped,omitempty"`
+}
+
+// PendingInfo reads journal.json in read-only mode without creating directories or acquiring locks.
+func (s Store) PendingInfo() (PendingStatus, error) {
+	j, err := s.loadJournal(false)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return PendingStatus{}, nil
+		}
+		return PendingStatus{}, err
+	}
+	if j.Pending == nil {
+		return PendingStatus{}, nil
+	}
+	return PendingStatus{
+		Active:   true,
+		ID:       j.Pending.ID,
+		Deadline: j.Pending.Deadline,
+		Stopped:  j.Pending.Stopped,
+	}, nil
+}
+
 // LockedStore represents journal operations scoped to an already-held store lock.
 type LockedStore struct {
 	s   Store

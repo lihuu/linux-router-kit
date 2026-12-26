@@ -139,10 +139,12 @@ export default function App() {
   // Preview / Apply / 120s rollback state
   const [proposal, setProposal] = useState<Plan | null>(null);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
+  const [pendingPPPoESecret, setPendingPPPoESecret] = useState("");
   const [applying, setApplying] = useState(false);
   const [pendingToken, setPendingToken] = useState("");
   const [pendingDeadline, setPendingDeadline] = useState(0);
   const [pendingSeconds, setPendingSeconds] = useState<number | null>(null);
+  const [pendingStopped, setPendingStopped] = useState(false);
   const [confirming, setConfirming] = useState(false);
 
   const trafficRef = useRef<TrafficPayload | null>(null);
@@ -237,6 +239,18 @@ export default function App() {
       setEditIPv6Rules(structuredClone(d.plan.Config.ipv6_rules || []));
       setEditMgmt(structuredClone(d.plan.Config.lan.management || []));
       setTsDraft(draftFromPlan(d.plan));
+      if (d.pending?.active && d.pending.token) {
+        const remSecs = Math.max(0, d.pending.remaining_seconds ?? 0);
+        setPendingToken(d.pending.token);
+        setPendingDeadline(Date.now() + remSecs * 1000);
+        setPendingSeconds(remSecs);
+        setPendingStopped(Boolean(d.pending.stopped));
+      } else {
+        setPendingToken("");
+        setPendingDeadline(0);
+        setPendingSeconds(null);
+        setPendingStopped(false);
+      }
       setAuthView((prev) => (prev === "pw" && parsePath(window.location.pathname)?.kind === "password" ? "pw" : null));
       setForcedPw(false);
       setNotice(d.error || "");
@@ -287,7 +301,7 @@ export default function App() {
     const tick = () => {
       const left = Math.max(0, Math.ceil((pendingDeadline - Date.now()) / 1000));
       setPendingSeconds(left);
-      if (left <= 0) {
+      if (left <= 0 && !pendingStopped) {
         setPendingToken("");
         setPendingDeadline(0);
         setPendingSeconds(null);
@@ -296,7 +310,7 @@ export default function App() {
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [pendingToken, pendingDeadline]);
+  }, [pendingToken, pendingDeadline, pendingStopped]);
 
   const handleSelectTab = (tab: TabKey) => {
     setActiveTab(tab);
@@ -307,6 +321,7 @@ export default function App() {
   const hideDiff = () => {
     setPreview(null);
     setProposal(null);
+    setPendingPPPoESecret("");
   };
 
   const buildBaseProposal = (): Plan => {
@@ -342,11 +357,18 @@ export default function App() {
     return p;
   };
 
-  const runPreview = async (nextProposal: Plan) => {
+  const runPreview = async (nextProposal: Plan, pppoeSecret = "") => {
     hideDiff();
-    const res = await api<PreviewResponse>("preview", { plan: nextProposal });
+    const inlineSecret =
+      pppoeSecret && nextProposal.Config.wan.mode === "pppoe" ? pppoeSecret : "";
+    const payload: Record<string, unknown> = { plan: nextProposal };
+    if (inlineSecret) {
+      payload.pppoe_password = inlineSecret;
+    }
+    const res = await api<PreviewResponse>("preview", payload);
     setProposal(nextProposal);
     setPreview(res);
+    setPendingPPPoESecret(inlineSecret);
   };
 
   const handleApply = async () => {
@@ -354,11 +376,15 @@ export default function App() {
     setApplying(true);
     setNotice("");
     try {
-      const r = await api<{ token?: string }>("apply", {
+      const payload: Record<string, unknown> = {
         plan: proposal,
         digest: preview.digest,
         disable_proxy: preview.disable_proxy,
-      });
+      };
+      if (pendingPPPoESecret && proposal.Config.wan.mode === "pppoe") {
+        payload.pppoe_password = pendingPPPoESecret;
+      }
+      const r = await api<{ token?: string }>("apply", payload);
       hideDiff();
       if (!r.token) {
         await refresh();
@@ -367,6 +393,7 @@ export default function App() {
       setPendingToken(r.token);
       setPendingDeadline(Date.now() + 120000);
       setPendingSeconds(120);
+      setPendingStopped(false);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
@@ -384,6 +411,7 @@ export default function App() {
       setPendingToken("");
       setPendingDeadline(0);
       setPendingSeconds(null);
+      setPendingStopped(false);
       await refresh();
       setNotice("配置已确认并永久保存。");
     } catch (err) {
@@ -479,8 +507,11 @@ export default function App() {
       notice={notice}
       onClearNotice={() => setNotice("")}
       pendingSeconds={pendingSeconds}
+      pendingStopped={pendingStopped}
       confirming={confirming}
       onConfirmPending={handleConfirmPending}
+      tlsCert={status?.tls_cert}
+      versionInfo={status?.version}
       theme={theme}
       onChangeTheme={handleThemeChange}
     >
@@ -514,13 +545,13 @@ export default function App() {
         <WanPage
           status={status}
           isActive={activeTab === "wan"}
-          onPreviewWan={async (nextWan: WANConfig, nextIPv6?: IPv6Config) => {
+          onPreviewWan={async (nextWan: WANConfig, nextIPv6?: IPv6Config, pppoeSecret?: string) => {
             const p = buildBaseProposal();
             p.Config.wan = nextWan;
             if (nextIPv6 !== undefined) {
               p.Config.ipv6 = nextIPv6;
             }
-            await runPreview(p);
+            await runPreview(p, pppoeSecret);
           }}
           onPreviewIPv6={async (nextIPv6?: IPv6Config) => {
             const p = buildBaseProposal();

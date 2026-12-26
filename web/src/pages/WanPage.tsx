@@ -35,7 +35,7 @@ export function WanPage({
 }: {
   status: StatusPayload;
   isActive: boolean;
-  onPreviewWan: (nextWan: WANConfig, nextIPv6?: IPv6Config) => Promise<void>;
+  onPreviewWan: (nextWan: WANConfig, nextIPv6?: IPv6Config, pppoeSecret?: string) => Promise<void>;
   onPreviewIPv6: (nextIPv6?: IPv6Config) => Promise<void>;
   onNotice: (msg: string) => void;
 }) {
@@ -107,7 +107,7 @@ export function WanPage({
     setV6WanMode((prev) => defaultV6WanMode(nextMode, prev));
   };
 
-  const buildNextWan = async (): Promise<WANConfig> => {
+  const buildNextWan = (): WANConfig => {
     const nextWan: WANConfig = { interface: wan.interface, mode };
     if (mode === "static") {
       nextWan.address_cidr = address.trim();
@@ -125,11 +125,6 @@ export function WanPage({
           throw new Error("PPPoE MTU 必须是 576–1492 的整数");
         }
         pppObj.mtu = mtuVal;
-      }
-      if (pppSecret) {
-        await api("pppoe_op", { pppoe_action: "set_secret", pppoe_password: pppSecret });
-        setPppSecret("");
-        setPppStatus((prev) => ({ ...prev, secret_configured: true }));
       }
       nextWan.pppoe = pppObj;
     }
@@ -225,11 +220,11 @@ export function WanPage({
     onNotice("");
     setBusy(true);
     try {
-      const nextWan = await buildNextWan();
+      const nextWan = buildNextWan();
       const shouldSyncV6 =
         v6Dirty || (Boolean(savedV6?.enabled) && mode !== wan.mode);
       const nextV6 = shouldSyncV6 ? buildNextIPv6(mode) : undefined;
-      await onPreviewWan(nextWan, nextV6);
+      await onPreviewWan(nextWan, nextV6, mode === "pppoe" ? pppSecret : "");
     } catch (err) {
       onNotice(err instanceof Error ? err.message : String(err));
     } finally {
@@ -248,8 +243,8 @@ export function WanPage({
       }
       const nextV6 = buildNextIPv6(mode);
       if (mode !== wan.mode) {
-        const nextWan = await buildNextWan();
-        await onPreviewWan(nextWan, nextV6);
+        const nextWan = buildNextWan();
+        await onPreviewWan(nextWan, nextV6, mode === "pppoe" ? pppSecret : "");
       } else {
         await onPreviewIPv6(nextV6);
       }

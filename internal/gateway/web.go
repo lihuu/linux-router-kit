@@ -22,7 +22,9 @@ import (
 	"io"
 	"io/fs"
 	"linux-router-kit/internal/netstate"
+	"linux-router-kit/internal/nettxn"
 	"linux-router-kit/internal/router"
+	"math"
 	"math/big"
 	"mime"
 	"net"
@@ -31,6 +33,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -472,8 +475,101 @@ func webPlan() (Plan, string, error) {
 	}
 	return p, "", errors.New("explicitly allow LAN tcp/8443 or tcp/443 in the management list first")
 }
+func buildWebCertSANs(p Plan) []net.IP {
+	seen := map[string]bool{}
+	var out []net.IP
+	addAddr := func(addr netip.Addr) {
+		if !addr.IsValid() || addr.Zone() != "" || addr.IsUnspecified() || addr.IsMulticast() {
+			return
+		}
+		addr = addr.Unmap()
+		if addr.Is6() && addr.IsLinkLocalUnicast() {
+			return
+		}
+		key := addr.String()
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, net.IP(addr.AsSlice()))
+	}
+	addStr := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" || strings.Contains(s, "%") {
+			return
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			addAddr(addr)
+		}
+	}
+	if pfx, err := netip.ParsePrefix(strings.TrimSpace(p.Config.LAN.AddressCIDR)); err == nil {
+		addAddr(pfx.Addr())
+	}
+	if p.Config.IPv6 != nil {
+		for _, rawPfx := range []string{p.Config.IPv6.LAN.StaticPrefix, func() string {
+			if p.Config.IPv6.LAN.ULAEnabled {
+				return p.Config.IPv6.LAN.ULAPrefix
+			}
+			return ""
+		}()} {
+			if rawPfx == "" {
+				continue
+			}
+			if pfx, err := netip.ParsePrefix(strings.TrimSpace(rawPfx)); err == nil {
+				gw := router.PrefixGatewayAddr(pfx)
+				if gw.IsValid() {
+					addAddr(gw.Addr())
+				}
+			}
+		}
+	}
+	if len(p.Config.LAN.Interfaces) > 0 {
+		for _, raw := range collectLANIPv6Addrs(p.lan()) {
+			addStr(raw)
+		}
+	}
+	if p.Config.LAN.TailscaleManagement {
+		ts := webReadTailscaleStatus(p)
+		for _, raw := range ts.TailscaleIPs {
+			addStr(raw)
+		}
+	}
+	return out
+}
+
+func readWebCertStatus(certPath string) map[string]any {
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		return map[string]any{"present": false}
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return map[string]any{"present": false}
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return map[string]any{"present": false}
+	}
+	now := time.Now()
+	notAfter := cert.NotAfter.UTC()
+	daysRemaining := int(math.Floor(notAfter.Sub(now).Hours() / 24))
+	expired := !now.Before(notAfter)
+	sanIPs := make([]string, 0, len(cert.IPAddresses))
+	for _, ip := range cert.IPAddresses {
+		sanIPs = append(sanIPs, ip.String())
+	}
+	return map[string]any{
+		"present":        true,
+		"not_after":      notAfter.Format(time.RFC3339),
+		"days_remaining": daysRemaining,
+		"expiring_soon":  daysRemaining <= 30,
+		"expired":        expired,
+		"san_ips":        sanIPs,
+	}
+}
+
 func webInit(w io.Writer) error {
-	_, ip, e := webPlan()
+	p, ip, e := webPlan()
 	if e != nil {
 		return e
 	}
@@ -491,7 +587,11 @@ func webInit(w io.Writer) error {
 	if e != nil {
 		return e
 	}
-	cert := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "Router Kit LAN"}, IPAddresses: []net.IP{net.ParseIP(ip)}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(1, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	sans := buildWebCertSANs(p)
+	if len(sans) == 0 {
+		sans = []net.IP{net.ParseIP(ip)}
+	}
+	cert := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "Router Kit LAN"}, IPAddresses: sans, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(2, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
 	if e != nil {
 		return e
@@ -678,10 +778,17 @@ var (
 	secretURIPattern = regexp.MustCompile(`(?i)\b(?:vless|vmess|trojan|ss|ssr|socks5h?|https?)://\S+`)
 	bearerPattern    = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
 
-	webPlanFn     = webPlan
-	webTextFile   = textFile
-	webRunTimeout = runTimeout
-	webReadLogs   = readLogs
+	webPlanFn              = webPlan
+	webTextFile            = textFile
+	webRunTimeout          = runTimeout
+	webReadLogs            = readLogs
+	webReadTailscaleStatus = readTailscaleStatus
+	webCertPath            = webdir + "/lan.crt"
+	webPrepareFn           = Prepare
+	webPrepareNoSecretFn   = preparePreviewNoSecret
+	webCheckFn             = func(r runtime, a nettxn.Snapshot) error { return r.Check(a) }
+	webCheckNoSecretFn     = checkPreviewNoSecret
+	webWriteManagedStateFn = writeManagedState
 )
 
 func readLogs(unit string, lines int) string {
@@ -1961,8 +2068,271 @@ func handleDiag(q request) (any, error) {
 	}
 }
 
+type pppoeSecretSnapshot struct {
+	existed bool
+	data    []byte
+	mode    os.FileMode
+}
+
+func snapshotPPPoESecret() (pppoeSecretSnapshot, error) {
+	info, err := os.Lstat(pppoeSecretFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return pppoeSecretSnapshot{}, nil
+		}
+		return pppoeSecretSnapshot{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return pppoeSecretSnapshot{}, errors.New("pppoe.secret must be a regular file")
+	}
+	data, err := os.ReadFile(pppoeSecretFile)
+	if err != nil {
+		return pppoeSecretSnapshot{}, err
+	}
+	return pppoeSecretSnapshot{existed: true, data: data, mode: info.Mode().Perm()}, nil
+}
+
+func restorePPPoESecret(snap pppoeSecretSnapshot) error {
+	if !snap.existed {
+		if err := os.Remove(pppoeSecretFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err := private(pppoeSecretFile, snap.data); err != nil {
+		return err
+	}
+	return os.Chmod(pppoeSecretFile, snap.mode)
+}
+
+// preparePreviewNoSecret mirrors Prepare without requiring pppoe.secret on disk,
+// allowing web preview to validate an unsaved PPPoE password with zero file writes.
+func preparePreviewNoSecret(p Plan) (Preview, error) {
+	var v Preview
+	c := p.Config
+	if e := checkSources(); e != nil {
+		return v, e
+	}
+	if e := sysMatches(c); e != nil {
+		return v, e
+	}
+	b, e := store.Snapshot()
+	if e != nil {
+		return v, e
+	}
+	inv, e := sysDiscover(context.Background())
+	if e != nil {
+		return v, e
+	}
+	if len(c.LAN.Interfaces) == 0 {
+		return v, errors.New("LAN required")
+	}
+	if c.TailscaleEnabled() && !sysActive("tailscaled.service") {
+		return v, errors.New("tailscaled.service required for tailscale")
+	}
+	if c.WAN.Mode == "pppoe" {
+		if e := pppoeBinaryCheck(); e != nil {
+			return v, e
+		}
+	}
+	if dhcp6cNeeded(p) {
+		if e := dhcpcdBinaryCheck(); e != nil {
+			return v, e
+		}
+	}
+	_, owned := b[nettxn.Managed]
+	if len(b) > 1 {
+		return v, errors.New("multiple Netplan sources require review")
+	}
+	source := ""
+	for n := range b {
+		if !owned {
+			source = n
+		}
+	}
+	prevMode := ""
+	if !owned {
+		if source != "50-cloud-init.yaml" && source != "00-installer-config.yaml" {
+			return v, errors.New("unrecognized initial source")
+		}
+		if _, e := os.Lstat(cloud); !os.IsNotExist(e) {
+			return v, errors.New("cloud-init override already present")
+		}
+		if sysTextFile("/proc/sys/net/ipv4/ip_forward") != "0" {
+			return v, errors.New("existing forwarding")
+		}
+		rules, e := sysRun("", "nft", "list", "ruleset")
+		if e != nil {
+			return v, errors.New("existing or unreadable firewall")
+		}
+		if rules != "" {
+			tables, te := sysRun("", "nft", "list", "tables")
+			if te != nil || !c.LAN.TailscaleManagement || !sysActive("tailscaled.service") || !isTailscaleOnlyFirewall(tables, rules) {
+				return v, errors.New("existing or unreadable firewall")
+			}
+		}
+	} else {
+		prev, e := decode(b[nettxn.Managed])
+		if e != nil {
+			return v, e
+		}
+		prevMode = prev.Config.WAN.Mode
+		if prev.Config.WAN.Interface != c.WAN.Interface || !slices.Equal(prev.Config.LAN.Interfaces, c.LAN.Interfaces) {
+			return v, errors.New("restore before changing interface roles")
+		}
+	}
+	var writers []string
+	for i := range inv.Interfaces {
+		it := &inv.Interfaces[i]
+		if it.Name == "lo" {
+			continue
+		}
+		n := it.Name
+		if n == "dae0" && owned && sysActive(daeService) {
+			continue
+		}
+		if n == "tailscale0" && c.TailscaleEnabled() && sysActive("tailscaled.service") {
+			continue
+		}
+		if n == pppoeInterface && (c.WAN.Mode == "pppoe" || prevMode == "pppoe") {
+			continue
+		}
+		if n == router.Bridge && owned && len(c.LAN.Interfaces) > 1 {
+			if it.Kind != "bridge" {
+				return v, nettxn.ErrConflict
+			}
+			it.Ownership = "managed"
+		} else if n != c.WAN.Interface && !slices.Contains(c.LAN.Interfaces, n) {
+			return v, fmt.Errorf("unmanaged device %s on dedicated router", n)
+		}
+		f, e := networkFile(n)
+		if e != nil {
+			return v, e
+		}
+		writers = append(writers, f, sysTextFile(f))
+		if owned || n == c.WAN.Interface {
+			if f != "/run/systemd/network/10-netplan-"+n+".network" {
+				return v, fmt.Errorf("unexpected network file %s", f)
+			}
+		} else if f != "" {
+			if f != "/run/systemd/network/zzzz-dracut-default.network" || !strings.Contains(sysTextFile(f), "DHCP=yes") {
+				return v, fmt.Errorf("unrecognized LAN fallback %s", f)
+			}
+			for _, a := range it.Addresses {
+				if !strings.HasPrefix(a, "fe80:") {
+					return v, fmt.Errorf("LAN already has address %s", a)
+				}
+			}
+		}
+		it.Ownership = "managed"
+		if !owned {
+			it.Ownership = "migratable"
+			it.LosslessMigration = true
+			it.Sources = []string{f}
+		}
+	}
+	if owned && sysActive(dnsService) {
+		if e := attributeDNS(&inv); e != nil {
+			return v, e
+		}
+	}
+	a := nettxn.Snapshot{}
+	if !owned {
+		rest, e := nettxn.Detach(b[source].Data, map[string]string{c.WAN.Interface: c.ExpectedMAC[c.WAN.Interface]})
+		if e != nil {
+			return v, e
+		}
+		if len(rest) != 0 {
+			return v, errors.New("additional definitions require review")
+		}
+	}
+	a[nettxn.Managed], e = encode(p, inv)
+	if e != nil {
+		return v, e
+	}
+	digest, _ := json.Marshal([]any{b, a, writers, inv.Interfaces})
+	return Preview{fmt.Sprintf("%x", sha256.Sum256(digest)), source, b, a, p}, nil
+}
+
+// checkPreviewNoSecret mirrors runtime.Check without reading pppoe.secret from disk.
+func checkPreviewNoSecret(preview Preview) error {
+	v, e := preparePreviewNoSecret(preview.Plan)
+	if e != nil {
+		return e
+	}
+	if v.Digest != preview.Digest {
+		return nettxn.ErrConflict
+	}
+	root, e := os.MkdirTemp(checkRootDir, "lrk-check-")
+	if e != nil {
+		return e
+	}
+	defer os.RemoveAll(root)
+	dir := filepath.Join(root, "etc/netplan")
+	if e = os.MkdirAll(dir, 0700); e != nil {
+		return e
+	}
+	for n, f := range preview.After {
+		if e = private(filepath.Join(dir, n), f.Data); e != nil {
+			return e
+		}
+	}
+	if e = sysDo("netplan", "generate", "--root-dir", root); e != nil {
+		return e
+	}
+	if f, ok := preview.After[nettxn.Managed]; ok {
+		p, e := decode(f)
+		if e != nil {
+			return e
+		}
+		if _, e = sysRun(p.rules(), "nft", "--check", "-f", "-"); e != nil {
+			return e
+		}
+		if p.Proxy != nil {
+			text, e := p.daeConfig()
+			if e != nil {
+				return e
+			}
+			path := filepath.Join(root, "check.dae")
+			if e = private(path, []byte(text)); e != nil {
+				return e
+			}
+			bin := resolveDAEExecutable()
+			if bin == "" {
+				return errors.New("optional component 'dae' is not installed")
+			}
+			if sysDo(bin, "validate", "-c", path) != nil {
+				return errors.New("dae rejected private configuration")
+			}
+		} else if p.CustomDAE != "" {
+			bin := resolveDAEExecutable()
+			if bin == "" {
+				return errors.New("optional component 'dae' is not installed")
+			}
+			if p.CustomDAE != customDAEFile || sysDo(bin, "validate", "-c", customDAEFile) != nil {
+				return errors.New("dae rejected custom configuration")
+			}
+		}
+		if p.Config.WAN.Mode == "pppoe" {
+			if e = pppoeBinaryCheck(); e != nil {
+				return e
+			}
+		}
+		if dhcp6cNeeded(p) {
+			if e = dhcpcdBinaryCheck(); e != nil {
+				return e
+			}
+		}
+		if !p.LinkOnly {
+			_, e = sysRun(addonDNS(p.dns()), "dnsmasq", "--test", "--conf-file=-")
+			return e
+		}
+	}
+	return nil
+}
+
 func webChange(q request) (any, error) {
-	current, _, e := webPlan()
+	current, _, e := webPlanFn()
 	if e != nil {
 		return nil, e
 	}
@@ -1982,26 +2352,75 @@ func webChange(q request) (any, error) {
 	if current.CustomDAE != "" && q.Plan.Proxy != nil {
 		return nil, errors.New("cannot replace custom DAE from web UI")
 	}
-	v, e := Prepare(q.Plan)
+	hasInlineSecret := q.PPPoEPassword != "" && c.WAN.Mode == "pppoe"
+	if hasInlineSecret {
+		if err := validatePPPoEPassword(q.PPPoEPassword); err != nil {
+			return nil, err
+		}
+	}
+	if q.Action == "preview" {
+		useNoSecret := hasInlineSecret && !hasPPPoESecret()
+		var v Preview
+		if useNoSecret {
+			v, e = webPrepareNoSecretFn(q.Plan)
+		} else {
+			v, e = webPrepareFn(q.Plan)
+		}
+		if e != nil {
+			return nil, e
+		}
+		disable := (current.Proxy != nil || current.CustomDAE != "") && q.Plan.Proxy == nil && q.Plan.CustomDAE == ""
+		if useNoSecret {
+			if e = webCheckNoSecretFn(v); e != nil {
+				return nil, e
+			}
+		} else {
+			r := runtime{preview: &v}
+			if e = webCheckFn(r, v.After); e != nil {
+				return nil, e
+			}
+		}
+		return map[string]any{"digest": v.Digest, "before": current, "after": q.Plan, "disable_proxy": disable}, nil
+	}
+	var restoreSecret func()
+	if hasInlineSecret {
+		snap, err := snapshotPPPoESecret()
+		if err != nil {
+			return nil, err
+		}
+		if err := savePPPoESecret(q.PPPoEPassword); err != nil {
+			return nil, err
+		}
+		restoreSecret = func() {
+			_ = restorePPPoESecret(snap)
+		}
+	}
+	v, e := webPrepareFn(q.Plan)
 	if e != nil {
+		if restoreSecret != nil {
+			restoreSecret()
+		}
 		return nil, e
 	}
 	r := runtime{preview: &v}
 	disable := (current.Proxy != nil || current.CustomDAE != "") && q.Plan.Proxy == nil && q.Plan.CustomDAE == ""
-	if q.Action == "preview" {
-		if e = r.Check(v.After); e != nil {
-			return nil, e
-		}
-		return map[string]any{"digest": v.Digest, "before": current, "after": q.Plan, "disable_proxy": disable}, nil
-	}
 	if q.Digest != v.Digest || q.Disable != disable {
+		if restoreSecret != nil {
+			restoreSecret()
+		}
 		return nil, errors.New("preview expired or missing confirmation")
 	}
-	if err := writeManagedState(c.WAN.Interface, c.WAN.Mode); err != nil {
+	if err := webWriteManagedStateFn(c.WAN.Interface, c.WAN.Mode); err != nil {
+		if restoreSecret != nil {
+			restoreSecret()
+		}
 		return nil, err
 	}
 	id, e := store.Begin(v.Before, v.After, v.Source, time.Now().Add(120*time.Second), r)
 	if e != nil {
+		if restoreSecret != nil {
+			restoreSecret()
+		}
 		syncManagedMarkerAfterTxn()
 	}
 	return map[string]string{"token": id}, e
@@ -2088,6 +2507,23 @@ func api(q request) (any, error) {
 			"ssh_audit":      auditSSH(),
 			"web_auth":       map[string]bool{"legacy_token_active": len(strings.TrimSpace(webTextFile(webdir+"/token"))) >= 40},
 			"leases":         parseLeases(webTextFile(leaseFile), p.Config.LAN.StaticLeases),
+			"tls_cert":       readWebCertStatus(webCertPath),
+			"version":        VersionInfo(),
+		}
+		if pend, pendErr := store.PendingInfo(); pendErr == nil && pend.Active {
+			remSecs := int64(math.Ceil(time.Until(pend.Deadline).Seconds()))
+			if remSecs < 0 {
+				remSecs = 0
+			}
+			result["pending"] = map[string]any{
+				"active":            true,
+				"token":             pend.ID,
+				"deadline_unix":     pend.Deadline.Unix(),
+				"remaining_seconds": remSecs,
+				"stopped":           pend.Stopped,
+			}
+		} else {
+			result["pending"] = nil
 		}
 		inv.addToStatus(result)
 		return result, nil

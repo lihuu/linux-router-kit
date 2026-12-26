@@ -286,6 +286,29 @@ export interface WebAuthInfo {
   legacy_token_active?: boolean;
 }
 
+export interface PendingTransactionStatus {
+  active: boolean;
+  token?: string;
+  deadline_unix?: number;
+  remaining_seconds?: number;
+  stopped?: boolean;
+}
+
+export interface WebTLSCertStatus {
+  present?: boolean;
+  not_after?: string;
+  days_remaining?: number;
+  expiring_soon?: boolean;
+  expired?: boolean;
+  san_ips?: string[];
+}
+
+export interface VersionInfo {
+  version: string;
+  commit?: string;
+  date?: string;
+}
+
 export interface StatusPayload {
   plan: Plan;
   links: string;
@@ -311,6 +334,9 @@ export interface StatusPayload {
   ssh_audit: SSHAudit;
   web_auth: WebAuthInfo;
   leases: LeaseEntry[];
+  pending?: PendingTransactionStatus | null;
+  tls_cert?: WebTLSCertStatus;
+  version?: VersionInfo;
 }
 
 export interface IfaceTraffic {

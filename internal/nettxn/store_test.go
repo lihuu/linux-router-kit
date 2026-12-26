@@ -583,3 +583,76 @@ func TestLockedStoreCorruptJournalReloadFailsClosed(t *testing.T) {
 		must(t, err)
 	})
 }
+
+func TestPendingInfo(t *testing.T) {
+	t.Run("no-state-dir-is-read-only", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "does-not-exist")
+		s := Store{Netplan: t.TempDir(), State: missing}
+		got, err := s.PendingInfo()
+		must(t, err)
+		if got.Active || got.ID != "" || !got.Deadline.IsZero() || got.Stopped {
+			t.Fatalf("expected empty pending status, got %+v", got)
+		}
+		if _, statErr := os.Stat(missing); !os.IsNotExist(statErr) {
+			t.Fatalf("PendingInfo must not create state dir, stat err=%v", statErr)
+		}
+	})
+
+	t.Run("committed-no-pending", func(t *testing.T) {
+		s, b, a := lab(t)
+		r := new(runtimeStub)
+		tok, err := s.Begin(b, a, src, later(), r)
+		must(t, err)
+		must(t, s.Confirm(tok, r))
+		got, err := s.PendingInfo()
+		must(t, err)
+		if got.Active || got.ID != "" || !got.Deadline.IsZero() || got.Stopped {
+			t.Fatalf("expected no active pending after confirm, got %+v", got)
+		}
+	})
+
+	t.Run("active-pending", func(t *testing.T) {
+		s, b, a := lab(t)
+		r := new(runtimeStub)
+		dl := time.Now().Add(2 * time.Minute).Round(time.Second)
+		tok, err := s.Begin(b, a, src, dl, r)
+		must(t, err)
+		got, err := s.PendingInfo()
+		must(t, err)
+		if !got.Active || got.ID != tok || !got.Deadline.Equal(dl) || got.Stopped {
+			t.Fatalf("unexpected active pending status: got %+v want id=%q dl=%v", got, tok, dl)
+		}
+	})
+
+	t.Run("stopped-pending", func(t *testing.T) {
+		s, b, a := lab(t)
+		r := new(runtimeStub)
+		dl := time.Now().Add(2 * time.Minute).Round(time.Second)
+		tok, err := s.Begin(b, a, src, dl, r)
+		must(t, err)
+		r.fail = "restore"
+		if err := s.Recover("", true, r); !errors.Is(err, ErrManual) {
+			t.Fatalf("expected ErrManual, got %v", err)
+		}
+		got, err := s.PendingInfo()
+		must(t, err)
+		if !got.Active || got.ID != tok || !got.Deadline.Equal(dl) || !got.Stopped {
+			t.Fatalf("unexpected stopped pending status: got %+v want id=%q stopped=true", got, tok)
+		}
+	})
+
+	t.Run("corrupt-journal-returns-error", func(t *testing.T) {
+		s, _, _ := lab(t)
+		raw := []byte("{broken")
+		jpath := filepath.Join(s.State, "journal.json")
+		must(t, os.WriteFile(jpath, raw, 0600))
+		if _, err := s.PendingInfo(); err == nil {
+			t.Fatal("expected error for corrupt journal")
+		}
+		after, err := os.ReadFile(jpath)
+		must(t, err)
+		if string(after) != string(raw) {
+			t.Fatalf("PendingInfo mutated corrupt journal: %q", string(after))
+		}
+	})
+}

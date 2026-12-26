@@ -27,7 +27,7 @@ import {
   PRIMARY_OPTIONS,
   type ThemeState,
 } from "../lib/theme";
-import type { TabKey } from "../types";
+import type { TabKey, VersionInfo, WebTLSCertStatus } from "../types";
 
 export const TAB_TITLES: Record<TabKey, string> = {
   overview: "系统概览",
@@ -63,8 +63,11 @@ export function AppShell({
   notice,
   onClearNotice,
   pendingSeconds,
+  pendingStopped,
   confirming,
   onConfirmPending,
+  tlsCert,
+  versionInfo,
   theme,
   onChangeTheme,
   children,
@@ -82,8 +85,11 @@ export function AppShell({
   notice: string;
   onClearNotice: () => void;
   pendingSeconds: number | null;
+  pendingStopped?: boolean;
   confirming: boolean;
   onConfirmPending: () => void;
+  tlsCert?: WebTLSCertStatus;
+  versionInfo?: VersionInfo;
   theme: ThemeState;
   onChangeTheme: (next: ThemeState) => void;
   children: ReactNode;
@@ -469,6 +475,16 @@ export function AppShell({
                       {guardError ? "请核查" : "正常"}
                     </span>
                   </div>
+                  {versionInfo?.version && (
+                    <div
+                      className="text-secondary font-mono-num text-center mt-2 opacity-75"
+                      style={{ fontSize: "0.7rem" }}
+                      title={versionInfo.commit ? `commit ${versionInfo.commit}` : undefined}
+                    >
+                      v{versionInfo.version.replace(/^v/, "")}
+                      {versionInfo.commit ? ` (${versionInfo.commit})` : ""}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -606,21 +622,39 @@ export function AppShell({
               </div>
             )}
 
+            {(tlsCert?.expired || tlsCert?.expiring_soon) && (
+              <div className="alert alert-warning d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3 py-2" role="status">
+                <div className="small">
+                  {tlsCert.expired
+                    ? "控制台 TLS 证书已过期，请在路由器终端执行 router-kit web-init 重新签发并重启 Web 服务。"
+                    : `控制台 TLS 证书将在 ${Math.max(0, tlsCert.days_remaining ?? 0)} 天内过期，建议在路由器终端执行 router-kit web-init 更新。`}
+                </div>
+              </div>
+            )}
+
             {pendingSeconds !== null && (
               <div className="alert alert-important alert-warning d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
                 <div className="fw-semibold">
-                  已应用临时配置，请在{" "}
-                  <span className="font-mono-num">{pendingSeconds}</span>{" "}
-                  秒内通过新连接验证并确认，否则将自动回滚。
+                  {pendingStopped ? (
+                    "自动恢复已停止，请在控制台核对 journal 与 Netplan 状态。"
+                  ) : (
+                    <>
+                      已应用临时配置，请在{" "}
+                      <span className="font-mono-num">{pendingSeconds}</span>{" "}
+                      秒内通过新连接验证并确认，否则将自动回滚。
+                    </>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-light text-dark fw-semibold"
-                  onClick={onConfirmPending}
-                  disabled={confirming}
-                >
-                  {confirming ? "确认中…" : "已从新连接验证，确认保存配置"}
-                </button>
+                {!pendingStopped && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-light text-dark fw-semibold"
+                    onClick={onConfirmPending}
+                    disabled={confirming}
+                  >
+                    {confirming ? "确认中…" : "已从新连接验证，确认保存配置"}
+                  </button>
+                )}
               </div>
             )}
 

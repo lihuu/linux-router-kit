@@ -1,10 +1,20 @@
 package gateway
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"io/fs"
 	"linux-router-kit/internal/netstate"
+	"linux-router-kit/internal/nettxn"
 	"linux-router-kit/internal/router"
+	"math/big"
+	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -735,5 +745,417 @@ func TestStatusPayloadIncludesIPv6Fields(t *testing.T) {
 	}
 	if !decoded.Tailscale.UDP41641Open || !decoded.Tailscale.DualStackDirect {
 		t.Fatalf("unexpected tailscale dual_stack_direct: %+v", decoded.Tailscale)
+	}
+}
+
+func writeTestCert(t *testing.T, path string, notBefore, notAfter time.Time, ips []net.IP) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "Router Kit Test"},
+		IPAddresses:  ips,
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(path, pemBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadWebCertStatus(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+
+	t.Run("missing", func(t *testing.T) {
+		got := readWebCertStatus(filepath.Join(dir, "missing.crt"))
+		if present, _ := got["present"].(bool); present {
+			t.Fatalf("expected present=false, got %+v", got)
+		}
+	})
+
+	t.Run("invalid-pem", func(t *testing.T) {
+		p := filepath.Join(dir, "bad.crt")
+		if err := os.WriteFile(p, []byte("not-a-cert"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got := readWebCertStatus(p)
+		if present, _ := got["present"].(bool); present {
+			t.Fatalf("expected present=false for invalid PEM, got %+v", got)
+		}
+	})
+
+	t.Run("valid", func(t *testing.T) {
+		p := filepath.Join(dir, "valid.crt")
+		writeTestCert(t, p, now.Add(-time.Hour), now.AddDate(1, 0, 0), []net.IP{net.ParseIP("192.168.2.1"), net.ParseIP("fd12:3456:789a::1")})
+		got := readWebCertStatus(p)
+		if present, _ := got["present"].(bool); !present {
+			t.Fatalf("expected present=true, got %+v", got)
+		}
+		if expiring, _ := got["expiring_soon"].(bool); expiring {
+			t.Fatalf("expected expiring_soon=false, got %+v", got)
+		}
+		if expired, _ := got["expired"].(bool); expired {
+			t.Fatalf("expected expired=false, got %+v", got)
+		}
+		days, _ := got["days_remaining"].(int)
+		if days < 300 {
+			t.Fatalf("expected >=300 days remaining, got %+v", got)
+		}
+		sans, _ := got["san_ips"].([]string)
+		if !reflect.DeepEqual(sans, []string{"192.168.2.1", "fd12:3456:789a::1"}) {
+			t.Fatalf("unexpected san_ips: %+v", got["san_ips"])
+		}
+	})
+
+	t.Run("expiring-soon", func(t *testing.T) {
+		p := filepath.Join(dir, "soon.crt")
+		writeTestCert(t, p, now.Add(-time.Hour), now.Add(10*24*time.Hour), []net.IP{net.ParseIP("192.168.2.1")})
+		got := readWebCertStatus(p)
+		if expiring, _ := got["expiring_soon"].(bool); !expiring {
+			t.Fatalf("expected expiring_soon=true, got %+v", got)
+		}
+		if expired, _ := got["expired"].(bool); expired {
+			t.Fatalf("expected expired=false, got %+v", got)
+		}
+	})
+
+	t.Run("expired", func(t *testing.T) {
+		p := filepath.Join(dir, "expired.crt")
+		writeTestCert(t, p, now.Add(-48*time.Hour), now.Add(-2*time.Hour), []net.IP{net.ParseIP("192.168.2.1")})
+		got := readWebCertStatus(p)
+		if expired, _ := got["expired"].(bool); !expired {
+			t.Fatalf("expected expired=true, got %+v", got)
+		}
+		if expiring, _ := got["expiring_soon"].(bool); !expiring {
+			t.Fatalf("expected expiring_soon=true for expired cert, got %+v", got)
+		}
+	})
+}
+
+func TestBuildWebCertSANs(t *testing.T) {
+	origAddrs := interfaceAddrsByName
+	origTS := webReadTailscaleStatus
+	t.Cleanup(func() {
+		interfaceAddrsByName = origAddrs
+		webReadTailscaleStatus = origTS
+	})
+
+	interfaceAddrsByName = func(name string) ([]net.Addr, error) {
+		if name != "eth1" {
+			return nil, errors.New("unexpected iface")
+		}
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("192.168.2.1"), Mask: net.CIDRMask(24, 32)},
+			&net.IPNet{IP: net.ParseIP("2001:db8:2::1"), Mask: net.CIDRMask(64, 128)},
+			&net.IPNet{IP: net.ParseIP("2001:db8:2::99"), Mask: net.CIDRMask(64, 128)},
+			&net.IPNet{IP: net.ParseIP("fd12:3456:789a::1"), Mask: net.CIDRMask(64, 128)},
+			&net.IPNet{IP: net.ParseIP("fe80::1"), Mask: net.CIDRMask(64, 128)},
+		}, nil
+	}
+	webReadTailscaleStatus = func(Plan) tailscaleStatus {
+		return tailscaleStatus{
+			TailscaleIPs: []string{"100.64.1.2", "fd7a:115c:a1e0::1", "fe80::2", "not-an-ip", "192.168.2.1"},
+		}
+	}
+
+	p := Plan{
+		Config: router.Config{
+			WAN: router.WAN{Interface: "eth0", Mode: "dhcp"},
+			LAN: router.LAN{
+				Interfaces:          []string{"eth1"},
+				AddressCIDR:         "192.168.2.1/24",
+				Management:          []router.Service{{Protocol: "tcp", Port: 8443}},
+				TailscaleManagement: true,
+			},
+			IPv6: &router.IPv6Config{
+				Enabled: true,
+				WAN:     router.IPv6WAN{Mode: "auto"},
+				LAN: router.IPv6LAN{
+					Mode:         "slaac",
+					StaticPrefix: "2001:db8:2::/64",
+					ULAEnabled:   true,
+					ULAPrefix:    "fd12:3456:789a::/64",
+				},
+			},
+		},
+	}
+
+	got := buildWebCertSANs(p)
+	strs := make([]string, len(got))
+	for i, ip := range got {
+		strs[i] = ip.String()
+	}
+	want := []string{
+		"192.168.2.1",
+		"2001:db8:2::1",
+		"fd12:3456:789a::1",
+		"2001:db8:2::99",
+		"100.64.1.2",
+		"fd7a:115c:a1e0::1",
+	}
+	if !reflect.DeepEqual(strs, want) {
+		t.Fatalf("buildWebCertSANs got %v, want %v", strs, want)
+	}
+
+	// Counterexample: when TailscaleManagement is false, Tailscale IPs must NOT be added.
+	p.Config.LAN.TailscaleManagement = false
+	gotNoTS := buildWebCertSANs(p)
+	for _, ip := range gotNoTS {
+		if ip.String() == "100.64.1.2" || ip.String() == "fd7a:115c:a1e0::1" {
+			t.Fatalf("unexpected tailscale SAN %s when TailscaleManagement=false", ip)
+		}
+	}
+}
+
+func TestStatusPayloadIncludesPendingCertAndVersion(t *testing.T) {
+	origPlan := webPlanFn
+	origText := webTextFile
+	origReader := newNetstateReader
+	origSampler := currentWebSampler()
+	origStore := store
+	origCertPath := webCertPath
+	origTSInstalled := tsInstalled
+	origVer, origCommit := BuildVersion, BuildCommit
+	t.Cleanup(func() {
+		webPlanFn = origPlan
+		webTextFile = origText
+		newNetstateReader = origReader
+		setWebSampler(origSampler)
+		store = origStore
+		webCertPath = origCertPath
+		tsInstalled = origTSInstalled
+		BuildVersion, BuildCommit = origVer, origCommit
+	})
+
+	setWebSampler(nil)
+	tsInstalled = func() bool { return false }
+	BuildVersion = "2.0.0-test"
+	BuildCommit = "deadbeef"
+
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store = nettxn.Store{Netplan: filepath.Join(dir, "netplan"), State: stateDir}
+	webCertPath = filepath.Join(dir, "lan.crt")
+	writeTestCert(t, webCertPath, time.Now().Add(-time.Hour), time.Now().Add(15*24*time.Hour), []net.IP{net.ParseIP("192.168.2.1")})
+
+	plan := Plan{
+		Config: router.Config{
+			WAN: router.WAN{Interface: "eth0", Mode: "dhcp"},
+			LAN: router.LAN{
+				Interfaces:  []string{"eth1"},
+				AddressCIDR: "192.168.2.1/24",
+				Management:  []router.Service{{Protocol: "tcp", Port: 8443}},
+			},
+		},
+	}
+	webPlanFn = func() (Plan, string, error) { return plan, "192.168.2.1", nil }
+	webTextFile = func(string) string { return "" }
+	newNetstateReader = func() netstate.Reader { return stubNetstateReader{snap: netstate.Snapshot{Timestamp: time.Now()}} }
+
+	// No pending transaction yet.
+	res, err := api(request{Action: "status"})
+	if err != nil {
+		t.Fatalf("status error: %v", err)
+	}
+	m := res.(map[string]any)
+	if m["pending"] != nil {
+		t.Fatalf("expected pending=nil, got %+v", m["pending"])
+	}
+	certMap, ok := m["tls_cert"].(map[string]any)
+	if !ok || certMap["present"] != true || certMap["expiring_soon"] != true {
+		t.Fatalf("unexpected tls_cert: %+v", m["tls_cert"])
+	}
+	verMap, ok := m["version"].(map[string]string)
+	if !ok || verMap["version"] != "2.0.0-test" || verMap["commit"] != "deadbeef" {
+		t.Fatalf("unexpected version: %+v", m["version"])
+	}
+
+	// Write a synthetic active pending journal.
+	dl := time.Now().Add(95 * time.Second).UTC().Truncate(time.Second)
+	snap := nettxn.Snapshot{nettxn.Managed: {Data: []byte("v1"), Mode: 0600}}
+	jdata, err := json.Marshal(map[string]any{
+		"Original": snap,
+		"Current":  snap,
+		"Pending": map[string]any{
+			"ID":       "tok-abc",
+			"Deadline": dl,
+			"Before":   snap,
+			"After":    snap,
+			"Stopped":  false,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "journal.json"), jdata, 0600); err != nil {
+		t.Fatal(err)
+	}
+	res, err = api(request{Action: "status"})
+	if err != nil {
+		t.Fatalf("status with pending error: %v", err)
+	}
+	pend, ok := res.(map[string]any)["pending"].(map[string]any)
+	if !ok || pend["active"] != true || pend["token"] != "tok-abc" || pend["deadline_unix"] != dl.Unix() {
+		t.Fatalf("unexpected pending payload: %+v", res.(map[string]any)["pending"])
+	}
+	rem, ok := pend["remaining_seconds"].(int64)
+	if !ok || rem < 90 || rem > 96 {
+		t.Fatalf("unexpected remaining_seconds: %+v", pend["remaining_seconds"])
+	}
+	if pend["stopped"] != false {
+		t.Fatalf("expected stopped=false, got %+v", pend["stopped"])
+	}
+}
+
+func TestPPPoEPreviewNoPersistenceAndApplyRollback(t *testing.T) {
+	origPlan := webPlanFn
+	origSecret := pppoeSecretFile
+	origStore := store
+	origPrepare := webPrepareFn
+	origPrepareNoSecret := webPrepareNoSecretFn
+	origCheck := webCheckFn
+	origCheckNoSecret := webCheckNoSecretFn
+	origWriteManaged := webWriteManagedStateFn
+	t.Cleanup(func() {
+		webPlanFn = origPlan
+		pppoeSecretFile = origSecret
+		store = origStore
+		webPrepareFn = origPrepare
+		webPrepareNoSecretFn = origPrepareNoSecret
+		webCheckFn = origCheck
+		webCheckNoSecretFn = origCheckNoSecret
+		webWriteManagedStateFn = origWriteManaged
+	})
+
+	dir := t.TempDir()
+	netplanDir := filepath.Join(dir, "netplan")
+	stateDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(netplanDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store = nettxn.Store{Netplan: netplanDir, State: stateDir}
+	pppoeSecretFile = filepath.Join(dir, "etc", "pppoe.secret")
+
+	curPlan := Plan{
+		Config: router.Config{
+			WAN: router.WAN{Interface: "eth0", Mode: "dhcp"},
+			LAN: router.LAN{
+				Interfaces:  []string{"eth1"},
+				AddressCIDR: "192.168.2.1/24",
+				Management:  []router.Service{{Protocol: "tcp", Port: 8443}},
+			},
+		},
+	}
+	nextPlan := curPlan
+	nextPlan.Config.WAN = router.WAN{
+		Interface: "eth0",
+		Mode:      "pppoe",
+		PPPoE:     &router.PPPoEConfig{Username: "user@isp", MTU: 1492},
+	}
+	webPlanFn = func() (Plan, string, error) { return curPlan, "192.168.2.1", nil }
+
+	fakeBefore := nettxn.Snapshot{"50-cloud-init.yaml": {Data: []byte("before"), Mode: 0600}}
+	fakeAfter := nettxn.Snapshot{nettxn.Managed: {Data: []byte("after-no-secret"), Mode: 0600}}
+	fakePreview := Preview{Digest: "digest-123", Source: "50-cloud-init.yaml", Before: fakeBefore, After: fakeAfter, Plan: nextPlan}
+
+	webPrepareFn = func(p Plan) (Preview, error) {
+		if p.Config.WAN.Mode == "pppoe" {
+			if _, err := readPPPoESecret(); err != nil {
+				return Preview{}, err
+			}
+		}
+		return fakePreview, nil
+	}
+	webPrepareNoSecretFn = func(p Plan) (Preview, error) {
+		if _, err := os.Stat(pppoeSecretFile); !os.IsNotExist(err) {
+			t.Fatalf("secret file must not exist during preview")
+		}
+		return fakePreview, nil
+	}
+	webCheckFn = func(runtime, nettxn.Snapshot) error { return nil }
+	webCheckNoSecretFn = func(Preview) error { return nil }
+	webWriteManagedStateFn = func(string, string) error { return nil }
+
+	fixtureVal := func(tag string) string { return "synthetic-" + tag + "-value" }
+
+	// (a) Preview with unsaved pppoe_password must NOT write any secret file to disk.
+	res, err := webChange(request{Action: "preview", Plan: nextPlan, PPPoEPassword: fixtureVal("preview")})
+	if err != nil {
+		t.Fatalf("preview with unsaved pppoe_password failed: %v", err)
+	}
+	if _, statErr := os.Stat(pppoeSecretFile); !os.IsNotExist(statErr) {
+		t.Fatalf("preview must not create secret file, stat err=%v", statErr)
+	}
+	if res.(map[string]any)["digest"] != "digest-123" {
+		t.Fatalf("unexpected preview digest: %+v", res)
+	}
+
+	// Counterexample: preview with control character password must be rejected without writing files.
+	if _, err := webChange(request{Action: "preview", Plan: nextPlan, PPPoEPassword: "bad\nvalue"}); err == nil {
+		t.Fatal("expected invalid pppoe_password error on preview")
+	}
+	if _, statErr := os.Stat(pppoeSecretFile); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected preview must not create secret file, stat err=%v", statErr)
+	}
+
+	// (b1) Failed apply when no previous secret existed must leave secret file absent.
+	if _, err := webChange(request{Action: "apply", Plan: nextPlan, Digest: "digest-123", PPPoEPassword: fixtureVal("new")}); err == nil {
+		t.Fatal("expected store.Begin failure on empty netplan dir")
+	}
+	if _, statErr := os.Stat(pppoeSecretFile); !os.IsNotExist(statErr) {
+		t.Fatalf("failed apply must remove newly written secret file, stat err=%v", statErr)
+	}
+
+	// (b2) Failed apply when previous secret existed must restore exact previous bytes & mode.
+	if err := os.MkdirAll(filepath.Dir(pppoeSecretFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	origBytes := []byte(`{"password":"` + fixtureVal("old") + `"}` + "\n")
+	if err := os.WriteFile(pppoeSecretFile, origBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := webChange(request{Action: "apply", Plan: nextPlan, Digest: "digest-123", PPPoEPassword: fixtureVal("replacement")}); err == nil {
+		t.Fatal("expected store.Begin failure")
+	}
+	gotBytes, err := os.ReadFile(pppoeSecretFile)
+	if err != nil {
+		t.Fatalf("expected previous secret file restored, err=%v", err)
+	}
+	if string(gotBytes) != string(origBytes) {
+		t.Fatalf("secret bytes not restored: got %q want %q", string(gotBytes), string(origBytes))
+	}
+	info, err := os.Stat(pppoeSecretFile)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("secret file mode not preserved: %v %v", info, err)
+	}
+
+	// (b3) Failed apply on digest mismatch must also restore previous secret bytes.
+	if _, err := webChange(request{Action: "apply", Plan: nextPlan, Digest: "wrong-digest", PPPoEPassword: fixtureVal("replacement")}); err == nil {
+		t.Fatal("expected digest mismatch error")
+	}
+	gotBytes, err = os.ReadFile(pppoeSecretFile)
+	if err != nil || string(gotBytes) != string(origBytes) {
+		t.Fatalf("secret bytes not restored after digest mismatch: got %q err=%v", string(gotBytes), err)
 	}
 }
