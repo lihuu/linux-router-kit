@@ -67,6 +67,8 @@ func Run(args []string, out io.Writer) error {
 		return migrateCommand(args, out)
 	case "rebuild":
 		return rebuildCommand(args, out)
+	case "rulesets":
+		return rulesetsCommand(args, out)
 	case "netstate":
 		return netstateCommand(args, out)
 	case "pppoe":
