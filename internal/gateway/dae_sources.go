@@ -367,6 +367,9 @@ func daeSourcesPayload() (any, error) {
 }
 
 func buildDAESourcesResponse(message string) (*daeSourcesResponse, error) {
+	if resp, handled, err := buildDAESourcesResponseFromSQLite(message); handled {
+		return resp, err
+	}
 	cfgPath := daeSourcesConfigPath()
 	legacy := daeSourcesLegacyCheck()
 	legacyRules := daeSourcesLegacyRulesCheck()
@@ -991,6 +994,9 @@ func replaceDAERoutingBlock(src, body string) (string, error) {
 }
 
 func handleDAESourceOp(q request) (any, error) {
+	if res, handled, err := handleDAESourceOpSQLite(q); handled {
+		return res, err
+	}
 	op := strings.TrimSpace(q.DAESourceOp)
 	cfgPath := daeSourcesConfigPath()
 	origBytes, err := os.ReadFile(cfgPath)

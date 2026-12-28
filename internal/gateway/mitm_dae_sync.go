@@ -87,6 +87,9 @@ func syncDAEMITM(enable bool) (daeSyncStatus, error) {
 }
 
 func syncDAEMITMWithPaths(p mitmPaths, customPath string, enable bool) (daeSyncStatus, error) {
+	if st, handled, err := syncDAEMITMSQLite(enable); handled {
+		return st, err
+	}
 	daeBin := resolveDAEExecutable()
 	if daeBin == "" || !unitInstalled(daeService) {
 		return daeSyncStatus{
@@ -209,6 +212,9 @@ func builtinSyncMsg(enable bool, exp *daeExportJSON) string {
 }
 
 func inspectDAESyncStatus(p mitmPaths, cfg mitmConfig) daeSyncStatus {
+	if st, handled := inspectDAESyncStatusSQLite(); handled {
+		return st
+	}
 	daeBin := resolveDAEExecutable()
 	if daeBin == "" || !unitInstalled(daeService) {
 		return daeSyncStatus{Mode: "none", Synced: false, Message: "DAE 未安装"}

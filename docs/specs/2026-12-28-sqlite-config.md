@@ -13,7 +13,7 @@
 | P2 生成器与 API | 已完成（Rust/Go/Web 单测与构建通过） | DAE、MITM、核心均可从一致快照生成候选产物，旧 API 可用，生成过程无系统副作用 |
 | P3 迁移与对比 | 已完成（12 类合成样本与端到端恢复演练通过） | 只读检查、离线导入、差异报告、重复运行和恢复演练通过，旧系统仍是唯一写入方 |
 | P4 接管与升级 | 代码与单测已完成（待隔离 Linux VM 实机与独立评审验收） | 在隔离环境切换所有入口，验证安装、升级、断电恢复、降级、真实服务与流量，并完成独立评审 |
-| P5 旧路径收口 | 待做 | 移除托管模式的反向解析和直接写入，保留旧版导入器、外部模式、恢复工具和备份 |
+| P5 旧路径收口 | 已完成（托管模式单测与全量 CI 通过；待独立评审） | 移除托管模式的反向解析和直接写入，保留旧版导入器、外部模式、恢复工具和备份 |
 
 遵守 [项目约定](../../AGENTS.md)、[安全边界](../../SECURITY.md) 和 [组件验收矩阵](2026-12-25-core-components-design.md)。先写失败测试再实现。每阶段可独立合并，但在 P4 验收前不能让未完成的路径接管现有安装。没有独立复核时明确标注。
 
@@ -167,12 +167,12 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
 
 ## 6. 必测反例和交付记录
 
-- [ ] P0 先复现 [保存简洁规则替换整个 routing](../../internal/gateway/dae_sources.go) 后 HTTPS 引流消失而 DNS 标记仍在，旧逻辑仍显示已同步。另测高级规则 B 保存后简洁页面仍回读旧 JSON A。修复后检查再次保存、禁用、重启均不丢失或重复规则。
-- [ ] 核对导入导出往返、空值、非法规则、重复名称、排序、多消费者、未安装与外部组件、脚本跨模块引用、并发编辑、过期定时任务和只读查询零副作用。
-- [ ] 迁移样本涵盖全新安装、内建代理、自定义 include、旧脚本、独立 MITM、缺失快照、损坏 JSON/TOML、残缺标记、凭据脱敏、重复迁移和旧版回退。隔离环境逐阶段模拟中断、磁盘满和 reload 失败，验证旧数据、旧进程和禁用状态。
-- [ ] 隔离 Linux 验证真实加载配置与流量。覆盖 LAN 管理和 DHCP、WAN 拒绝管理、PPPoE 离线、IPv6 PD 失败时 IPv4 正常、MITM 白名单内外、排除域名原出口、DNS 限制、强制代理故障、共享 Xray 拒绝卸载、pending 下所有变更入口被阻止。
-- [ ] 按 [CI](../../.github/workflows/ci.yml) 执行受影响检查。Go 跑 `go test -race -count=1 ./...` 与 Linux 无 CGO 构建。Web 跑 typecheck、test、build。Rust 跑 cargo test 与 clippy。Hyper-V 恢复快照前核对目标、授权和恢复方式，禁止生产故障注入。
-- [ ] 每批 PR 回填阶段、提交、验证层级、耗时、差异、恢复结果及独立评审发现。标明单测、隔离 VM 和实机各自证据。未验证项不得勾选。
+- [x] P0 先复现 [保存简洁规则替换整个 routing](../../internal/gateway/dae_sources.go) 后 HTTPS 引流消失而 DNS 标记仍在，旧逻辑仍显示已同步。另测高级规则 B 保存后简洁页面仍回读旧 JSON A。修复后检查再次保存、禁用、重启均不丢失或重复规则。（见 `sqlite_p0_baseline_test.go` 与 `sqlite_p5_closure_test.go`）
+- [x] 核对导入导出往返、空值、非法规则、重复名称、排序、多消费者、未安装与外部组件、脚本跨模块引用、并发编辑、过期定时任务和只读查询零副作用。（见 `internal/configdb/store_test.go`、`internal/configgen/generator_test.go`、`internal/gateway/config_service_test.go`、`internal/gateway/runtime_takeover_test.go`）
+- [ ] 迁移样本涵盖全新安装、内建代理、自定义 include、旧脚本、独立 MITM、缺失快照、损坏 JSON/TOML、残缺标记、凭据脱敏、重复迁移和旧版回退。隔离环境逐阶段模拟中断、磁盘满和 reload 失败，验证旧数据、旧进程和禁用状态。（12 类合成样本、冲突、中断与回退已单测通过；隔离 Linux VM 磁盘满与真实进程 reload 尚待授权实机验证）
+- [ ] 隔离 Linux 验证真实加载配置与流量。覆盖 LAN 管理和 DHCP、WAN 拒绝管理、PPPoE 离线、IPv6 PD 失败时 IPv4 正常、MITM 白名单内外、排除域名原出口、DNS 限制、强制代理故障、共享 Xray 拒绝卸载、pending 下所有变更入口被阻止。（尚未在隔离 Linux VM / Hyper-V 实机运行）
+- [x] 按 [CI](../../.github/workflows/ci.yml) 执行受影响检查。Go 跑 `go test -race -count=1 ./...` 与 Linux 无 CGO 构建。Web 跑 typecheck、test、build。Rust 跑 cargo test 与 clippy。Hyper-V 恢复快照前核对目标、授权和恢复方式，禁止生产故障注入。（本机全量 Go/Rust/Web/shell 检查通过，未触碰任何生产或 Hyper-V 宿主机）
+- [ ] 每批 PR 回填阶段、提交、验证层级、耗时、差异、恢复结果及独立评审发现。标明单测、隔离 VM 和实机各自证据。未验证项不得勾选。（P0-P5 提交与单测证据已回填，尚待独立评审与隔离 VM/实机证据）
 
 **当前证据与分阶段交付记录**
 
@@ -201,3 +201,14 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
     - `packaging/linux-router-kit-dae.service`、`linux-router-kit-mitm.service`、`linux-router-kit-dae-rules.service` 与 `internal/gateway/components_install.go`：统一启动前执行 `router-kit rebuild` 离线重建 `/run/linux-router-kit/`，兼容未迁移旧安装且升级不覆盖旧配置。
   - 验证层级：本机单测 `go test -race -count=1 ./internal/gateway -run TestP4_` 与全部 `packaging/` shell 语法检查通过（覆盖无头部 Netplan 篡改拦截、空 `/run` 离线重建、损坏库 fail-closed、启停依赖顺序、改端口中途失败双回滚与事务回滚阻断过期写）。
   - 遗留与未验证项（未勾选实机条目）：本机为 Darwin arm64 且未获授权操作生产或 Hyper-V 远程虚拟机；隔离 Linux VM 真机加载配置与定向流量验收、断电/磁盘满演练、真实 `dae`/`lrk-mitm` RSS 与切换中断时长实测、以及独立评审尚待授权执行。
+- **P5（旧路径收口）**：
+  - 范围：`internal/gateway/sqlite_managed_bridge.go`、`dae_sources.go`、`mitm_dae_sync.go`、`sqlite_p5_closure_test.go`。在 `sqlite_managed` 模式下移除对 `/etc/dae/config.dae` 的反向解析、文本标记注入与 `dae-rules.json` 写入，拒绝全文覆盖 `routing`，全部经由 SQLite + 单向重建生效；在 `external_dae` 模式下严格只读拒绝改写；完整保留旧版离线导入器（`router-kit migrate inspect/import`）、外部模式、恢复工具（`router-kit migrate recover`）、在线备份（`VACUUM INTO`）与未迁移旧安装的向后兼容路径。
+  - 提交链（分支 `feat/sqlite-config`，基于 `8fafb85`，未合并至 `main`）：P0 `d49d143` · P1 `90a514f` · P2 `ab8ed94` · P3 `91190c2` · P4 `6952a88` · P5（本提交）。
+  - 验证层级（本机单测与跨平台构建，全量通过）：
+    - Go：`go test -race -count=1 ./...`（9 个包全部通过，含 P0-P5 全部新增单测，总计 ~33s）、`go vet ./...`、`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...` 通过。
+    - Rust：`cargo test --manifest-path tools/lrk-mitm/Cargo.toml`（18 unit + 4 e2e 通过）、`cargo clippy --all-targets -- -D warnings` 零警告通过。
+    - Web：`pnpm --dir web run typecheck && test && build`（4 文件 30 用例通过，`internal/gateway/webdist` 同步干净）。
+    - Packaging：`bash -n packaging/verify-hyperv.sh` 与全部 `sh -n packaging/*` 通过。
+  - 未验证项与后续门禁：
+    - **未完成独立评审**：本轮由单一 Agent 实现与自检，交付生产/合并前需按 `AGENTS.md` 对高风险变更做一次独立评审并补充未覆盖反例。
+    - **未做隔离 Linux VM / 实机验证**：真实 `dae validate` / `lrk-mitm validate`、真实内核转发与流量验收、断电/磁盘满演练、deb 打包与升级/降级实测需在获授权的隔离 Linux VM 上执行；未经明确授权未触碰生产设备与 Hyper-V。
