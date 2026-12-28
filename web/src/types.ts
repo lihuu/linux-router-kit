@@ -563,3 +563,101 @@ export interface PCAPCapturePayload {
   size: number;
   data_b64: string;
 }
+
+export interface ConfigApplyState {
+  component: string;
+  desired_revision: number;
+  applied_revision: number;
+  status: string;
+  artifact_path?: string;
+  artifact_digest?: string;
+  last_error?: string;
+  updated_at?: string;
+}
+
+export interface ConfigMetaPayload {
+  db_present: boolean;
+  db_path?: string;
+  schema_version?: number;
+  active_mode: string;
+  current_revision: number;
+  updated_at?: string;
+  dae_mode?: string;
+  mitm_intents?: {
+    service_enabled: boolean;
+    dae_https_redirect: boolean;
+    dae_dns_intercept: boolean;
+  };
+  apply_states?: Record<string, ConfigApplyState>;
+  activation_stage?: string;
+  evidence_note?: string;
+}
+
+export interface StructuredDAERule {
+  id: number;
+  position: number;
+  enabled: boolean;
+  kind: string;
+  value: string;
+  outbound: string;
+  outbound_group_id?: number;
+  raw_expr?: string;
+  comment?: string;
+}
+
+export interface RuleShadowWarning {
+  earlier_id: number;
+  earlier_position: number;
+  earlier_kind: string;
+  earlier_value: string;
+  shadowed_id: number;
+  shadowed_position: number;
+  shadowed_kind: string;
+  shadowed_value: string;
+  reason: string;
+}
+
+export interface ConfigRulesPagePayload {
+  db_present: boolean;
+  current_revision?: number;
+  active_mode?: string;
+  items: StructuredDAERule[];
+  total: number;
+  has_more: boolean;
+  next_cursor?: { position: number; id: number } | null;
+  shadows: RuleShadowWarning[];
+}
+
+export interface ConfigPreviewPayload {
+  revision: number;
+  active_mode: string;
+  redacted: boolean;
+  dae?: {
+    mode: string;
+    target_path?: string;
+    config_text?: string;
+    sha256?: string;
+    rule_count: number;
+    mitm_routing_count: number;
+    mitm_dns_count: number;
+    warnings?: string[];
+  };
+  mitm?: {
+    enabled: boolean;
+    modules_dir: string;
+    toml: string;
+    descriptor?: {
+      schema_version: number;
+      exact_domains: string[];
+      wildcard_suffixes: string[];
+      excluded_domains: string[];
+      skipped_wildcards: string[];
+      dns_reject_domains: string[];
+      dns_reject_suffixes: string[];
+      dns_reject_keywords: string[];
+      unsupported_items: string[];
+    };
+  };
+  dae_error?: string;
+  mitm_error?: string;
+}

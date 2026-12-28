@@ -16,6 +16,7 @@ import {
   IconX,
 } from "@tabler/icons-react";
 import { ConfirmModal } from "../components/ConfirmModal";
+import { StructuredConfigPanel } from "../components/StructuredConfigPanel";
 import { api } from "../api/client";
 import { fmtBytes, splitListInput } from "../lib/format";
 import type {
@@ -192,6 +193,9 @@ export function MitmPage({
 
   return (
     <div className="row row-cards g-3">
+      <div className="col-12">
+        <StructuredConfigPanel component="mitm" isActive={isActive} onNotice={onNotice} />
+      </div>
       {/* Hero Status Card with Tabler datagrid */}
       <div className="col-12">
         <div className="card">

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"linux-router-kit/internal/configdb"
 	"linux-router-kit/internal/netstate"
 	"linux-router-kit/internal/nettxn"
 	"linux-router-kit/internal/router"
@@ -672,8 +673,16 @@ type request struct {
 	CaptureIface      string           `json:"capture_iface"`
 	CaptureProto      string           `json:"capture_proto"`
 	CapturePort       uint16           `json:"capture_port"`
-	CaptureDuration   int              `json:"capture_duration"`
-	CaptureCount      int              `json:"capture_count"`
+	CaptureDuration    int                  `json:"capture_duration"`
+	CaptureCount       int                  `json:"capture_count"`
+	ConfigPageLimit    int                  `json:"config_page_limit,omitempty"`
+	ConfigEnabledOnly  bool                 `json:"config_enabled_only,omitempty"`
+	ConfigRuleKind     string               `json:"config_rule_kind,omitempty"`
+	ConfigRuleOutbound string               `json:"config_rule_outbound,omitempty"`
+	ConfigRuleSearch   string               `json:"config_rule_search,omitempty"`
+	ConfigRuleCursor   *configRuleCursorReq `json:"config_rule_cursor,omitempty"`
+	ConfigDAEMutate    *configDAEMutateReq  `json:"config_dae_mutate,omitempty"`
+	ConfigMITMMutate   *configMITMMutateReq `json:"config_mitm_mutate,omitempty"`
 }
 
 type portInfo struct {
@@ -2587,6 +2596,18 @@ func api(q request) (any, error) {
 		return run("", "timeout", "--preserve-status", "-s", "INT", "4", "tcpdump", "-p", "-n", "-q", "-s", "64", "-i", p.lan(), "-c", "12", "icmp")
 	case "pcap_capture":
 		return handlePCAPCapture(q)
+	case "config_meta":
+		return handleConfigMeta()
+	case "config_rules_page":
+		return handleConfigRulesPage(q)
+	case "config_preview":
+		return handleConfigPreview(q)
+	case "config_export_redacted":
+		return handleConfigExportRedacted()
+	case "config_dae_mutate":
+		return handleConfigDAEMutate(q)
+	case "config_mitm_mutate":
+		return handleConfigMITMMutate(q)
 	}
 	return nil, errors.New("unsupported operation")
 }
@@ -2718,6 +2739,18 @@ func handlerWithAuth(auth *webAuth, addrs ...string) http.Handler {
 		}
 		result, e := api(data)
 		if e != nil {
+			var revConflict *configdb.RevisionConflictError
+			if errors.As(e, &revConflict) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":             revConflict.Error(),
+					"conflict":          true,
+					"expected_revision": revConflict.Expected,
+					"current_revision":  revConflict.Actual,
+				})
+				return
+			}
 			http.Error(w, e.Error(), 409)
 			return
 		}

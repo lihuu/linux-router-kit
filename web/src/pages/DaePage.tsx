@@ -18,6 +18,7 @@ import {
 } from "@tabler/icons-react";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { DaeDailyChart } from "../components/DaeDailyChart";
+import { StructuredConfigPanel } from "../components/StructuredConfigPanel";
 import { api } from "../api/client";
 import { copyText } from "../lib/format";
 import type {
@@ -1287,6 +1288,9 @@ export function DaePage({
     return (
       <div className="row row-cards g-3">
         {ipv6AdvisoryCard && <div className="col-12">{ipv6AdvisoryCard}</div>}
+        <div className="col-12">
+          <StructuredConfigPanel component="dae" isActive={isActive} onNotice={onNotice} />
+        </div>
         {componentGuidanceCard && <div className="col-12">{componentGuidanceCard}</div>}
         {sourcesCard && <div className="col-12">{sourcesCard}</div>}
         {routingCard && <div className="col-12">{routingCard}</div>}
@@ -1453,6 +1457,10 @@ export function DaePage({
             {opOut && <pre className="lrk-pre mt-3">{opOut}</pre>}
           </div>
         </div>
+      </div>
+
+      <div className="col-12">
+        <StructuredConfigPanel component="dae" isActive={isActive} onNotice={onNotice} />
       </div>
 
       {/* Subscription & Node Management Card */}

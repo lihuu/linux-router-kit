@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lrk_mitm::ca;
 use lrk_mitm::capture::{FlowStore, serve_inspect};
 use lrk_mitm::config::{ClientAllowlist, Config, DomainAllowlist};
-use lrk_mitm::dae_export::{ExportProto, export_dae_rules};
+use lrk_mitm::dae_export::{ExportProto, describe_modules, export_dae_rules};
 use lrk_mitm::ingress::serve_unified;
 use lrk_mitm::js_engine::{PersistentStore, validate_script_syntax};
 use lrk_mitm::proxy::SharedProxyState;
@@ -122,6 +122,25 @@ enum Commands {
         out: Option<PathBuf>,
     },
 
+    /// Emit a versioned JSON structural description of parsed modules (no DAE syntax)
+    Describe {
+        /// .sgmodule / .plugin / .conf files or directories
+        #[arg(long = "module")]
+        modules: Vec<PathBuf>,
+
+        /// Additional target domains merged with module [MITM] hostnames
+        #[arg(long = "allow-domain")]
+        allow_domains: Vec<String>,
+
+        /// Include wildcard [MITM] hostnames (skipped by default for safety)
+        #[arg(long)]
+        allow_wildcard: bool,
+
+        /// Write JSON output to file instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
     /// Validate config, .sgmodule regexes, and QuickJS script syntax
     Validate {
         #[arg(long)]
@@ -218,6 +237,23 @@ async fn main() -> Result<()> {
                 ExportFormat::Snippet => exported.render_snippet(),
                 ExportFormat::Json => serde_json::to_string_pretty(&exported)?,
             };
+            if let Some(out_path) = out {
+                std::fs::write(&out_path, rendered)
+                    .with_context(|| format!("failed to write {}", out_path.display()))?;
+            } else {
+                println!("{rendered}");
+            }
+            Ok(())
+        }
+        Commands::Describe {
+            modules,
+            allow_domains,
+            allow_wildcard,
+            out,
+        } => {
+            let rules = RuleSet::load_paths(&modules)?;
+            let desc = describe_modules(&rules, &allow_domains, allow_wildcard);
+            let rendered = serde_json::to_string_pretty(&desc)?;
             if let Some(out_path) = out {
                 std::fs::write(&out_path, rendered)
                     .with_context(|| format!("failed to write {}", out_path.display()))?;

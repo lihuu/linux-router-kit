@@ -3,6 +3,103 @@ use ipnet::IpNet;
 use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModuleDescriptor {
+    pub schema_version: u32,
+    pub module_names: Vec<String>,
+    pub exact_domains: Vec<String>,
+    pub wildcard_suffixes: Vec<String>,
+    pub excluded_domains: Vec<String>,
+    pub skipped_wildcards: Vec<String>,
+    pub dns_reject_domains: Vec<String>,
+    pub dns_reject_suffixes: Vec<String>,
+    pub dns_reject_keywords: Vec<String>,
+    pub script_paths: Vec<String>,
+    pub unsupported_items: Vec<String>,
+}
+
+/// Produces a versioned, DAE-syntax-free structural description of parsed MITM
+/// modules so the Go orchestrator can assemble DAE configuration unidirectionally.
+pub fn describe_modules(
+    rules: &RuleSet,
+    extra_domains: &[String],
+    allow_wildcard: bool,
+) -> ModuleDescriptor {
+    let mut dns_domains = Vec::new();
+    let mut dns_suffixes = Vec::new();
+    let mut dns_keywords = Vec::new();
+    for r in &rules.dns_rules {
+        match r.kind {
+            DnsRuleKind::Domain => dns_domains.push(r.pattern.clone()),
+            DnsRuleKind::DomainSuffix => dns_suffixes.push(r.pattern.clone()),
+            DnsRuleKind::DomainKeyword => dns_keywords.push(r.pattern.clone()),
+        }
+    }
+    dedup_sorted(&mut dns_domains);
+    dedup_sorted(&mut dns_suffixes);
+    dedup_sorted(&mut dns_keywords);
+
+    let mut exact = Vec::new();
+    let mut wildcards = Vec::new();
+    let mut excluded = Vec::new();
+    let mut skipped_wildcards = Vec::new();
+
+    for raw in rules.mitm_hostnames.iter().chain(extra_domains.iter()) {
+        let item = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(exc) = item.strip_prefix('-') {
+            let exc = exc.trim().trim_start_matches("*.").to_string();
+            if !exc.is_empty() {
+                excluded.push(exc);
+            }
+            continue;
+        }
+        if item.starts_with("*.") || item.starts_with('.') || item == "*" {
+            let suffix = item
+                .trim_start_matches('*')
+                .trim_start_matches('.')
+                .to_string();
+            if allow_wildcard && !suffix.is_empty() {
+                wildcards.push(suffix);
+            } else {
+                skipped_wildcards.push(item);
+            }
+            continue;
+        }
+        exact.push(item);
+    }
+
+    dedup_sorted(&mut exact);
+    dedup_sorted(&mut wildcards);
+    dedup_sorted(&mut excluded);
+    dedup_sorted(&mut skipped_wildcards);
+    exact.retain(|d| !excluded.contains(d));
+
+    let mut script_paths: Vec<String> = rules.scripts.iter().map(|s| s.script_path.clone()).collect();
+    dedup_sorted(&mut script_paths);
+
+    let mut unsupported_items = rules.warnings.clone();
+    for w in &skipped_wildcards {
+        unsupported_items.push(format!("wildcard_skipped:{w}"));
+    }
+
+    ModuleDescriptor {
+        schema_version: 1,
+        module_names: rules.module_names.clone(),
+        exact_domains: exact,
+        wildcard_suffixes: wildcards,
+        excluded_domains: excluded,
+        skipped_wildcards,
+        dns_reject_domains: dns_domains,
+        dns_reject_suffixes: dns_suffixes,
+        dns_reject_keywords: dns_keywords,
+        script_paths,
+        unsupported_items,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExportProto {
@@ -339,5 +436,44 @@ hostname = %APPEND% api.example.com
                 "sip(192.168.2.10/32, fd00::10/128, 2001:db8:1::/64) && domain(full: api.example.com) -> mitm_local",
             ]
         );
+    }
+
+    #[test]
+    fn describe_modules_matches_export_semantics_without_dae_statements() {
+        let sg = r#"
+#!name=Semantic Parity Module
+[Rule]
+DOMAIN,ad.example.com,REJECT
+DOMAIN-SUFFIX,track.example.net,REJECT
+DOMAIN-KEYWORD,adstat,REJECT
+
+[MITM]
+hostname = %APPEND% api.example.com, -pay.example.com, *.cdn.example.com
+
+[URL Rewrite]
+invalid-line
+"#;
+        let rs = RuleSet::parse_str(sg, Path::new("."));
+        let desc = describe_modules(&rs, &["extra.example.com".to_string()], false);
+        let exp = export_dae_rules(
+            &rs,
+            &["192.168.2.10".to_string()],
+            &["extra.example.com".to_string()],
+            "127.0.0.1:8888".parse().unwrap(),
+            ExportProto::Socks5,
+            false,
+        );
+
+        assert_eq!(desc.schema_version, 1);
+        assert_eq!(desc.module_names, vec!["Semantic Parity Module"]);
+        assert_eq!(desc.exact_domains, exp.mitm_exact_domains);
+        assert_eq!(desc.wildcard_suffixes, exp.mitm_wildcard_domains);
+        assert_eq!(desc.excluded_domains, exp.mitm_excluded_domains);
+        assert_eq!(desc.skipped_wildcards, exp.skipped_wildcards);
+        assert_eq!(desc.dns_reject_domains, exp.dns_reject_domains);
+        assert_eq!(desc.dns_reject_suffixes, exp.dns_reject_suffixes);
+        assert_eq!(desc.dns_reject_keywords, exp.dns_reject_keywords);
+        assert!(desc.unsupported_items.iter().any(|w| w.contains("wildcard_skipped:*.cdn.example.com")));
+        assert!(desc.unsupported_items.iter().any(|w| w.contains("invalid URL rewrite syntax")));
     }
 }

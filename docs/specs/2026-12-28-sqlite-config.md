@@ -10,7 +10,7 @@
 |---|---|---|
 | P0 旧行为与样本 | 已完成（单测与合成基线） | 固化下文两个覆盖反例，建立旧版合成目录、脱敏预期结果和启动基线，列全读写入口 |
 | P1 存储与规则模型 | 已完成（单测、基准与 Linux 无 CGO 交叉编译通过） | 纯 Go 驱动、版本迁移、字段映射、并发冲突、分页和大表基准通过，尚不接管运行配置 |
-| P2 生成器与 API | 待做 | DAE、MITM、核心均可从一致快照生成候选产物，旧 API 可用，生成过程无系统副作用 |
+| P2 生成器与 API | 已完成（Rust/Go/Web 单测与构建通过） | DAE、MITM、核心均可从一致快照生成候选产物，旧 API 可用，生成过程无系统副作用 |
 | P3 迁移与对比 | 待做 | 只读检查、离线导入、差异报告、重复运行和恢复演练通过，旧系统仍是唯一写入方 |
 | P4 接管与升级 | 待做 | 在隔离环境切换所有入口，验证安装、升级、断电恢复、降级、真实服务与流量，并完成独立评审 |
 | P5 旧路径收口 | 待做 | 移除托管模式的反向解析和直接写入，保留旧版导入器、外部模式、恢复工具和备份 |
@@ -184,3 +184,10 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
   - 范围：引入 `modernc.org/sqlite v1.64.0`（`CGO_ENABLED=0`），新增 `internal/configdb`（`schema.go`、`model.go`、`rules.go`、`store.go`、`crud.go`、`store_test.go`、`bench_test.go`）。覆盖全量字段映射（含 `RequestPD` 三态、`IPv6`/Tailscale 可选块、网桥顺序、`PortForwards`/`IPv6Rules` 禁用与端口范围、MITM 三独立意图、多消费者与 tracked 区分、凭据外置引用）、每连接强制 `PRAGMA foreign_keys=1`、高版本 schema 拒绝降级、乐观锁冲突（`RevisionConflictError`）、组改名稳定 ID、共享脚本外键 `RESTRICT`、规则集候选批次切换（拒绝空批次覆盖）、游标分页、`idx_dae_rules_ord` 索引计划检查、遮蔽提示、脱敏导出标记 `restorable_backup=false`、三态密钥补丁与 `VACUUM INTO` 在线一致性备份。
   - 验证层级：本机单测 `go test -race -count=1 ./internal/configdb`、`go vet ./...`、`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...` 通过；Go benchmark（Darwin arm64, Apple M4 Pro, `benchtime=3x`）：10k 乱序/部分禁用流式渲染 5.41 ms（2.75 MB/op）、100k 乱序/部分禁用流式渲染 136.10 ms（30.34 MB/op）、100k 首页 100 行 3.88 ms（69 KB/op）、10k 冷开读取 4.56 ms、并发写期间分页读 0.59 ms。
   - 遗留与未验证项：P1 尚不接管运行配置；目标 Linux 隔离机真实生成/DAE validate/reload 与 RSS 指标留待 P4 隔离验证。
+- **P2（生成器与 API）**：
+  - 范围：
+    - Rust `tools/lrk-mitm`：新增版本化结构描述子命令 `lrk-mitm describe` 与 `describe_modules`（`schema_version: 1`），输出精确域名、通配后缀、排除域名、DNS 拦截规则、脚本路径与不支持项，并与 `export_dae_rules` 做了语义对照单测。
+    - Go `internal/configgen`：实现 `GenerateCore`（无业务 JSON 头部的纯净 Netplan YAML、nftables fail-closed 策略与 dnsmasq.conf）、`GenerateMITM`（独立于 DAE、校验脚本引用与 loopback 监听、保留 CA 与 persistent_store 路径）、`GenerateDAE`（单向生成内建/托管自定义配置，排除解密改用内联 `!domain(...)` 绝不插入全局 `direct`，回环白名单不放大客户端范围，外部模式只读不覆盖，MITM 派生项不写回用户表）。
+    - Gateway & Web：`internal/gateway/config_service.go` 与 `web.go` 新增 `config_meta`、`config_rules_page`（游标分页 + 遮蔽提示）、`config_preview`（无副作用脱敏预览）、`config_export_redacted`、`config_dae_mutate`、`config_mitm_mutate`（支持 `409 Conflict` 结构化乐观锁冲突返回、三态密钥补丁、托管模式拒绝全文覆盖），同时保留全部旧 API；前端 `StructuredConfigPanel` 接入 `DaePage` 与 `MitmPage` 并同步重建 `internal/gateway/webdist`。
+  - 验证层级：本机单测 `cargo test`（18 unit + 4 e2e）+ `cargo clippy -- -D warnings`、`go test -race -count=1 ./internal/configgen ./internal/gateway`、`pnpm --dir web run typecheck && test && build`（4 文件 30 用例）通过。
+  - 遗留与未验证项：旧路径尚未切换到 SQLite 运行时接管（留待 P4）；真机 DAE/MITM 校验器执行留待隔离 Linux 环境验证。
