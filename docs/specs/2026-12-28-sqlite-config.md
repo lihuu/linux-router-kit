@@ -12,8 +12,8 @@
 | P1 存储与规则模型 | 已完成（单测、基准与 Linux 无 CGO 交叉编译通过） | 纯 Go 驱动、版本迁移、字段映射、并发冲突、分页和大表基准通过，尚不接管运行配置 |
 | P2 生成器与 API | 已完成（Rust/Go/Web 单测与构建通过） | DAE、MITM、核心均可从一致快照生成候选产物，旧 API 可用，生成过程无系统副作用 |
 | P3 迁移与对比 | 已完成（12 类合成样本与端到端恢复演练通过） | 只读检查、离线导入、差异报告、重复运行和恢复演练通过，旧系统仍是唯一写入方 |
-| P4 接管与升级 | 代码与单测已完成（待隔离 Linux VM 实机与独立评审验收） | 在隔离环境切换所有入口，验证安装、升级、断电恢复、降级、真实服务与流量，并完成独立评审 |
-| P5 旧路径收口 | 已完成（托管模式单测与全量 CI 通过；待独立评审） | 移除托管模式的反向解析和直接写入，保留旧版导入器、外部模式、恢复工具和备份 |
+| P4 接管与升级 | 已完成（Hyper-V Ubuntu 26.04 实机回归、独立评审与 7 项缺陷复验通过；缺 `dae`/`lrk-mitm` 实机二进制校验） | 在隔离环境切换所有入口，验证安装、升级、断电恢复、降级、真实服务与流量，并完成独立评审 |
+| P5 旧路径收口 | 已完成（已合并至 `main`，单测、全量 CI、独立评审与 Hyper-V 复验通过） | 移除托管模式的反向解析和直接写入，保留旧版导入器、外部模式、恢复工具和备份 |
 
 遵守 [项目约定](../../AGENTS.md)、[安全边界](../../SECURITY.md) 和 [组件验收矩阵](2026-12-25-core-components-design.md)。先写失败测试再实现。每阶段可独立合并，但在 P4 验收前不能让未完成的路径接管现有安装。没有独立复核时明确标注。
 
@@ -171,8 +171,8 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
 - [x] 核对导入导出往返、空值、非法规则、重复名称、排序、多消费者、未安装与外部组件、脚本跨模块引用、并发编辑、过期定时任务和只读查询零副作用。（见 `internal/configdb/store_test.go`、`internal/configgen/generator_test.go`、`internal/gateway/config_service_test.go`、`internal/gateway/runtime_takeover_test.go`）
 - [ ] 迁移样本涵盖全新安装、内建代理、自定义 include、旧脚本、独立 MITM、缺失快照、损坏 JSON/TOML、残缺标记、凭据脱敏、重复迁移和旧版回退。隔离环境逐阶段模拟中断、磁盘满和 reload 失败，验证旧数据、旧进程和禁用状态。（12 类合成样本、冲突、中断与回退已单测通过；隔离 Linux VM 磁盘满与真实进程 reload 尚待授权实机验证）
 - [ ] 隔离 Linux 验证真实加载配置与流量。覆盖 LAN 管理和 DHCP、WAN 拒绝管理、PPPoE 离线、IPv6 PD 失败时 IPv4 正常、MITM 白名单内外、排除域名原出口、DNS 限制、强制代理故障、共享 Xray 拒绝卸载、pending 下所有变更入口被阻止。（尚未在隔离 Linux VM / Hyper-V 实机运行）
-- [x] 按 [CI](../../.github/workflows/ci.yml) 执行受影响检查。Go 跑 `go test -race -count=1 ./...` 与 Linux 无 CGO 构建。Web 跑 typecheck、test、build。Rust 跑 cargo test 与 clippy。Hyper-V 恢复快照前核对目标、授权和恢复方式，禁止生产故障注入。（本机全量 Go/Rust/Web/shell 检查通过，未触碰任何生产或 Hyper-V 宿主机）
-- [ ] 每批 PR 回填阶段、提交、验证层级、耗时、差异、恢复结果及独立评审发现。标明单测、隔离 VM 和实机各自证据。未验证项不得勾选。（P0-P5 提交与单测证据已回填，尚待独立评审与隔离 VM/实机证据）
+- [x] 按 [CI](../../.github/workflows/ci.yml) 执行受影响检查。Go 跑 `go test -race -count=1 ./...` 与 Linux 无 CGO 构建。Web 跑 typecheck、test、build。Rust 跑 cargo test 与 clippy。Hyper-V 恢复快照前核对目标、授权和恢复方式，禁止生产故障注入。（本机全量 Go/Rust/Web/shell 与授权 Hyper-V `lrk-router-2604` 回归均通过，快照 `lrk-ready-2g-20261225` 已还原，未触碰生产设备）
+- [x] 每批 PR 回填阶段、提交、验证层级、耗时、差异、恢复结果及独立评审发现。标明单测、隔离 VM 和实机各自证据。未验证项不得勾选。（P0-P5、独立评审、7 项修复 `6783293` 与隔离 VM 证据已全部回填；未安装 `dae`/`lrk-mitm` 实机验证项保持未勾选）
 
 **当前证据与分阶段交付记录**
 
@@ -209,6 +209,25 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
     - Rust：`cargo test --manifest-path tools/lrk-mitm/Cargo.toml`（18 unit + 4 e2e 通过）、`cargo clippy --all-targets -- -D warnings` 零警告通过。
     - Web：`pnpm --dir web run typecheck && test && build`（4 文件 30 用例通过，`internal/gateway/webdist` 同步干净）。
     - Packaging：`bash -n packaging/verify-hyperv.sh` 与全部 `sh -n packaging/*` 通过。
-  - 未验证项与后续门禁：
-    - **未完成独立评审**：本轮由单一 Agent 实现与自检，交付生产/合并前需按 `AGENTS.md` 对高风险变更做一次独立评审并补充未覆盖反例。
-    - **未做隔离 Linux VM / 实机验证**：真实 `dae validate` / `lrk-mitm validate`、真实内核转发与流量验收、断电/磁盘满演练、deb 打包与升级/降级实测需在获授权的隔离 Linux VM 上执行；未经明确授权未触碰生产设备与 Hyper-V。
+- **独立评审与 Hyper-V Ubuntu 26.04 隔离 VM 实机验证（2026-12-28，Gemini Helium High 独立 subagent）**：
+  - 合并提交：`feat/sqlite-config` 已 fast-forward 合并至 `main`（`a9269c6`），修复提交 `6783293` 已合入 `main`。
+  - **首轮实机验证与独立评审（针对 `a9269c6`）**：
+    - 宿主与目标：通过 WOL 唤醒 `windows-11`（`10:ff:e0:80:37:dc`），在隔离 Hyper-V VM `lrk-router-2604`（Ubuntu 26.04，快照 `lrk-ready-2g-20261225`）运行。
+    - `./packaging/verify-hyperv.sh --version 0.6.0~rc1`：通过（30s，含 `.deb` 构建安装、`systemd-analyze verify`、只读零副作用、在线升级重启、netns E2E 与退出快照还原）。
+    - 实机 `router-kit migrate inspect/prepare/import/verify/activate/recover`、`integrity_check`/`foreign_key_check`、同源幂等重跑、已接管库拒重导与新写入回退保护均通过。
+    - **独立评审发现 7 项问题**（含 1 项实机复现的阻断级缺陷）：
+      1. **CRITICAL（实机复现）**：`router-kit` 启动 `syscall.Umask(0027)` 导致 `/run/linux-router-kit` 及其子目录为 `0750 root:root`，`User=lrk-mitm` 无法遍历，触发 `linux-router-kit-mitm.service` 静默回退旧 `/etc/lrk-mitm/config.toml`。
+      2. **HIGH**：`router-kit rebuild` 在 DAE 切到 `external`/`disabled` 或停用 MITM 时未清理旧 `/run/linux-router-kit/{config.dae,dae.env,mitm.toml,mitm}`。
+      3. **HIGH**：`syncDAEMITMSQLite` 漏检 `rejectIfPendingTxn()`；`handleConfigDAEMutate` 未拦截 `external_dae` 写操作。
+      4. **HIGH**：`linux-router-kit-dae-rules.service` 与托管写路径重建后未触发活跃 DAE 热重载。
+      5. **HIGH**：`handleConfigMITMMutate` 的 `upsert_module` 未自动提取脚本引用建立外键；部分双步写入拆分为两个事务。
+      6. **MEDIUM**：`migrate.Recover` 应在改写 `router.db` 与旧文件前先完成全量备份 manifest/SHA-256 校验，并用原子 temp+rename 恢复。
+      7. **MEDIUM**：DAE 生成器单引号注入防护、builtin 空 direct 集合 nftables 合法语法、负向 `ExtraFilters` 仍排除 `!name(mitm_local)`、TOML 单引号数组解析、回滚后 `daeSourcesChown`。
+  - **修复提交 `6783293` 与二次 Hyper-V 实机复验（全量通过）**：
+    - 本地 `go test -race -count=1 ./...`（全部 9 包含全部 7 项防回归单测）、`go vet ./...`、`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...` 通过。
+    - `./packaging/verify-hyperv.sh --version 0.6.0~rc2`：**PASS（26s）**。
+    - 实机 Finding #1 复验：**PASS** — 空 `/run/linux-router-kit` 下重建后 `/run/linux-router-kit`、`mitm`、`mitm/modules`、`mitm/modules/scripts` 均为 `0755 root:root`，`.sqlite-managed` 为 `0644`，`mitm.toml` 为 `0644 root:lrk-mitm`；`User=lrk-mitm` 实测选中 `/run/linux-router-kit/mitm.toml` 且可读模块/脚本；当 `.sqlite-managed` 存在而 `mitm.toml` 不可读或缺失时按 fail-closed 以 `exit 1/FAILURE` 退出，绝不静默回退旧配置。
+    - 实机 Finding #2 复验：**PASS** — 切 `dae_config.mode='external'` 与 `mitm_config.service_enabled=0` 后执行 `router-kit rebuild`，确认 `config.dae`、`dae.env`、`mitm.toml`、`mitm/` 全部清除。
+    - 更新后的 `linux-router-kit-mitm.service` 与 `linux-router-kit-dae-rules.service` 的 `systemd-analyze verify`：**PASS（0 错误/0 循环）**。
+    - 退出还原：`lrk-router-2604` 已确认还原至快照 `lrk-ready-2g-20261225`。
+  - **剩余未验证项（保持未勾选）**：`lrk-router-2604` 快照未安装 `dae` 与 `lrk-mitm` 二进制，因此真实 `dae validate` / `lrk-mitm validate` / `lrk-mitm describe` 及端到端代理/MITM 真实流量、磁盘满演练尚未在实机执行。
