@@ -800,7 +800,7 @@ func deleteDAESourceFromConfig(src, kind, name string) (string, error) {
 }
 
 func writeDAESourceTempFile(dir string, data []byte) (string, error) {
-	tmp, err := os.CreateTemp(dir, ".lrk-dae-src-*")
+	tmp, err := os.CreateTemp(dir, ".lrk-dae-src-*.dae")
 	if err != nil {
 		return "", err
 	}

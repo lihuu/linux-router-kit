@@ -34,7 +34,12 @@ func TestRefreshDAERulesets_ActivatesValidAndPreservesPreviousOnEmptyOrFailure(t
 	tmp := t.TempDir()
 	store = nettxn.Store{Netplan: filepath.Join(tmp, "netplan"), State: filepath.Join(tmp, "state")}
 	daeSourcesResolveBin = func() string { return "/usr/bin/dae" }
-	daeSourcesValidate = func(_, _ string) (string, error) { return "", nil }
+	daeSourcesValidate = func(_, cfgPath string) (string, error) {
+		if !strings.HasSuffix(cfgPath, ".dae") {
+			return "invalid config filename " + cfgPath + ": must has suffix .dae", errors.New("exit 1")
+		}
+		return "", nil
+	}
 	reloads := 0
 	daeSourcesReload = func() (string, error) { reloads++; return "", nil }
 	daeSourcesIsActive = func() bool { return true }

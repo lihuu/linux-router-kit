@@ -883,7 +883,20 @@ fn extract_request_host(req: &Request<Body>) -> String {
 
 fn build_full_url(req: &Request<Body>) -> String {
     let uri = req.uri();
-    if uri.scheme().is_some() && uri.authority().is_some() {
+    let pq = uri.path_and_query().map(|x| x.as_str()).unwrap_or("/");
+    if let (Some(scheme), Some(auth)) = (uri.scheme_str(), uri.authority()) {
+        let is_default_port = matches!(
+            (scheme, auth.port_u16()),
+            ("http", Some(80)) | ("https", Some(443))
+        );
+        if is_default_port {
+            let auth_no_port = auth
+                .as_str()
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or_else(|| auth.host());
+            return format!("{scheme}://{auth_no_port}{pq}");
+        }
         return uri.to_string();
     }
     let host = req
@@ -891,11 +904,11 @@ fn build_full_url(req: &Request<Body>) -> String {
         .get(http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let pq = uri.path_and_query().map(|x| x.as_str()).unwrap_or("/");
     if host.is_empty() {
         pq.to_string()
     } else {
-        format!("http://{host}{pq}")
+        let normalized_host = host.strip_suffix(":80").unwrap_or(host);
+        format!("http://{normalized_host}{pq}")
     }
 }
 
@@ -1000,5 +1013,75 @@ fn update_content_length(headers: &mut HeaderMap, len: usize) {
     headers.remove(TRANSFER_ENCODING);
     if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
         headers.insert(CONTENT_LENGTH, val);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_full_url_strips_default_ports_and_preserves_custom_ports() {
+        let req_http_80 = Request::builder()
+            .uri("http://api.example.test:80/v1/feed?a=1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            build_full_url(&req_http_80),
+            "http://api.example.test/v1/feed?a=1"
+        );
+
+        let req_https_443 = Request::builder()
+            .uri("https://api.example.test:443/v1/splash")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            build_full_url(&req_https_443),
+            "https://api.example.test/v1/splash"
+        );
+
+        let req_http_8080 = Request::builder()
+            .uri("http://api.example.test:8080/v1/feed")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            build_full_url(&req_http_8080),
+            "http://api.example.test:8080/v1/feed"
+        );
+
+        let req_https_8443 = Request::builder()
+            .uri("https://api.example.test:8443/v1/feed")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            build_full_url(&req_https_8443),
+            "https://api.example.test:8443/v1/feed"
+        );
+
+        let req_ipv6_80 = Request::builder()
+            .uri("http://[::1]:80/v1/feed")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(build_full_url(&req_ipv6_80), "http://[::1]/v1/feed");
+
+        let req_rel_host_80 = Request::builder()
+            .uri("/v1/feed")
+            .header(http::header::HOST, "api.example.test:80")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            build_full_url(&req_rel_host_80),
+            "http://api.example.test/v1/feed"
+        );
+
+        let req_rel_host_8080 = Request::builder()
+            .uri("/v1/feed")
+            .header(http::header::HOST, "api.example.test:8080")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            build_full_url(&req_rel_host_8080),
+            "http://api.example.test:8080/v1/feed"
+        );
     }
 }

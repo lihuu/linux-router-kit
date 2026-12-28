@@ -30,7 +30,12 @@ func setupDAESourceTestEnv(t *testing.T, cfgContent string) string {
 
 	daeSourcesConfigPath = func() string { return cfgPath }
 	daeSourcesResolveBin = func() string { return "/usr/local/bin/dae" }
-	daeSourcesValidate = func(bin, path string) (string, error) { return "ok", nil }
+	daeSourcesValidate = func(bin, path string) (string, error) {
+		if !strings.HasSuffix(path, ".dae") {
+			return "invalid config filename " + path + ": must has suffix .dae", errors.New("exit 1")
+		}
+		return "ok", nil
+	}
 	daeSourcesReload = func() (string, error) { return "", nil }
 	daeSourcesIsActive = func() bool { return false }
 	daeSourcesLegacyCheck = func() bool { return false }

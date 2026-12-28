@@ -174,7 +174,7 @@ func refreshDAERulesets(ctx context.Context, dbPath, rtDir string) (rulesetRefre
 			continue
 		}
 		if bin := daeSourcesResolveBin(); bin != "" && daeArt.ConfigText != "" {
-			tmpFile, terr := os.CreateTemp("", ".lrk-rs-val-*")
+			tmpFile, terr := os.CreateTemp("", ".lrk-rs-val-*.dae")
 			if terr != nil {
 				item.Status = "preserved_on_error"
 				item.Error = terr.Error()

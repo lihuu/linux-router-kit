@@ -296,11 +296,22 @@ async fn handle_socks5(
     }
 
     // Check plaintext HTTP over SOCKS5
-    if looks_like_http_request(&initial) && state.domain_allowlist.matches(&target_host) {
-        let authority_str = format_authority(&target_host, target_port);
-        let prefixed = PrefixedStream::new(initial.freeze(), client);
-        serve_plain_http_socks5(prefixed, peer_addr, authority_str, state).await?;
-        return Ok(());
+    if looks_like_http_request(&initial) {
+        while !initial.windows(4).any(|w| w == b"\r\n\r\n") && initial.len() < 4096 {
+            let m = client.read(&mut buf).await?;
+            if m == 0 {
+                break;
+            }
+            initial.extend_from_slice(&buf[..m]);
+        }
+        let http_host = parse_http_host_header(&initial);
+        let effective_host = http_host.as_deref().unwrap_or(&target_host);
+        if state.domain_allowlist.matches(effective_host) {
+            let authority_str = format_http_authority(effective_host, target_port);
+            let prefixed = PrefixedStream::new(initial.freeze(), client);
+            serve_plain_http_socks5(prefixed, peer_addr, authority_str, state).await?;
+            return Ok(());
+        }
     }
 
     // Direct TCP passthrough for all other SOCKS5 traffic
@@ -327,6 +338,46 @@ fn format_authority(host: &str, port: u16) -> String {
     } else {
         format!("{host}:{port}")
     }
+}
+
+fn format_http_authority(host: &str, port: u16) -> String {
+    if port == 80 {
+        if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        }
+    } else {
+        format_authority(host, port)
+    }
+}
+
+fn parse_http_host_header(buf: &[u8]) -> Option<String> {
+    let header_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(buf.len());
+    let text = std::str::from_utf8(&buf[..header_end]).ok()?;
+    for line in text.lines().skip(1) {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("host") {
+            continue;
+        }
+        let raw = val.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some(rest) = raw.strip_prefix('[') {
+            if let Some((ip6, _)) = rest.split_once(']') {
+                return Some(ip6.to_string());
+            }
+            return None;
+        }
+        return Some(raw.split(':').next().unwrap_or(raw).to_string());
+    }
+    None
 }
 
 async fn read_http_connect_200(stream: &mut TcpStream) -> Result<()> {
@@ -524,5 +575,33 @@ mod tests {
             parse_tls_client_hello_sni(&rec).as_deref(),
             Some("api.example.com")
         );
+    }
+
+    #[test]
+    fn parses_http_host_header_and_formats_http_authority() {
+        assert_eq!(
+            parse_http_host_header(b"GET /v1/feed HTTP/1.1\r\nHost: api.example.test\r\n\r\n")
+                .as_deref(),
+            Some("api.example.test")
+        );
+        assert_eq!(
+            parse_http_host_header(
+                b"GET /v1/feed HTTP/1.1\r\nhost: api.example.test:8080\r\n\r\n"
+            )
+            .as_deref(),
+            Some("api.example.test")
+        );
+        assert_eq!(
+            parse_http_host_header(b"GET /v1/feed HTTP/1.1\r\nHost: [2001:db8::1]:80\r\n\r\n")
+                .as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(format_http_authority("api.example.test", 80), "api.example.test");
+        assert_eq!(
+            format_http_authority("api.example.test", 8080),
+            "api.example.test:8080"
+        );
+        assert_eq!(format_http_authority("::1", 80), "[::1]");
+        assert_eq!(format_http_authority("::1", 8080), "[::1]:8080");
     }
 }
