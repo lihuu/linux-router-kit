@@ -318,10 +318,10 @@ func (w *webSupervisor) ensure(ctx context.Context) {
 	w.addr = wantAddr
 	w.tlsCfg = tlsCfg
 	setDaemonWebAddr(wantAddr)
-	fmt.Fprintf(os.Stderr, "daemon web console listening on https://%s/ (and :80 -> :443)\n", wantAddr)
+	fmt.Fprintf(os.Stderr, "daemon web console listening on http://%s/ and https://%s/\n", ip, wantAddr)
 
 	for _, aux := range []*http.Server{
-		startAuxWebServer(net.JoinHostPort(ip, "80"), nil, httpRedirectHandler(ip)),
+		startAuxWebServer(net.JoinHostPort(ip, "80"), nil, dispatch),
 		startAuxWebServer(net.JoinHostPort(ip, "443"), tlsCfg, dispatch),
 	} {
 		if aux != nil {

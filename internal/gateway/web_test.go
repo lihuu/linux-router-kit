@@ -278,37 +278,40 @@ func TestValidateDiagHostAndBadOps(t *testing.T) {
 	}
 }
 
-func TestPort80RedirectAndPortless443HostValidation(t *testing.T) {
-	redir := httpRedirectHandler("192.168.2.1")
+func TestPort80DirectHTTPAndHostValidation(t *testing.T) {
+	token := strings.Repeat("b", 43)
+	h := handlerWithAuth(&webAuth{static: token}, webAllowedHosts("192.168.2.1")...)
 	for _, host := range []string{"192.168.2.1", "192.168.2.1:80"} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", "http://"+host+"/", nil)
-		redir.ServeHTTP(w, r)
-		if w.Code != 302 || w.Header().Get("Location") != "https://192.168.2.1/" {
-			t.Fatalf("host %q want 302 -> https://192.168.2.1/, got %d %q", host, w.Code, w.Header().Get("Location"))
+		h.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("GET http://%s/ want 200 direct HTTP, got %d", host, w.Code)
 		}
 	}
 	wBad := httptest.NewRecorder()
 	rBad := httptest.NewRequest("GET", "http://evil.invalid/", nil)
-	redir.ServeHTTP(wBad, rBad)
+	h.ServeHTTP(wBad, rBad)
 	if wBad.Code != 403 {
 		t.Fatalf("foreign host want 403, got %d", wBad.Code)
 	}
 
-	token := strings.Repeat("b", 43)
-	h := handlerWithAuth(&webAuth{static: token}, "192.168.2.1:8443", "192.168.2.1", "192.168.2.1:443")
 	for _, tc := range []struct {
-		host, origin string
-		want         int
+		scheme, host, origin string
+		want                 int
 	}{
-		{"192.168.2.1", "https://192.168.2.1", 409},
-		{"192.168.2.1:443", "https://192.168.2.1:443", 409},
-		{"192.168.2.1:8443", "https://192.168.2.1:8443", 409},
-		{"192.168.2.1", "https://192.168.2.1:8443", 403},
-		{"foreign.invalid", "", 403},
+		{"http", "192.168.2.1", "http://192.168.2.1", 409},
+		{"http", "192.168.2.1:80", "http://192.168.2.1:80", 409},
+		{"http", "192.168.2.1", "https://192.168.2.1", 403},
+		{"https", "192.168.2.1", "https://192.168.2.1", 409},
+		{"https", "192.168.2.1:443", "https://192.168.2.1:443", 409},
+		{"https", "192.168.2.1:8443", "https://192.168.2.1:8443", 409},
+		{"https", "192.168.2.1", "http://192.168.2.1", 403},
+		{"https", "192.168.2.1", "https://192.168.2.1:8443", 403},
+		{"https", "foreign.invalid", "", 403},
 	} {
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest("POST", "https://"+tc.host+"/api", strings.NewReader(`{"action":"invalid"}`))
+		r := httptest.NewRequest("POST", tc.scheme+"://"+tc.host+"/api", strings.NewReader(`{"action":"invalid"}`))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Bearer "+token)
 		if tc.origin != "" {
@@ -316,7 +319,7 @@ func TestPort80RedirectAndPortless443HostValidation(t *testing.T) {
 		}
 		h.ServeHTTP(w, r)
 		if w.Code != tc.want {
-			t.Fatalf("host=%q origin=%q want %d, got %d", tc.host, tc.origin, tc.want, w.Code)
+			t.Fatalf("scheme=%q host=%q origin=%q want %d, got %d", tc.scheme, tc.host, tc.origin, tc.want, w.Code)
 		}
 	}
 }

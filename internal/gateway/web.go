@@ -470,11 +470,11 @@ func webPlan() (Plan, string, error) {
 		return p, "", errors.New("configure router first")
 	}
 	for _, s := range p.Config.LAN.Management {
-		if s.Protocol == "tcp" && (s.Port == webPort || s.Port == webHTTPSPort) {
+		if s.Protocol == "tcp" && (s.Port == webPort || s.Port == webHTTPSPort || s.Port == webHTTPPort) {
 			return p, netip.MustParsePrefix(p.Config.LAN.AddressCIDR).Addr().String(), nil
 		}
 	}
-	return p, "", errors.New("explicitly allow LAN tcp/8443 or tcp/443 in the management list first")
+	return p, "", errors.New("explicitly allow LAN tcp/80, tcp/443, or tcp/8443 in the management list first")
 }
 func buildWebCertSANs(p Plan) []net.IP {
 	seen := map[string]bool{}
@@ -2351,7 +2351,7 @@ func webChange(q request) (any, error) {
 	}
 	allowed := false
 	for _, s := range c.LAN.Management {
-		if s.Port == webPort && s.Protocol == "tcp" {
+		if s.Protocol == "tcp" && (s.Port == webPort || s.Port == webHTTPSPort || s.Port == webHTTPPort) {
 			allowed = true
 		}
 	}
@@ -2634,22 +2634,6 @@ func handler(token, addr string) http.Handler {
 	return handlerWithAuth(&webAuth{static: token}, addr)
 }
 
-func httpRedirectHandler(ip string) http.Handler {
-	allowed := map[string]bool{
-		ip:                         true,
-		net.JoinHostPort(ip, "80"): true,
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if !allowed[r.Host] {
-			http.Error(w, "invalid host", 403)
-			return
-		}
-		http.Redirect(w, r, "https://"+ip+"/", http.StatusFound)
-	})
-}
-
 func handlerWithAuth(auth *webAuth, addrs ...string) http.Handler {
 	allowed := make(map[string]bool, len(addrs))
 	for _, a := range addrs {
@@ -2672,7 +2656,11 @@ func handlerWithAuth(auth *webAuth, addrs ...string) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host {
+		expectedScheme := "http"
+		if r.TLS != nil {
+			expectedScheme = "https"
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != expectedScheme+"://"+r.Host {
 			http.Error(w, "invalid origin", 403)
 			return
 		}
@@ -2770,6 +2758,7 @@ func webAllowedHosts(ip string) []string {
 	return []string{
 		net.JoinHostPort(ip, strconv.Itoa(webPort)),
 		ip,
+		net.JoinHostPort(ip, strconv.Itoa(webHTTPPort)),
 		net.JoinHostPort(ip, strconv.Itoa(webHTTPSPort)),
 	}
 }
@@ -2820,7 +2809,7 @@ func serve() error {
 	auth := &webAuth{credFile: webCredFile, tokFile: webdir + "/token"}
 	h := handlerWithAuth(auth, webAllowedHosts(ip)...)
 	for _, aux := range []*http.Server{
-		startAuxWebServer(addr80, nil, httpRedirectHandler(ip)),
+		startAuxWebServer(addr80, nil, h),
 		startAuxWebServer(addr443, tlsCfg, h),
 	} {
 		if aux != nil {

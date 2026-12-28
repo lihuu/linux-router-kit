@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -39,14 +40,20 @@ func buildDAESourcesResponseFromSQLite(message string) (*daeSourcesResponse, boo
 	isActive := daeSourcesIsActive()
 
 	if mode == "external_dae" || snap.DAE.Mode == "external" {
-		reason := "当前处于外部原生 DAE 模式，仅提供只读诊断与显式导入，不会改写外部配置"
+		reason := "当前由外部自定义 DAE 配置与脚本维护，此处仅提供只读展示，不会覆盖现有配置"
 		if snap.DAE.ExternalReason != "" {
 			reason = snap.DAE.ExternalReason
 		}
-		return &daeSourcesResponse{
-			ConfigPath:            snap.DAE.CustomPath,
+		cfgPath := snap.DAE.CustomPath
+		if cfgPath == "" {
+			cfgPath = daeSourcesConfigPath()
+		}
+		resp := &daeSourcesResponse{
+			ConfigPath:            cfgPath,
 			Editable:              false,
 			ReadOnlyReason:        reason,
+			LegacySubScript:       daeSourcesLegacyCheck(),
+			LegacyRulesScript:     daeSourcesLegacyRulesCheck(),
 			DAEInstalled:          installed,
 			DAEActive:             isActive,
 			RoutingMode:           "external",
@@ -54,7 +61,9 @@ func buildDAESourcesResponseFromSQLite(message string) (*daeSourcesResponse, boo
 			RoutingReadOnlyReason: reason,
 			Entries:               []daeSourceEntry{},
 			Message:               message,
-		}, true, nil
+		}
+		populateExternalDAEReadOnlyView(resp, cfgPath)
+		return resp, true, nil
 	}
 
 	entries := make([]daeSourceEntry, 0, len(snap.DAESubscriptions)+len(snap.DAENodes))
@@ -356,4 +365,135 @@ func inspectDAESyncStatusSQLite() (daeSyncStatus, bool) {
 		AppliedRules: daeArt.MITMRoutingCnt + daeArt.MITMDNSCnt,
 		Message:      fmt.Sprintf("SQLite 单向生成状态：HTTPS 引流=%t(%d) · DNS 拦截=%t(%d)", snap.MITM.DAEHTTPSRedirect, daeArt.MITMRoutingCnt, snap.MITM.DAEDNSIntercept, daeArt.MITMDNSCnt),
 	}, true
+}
+
+// populateExternalDAEReadOnlyView reads cfgPath and its top-level `include { ... }`
+// files strictly read-only so external_dae installations display masked subscriptions,
+// nodes, and routing rules in the UI without ever modifying external files.
+func populateExternalDAEReadOnlyView(resp *daeSourcesResponse, cfgPath string) {
+	if resp == nil || cfgPath == "" {
+		return
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return
+	}
+	baseDir := filepath.Dir(cfgPath)
+	type extFile struct {
+		label string
+		text  string
+	}
+	files := []extFile{{label: filepath.Base(cfgPath), text: string(raw)}}
+	for _, rel := range parseDAEIncludePaths(string(raw)) {
+		cleanRel := filepath.Clean(rel)
+		if filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
+			continue
+		}
+		full := filepath.Join(baseDir, cleanRel)
+		b, rerr := os.ReadFile(full)
+		if rerr != nil {
+			continue
+		}
+		files = append(files, extFile{label: cleanRel, text: string(b)})
+	}
+
+	// Collect proxy group references across all included files first.
+	subTags := map[string]bool{}
+	nodeNames := map[string]bool{}
+	for _, f := range files {
+		blocks := scanDAEBlocks(f.text)
+		if proxyBlk := findDAEGroupProxyBlock(blocks); proxyBlk != nil {
+			st, nn := parseProxyGroupRefs(f.text[proxyBlk.openBrace+1 : proxyBlk.closeBrace])
+			for k := range st {
+				subTags[k] = true
+			}
+			for k := range nn {
+				nodeNames[k] = true
+			}
+		}
+	}
+
+	seenEntry := map[string]bool{}
+	var entries []daeSourceEntry
+	for _, f := range files {
+		for _, e := range parseDAESources(f.text) {
+			key := e.Kind + ":" + e.Name
+			if seenEntry[key] {
+				continue
+			}
+			seenEntry[key] = true
+			if e.Kind == "subscription" && subTags[e.Name] {
+				e.InProxyGroup = true
+			} else if e.Kind == "node" && nodeNames[e.Name] {
+				e.InProxyGroup = true
+			}
+			entries = append(entries, e)
+		}
+	}
+	if len(entries) > 0 {
+		resp.Entries = entries
+	}
+
+	const perFilePreviewLimit = 8 << 10
+	const largeFileMaxLines = 25
+	var bodyParts []string
+	totalLen := 0
+	for _, f := range files {
+		body := extractDAERoutingBody(f.text)
+		if strings.TrimSpace(body) == "" {
+			continue
+		}
+		var section string
+		if len(body) > perFilePreviewLimit {
+			lines := strings.Split(body, "\n")
+			var kept []string
+			for _, ln := range lines {
+				if strings.TrimSpace(ln) == "" {
+					continue
+				}
+				kept = append(kept, ln)
+				if len(kept) >= largeFileMaxLines {
+					break
+				}
+			}
+			omitted := len(lines) - len(kept)
+			if omitted < 0 {
+				omitted = 0
+			}
+			section = fmt.Sprintf("# === %s（共 %d 行，大文件仅预览前 %d 行）===\n%s\n# ...（省略其余 %d 行）",
+				f.label, len(lines), len(kept), strings.Join(kept, "\n"), omitted)
+		} else {
+			section = fmt.Sprintf("# === %s ===\n%s", f.label, body)
+		}
+		if totalLen+len(section)+2 > maxDAERoutingBodyBytes {
+			bodyParts = append(bodyParts, fmt.Sprintf("# === %s（已达展示上限，略）===", f.label))
+			break
+		}
+		bodyParts = append(bodyParts, section)
+		totalLen += len(section) + 2
+	}
+	if len(bodyParts) > 0 {
+		resp.RoutingBody = strings.Join(bodyParts, "\n\n")
+		resp.RulesProfile = deriveDAERulesProfileFromRoutingBody(resp.RoutingBody)
+	}
+}
+
+func parseDAEIncludePaths(src string) []string {
+	blk := findTopDAEBlock(scanDAEBlocks(src), "include")
+	if blk == nil {
+		return nil
+	}
+	var out []string
+	inner := src[blk.openBrace+1 : blk.closeBrace]
+	for _, raw := range strings.Split(inner, "\n") {
+		line := strings.TrimSpace(stripDAEComment(strings.TrimSuffix(raw, "\r")))
+		if line == "" {
+			continue
+		}
+		line = strings.Trim(line, `"'`)
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
 }

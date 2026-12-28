@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -383,5 +384,134 @@ func TestReviewFixes_PendingGuardExternalDAEBlockAndAutoScriptLink(t *testing.T)
 		},
 	}); err == nil {
 		t.Fatal("expected handleConfigDAEMutate rejected in external_dae mode")
+	}
+}
+
+func TestExternalDAEReadOnlyViewIncludesMultiFileNodesAndRules(t *testing.T) {
+	origDB := configDBPath
+	origBin := daeSourcesResolveBin
+	origActive := daeSourcesIsActive
+	origLegSub := daeSourcesLegacyCheck
+	origLegRules := daeSourcesLegacyRulesCheck
+	t.Cleanup(func() {
+		configDBPath = origDB
+		daeSourcesResolveBin = origBin
+		daeSourcesIsActive = origActive
+		daeSourcesLegacyCheck = origLegSub
+		daeSourcesLegacyRulesCheck = origLegRules
+	})
+
+	dir := t.TempDir()
+	daeDir := filepath.Join(dir, "dae")
+	if err := os.MkdirAll(filepath.Join(daeDir, "nodes.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(daeDir, "rules.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(daeDir, "config.dae")
+	if err := os.WriteFile(cfgPath, []byte(`
+include {
+    nodes.d/sub.dae
+    nodes.d/groups.dae
+    rules.d/10-custom.dae
+    rules.d/40-reject.dae
+    rules.d/99-fallback.dae
+}
+`), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(daeDir, "nodes.d/sub.dae"), []byte(`
+subscription {
+    my_sub: 'https://sub.example.test/api?token=SYNTHETIC_SECRET_XYZ'
+}
+node {
+    my_node: 'vless://SYNTHETIC_UUID@node.example.test:443'
+}
+`), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(daeDir, "nodes.d/groups.dae"), []byte(`
+group {
+    proxy {
+        filter: subtag(my_sub)
+    }
+}
+`), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(daeDir, "rules.d/10-custom.dae"), []byte(`
+routing {
+    domain(suffix: custom.example.test) -> direct
+}
+`), 0640); err != nil {
+		t.Fatal(err)
+	}
+	// Large >8KB reject file to verify bounded preview.
+	var big strings.Builder
+	big.WriteString("routing {\n")
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&big, "    domain(suffix: ad%04d.example.test) -> block\n", i)
+	}
+	big.WriteString("}\n")
+	if err := os.WriteFile(filepath.Join(daeDir, "rules.d/40-reject.dae"), []byte(big.String()), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(daeDir, "rules.d/99-fallback.dae"), []byte(`
+routing {
+    fallback: proxy
+}
+`), 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	st, dbPath, _, rev := setupManagedSQLiteFixture(t)
+	ctx := context.Background()
+	snap, err := st.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.DAE.Mode = "external"
+	snap.DAE.CustomPath = cfgPath
+	snap.DAE.ExternalReason = "custom scripts"
+	if _, err := st.SaveDAEConfig(ctx, rev, "test", snap.DAE); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetActiveMode(ctx, "external_dae"); err != nil {
+		t.Fatal(err)
+	}
+
+	configDBPath = dbPath
+	daeSourcesResolveBin = func() string { return "/usr/local/bin/dae" }
+	daeSourcesIsActive = func() bool { return true }
+	daeSourcesLegacyCheck = func() bool { return true }
+	daeSourcesLegacyRulesCheck = func() bool { return true }
+
+	resp, err := buildDAESourcesResponse("")
+	if err != nil {
+		t.Fatalf("buildDAESourcesResponse: %v", err)
+	}
+	if resp.Editable || resp.RoutingEditable {
+		t.Fatalf("external_dae must stay read-only: %+v", resp)
+	}
+	if len(resp.Entries) != 2 {
+		t.Fatalf("expected 2 masked entries from included nodes.d, got %+v", resp.Entries)
+	}
+	for _, e := range resp.Entries {
+		if strings.Contains(e.MaskedURL, "SYNTHETIC_SECRET_XYZ") || strings.Contains(e.MaskedURL, "SYNTHETIC_UUID") {
+			t.Fatalf("secret leaked in external_dae entry: %+v", e)
+		}
+		if e.Name == "my_sub" && !e.InProxyGroup {
+			t.Fatalf("expected my_sub marked InProxyGroup from nodes.d/groups.dae")
+		}
+	}
+	if !strings.Contains(resp.RoutingBody, "domain(suffix: custom.example.test) -> direct") {
+		t.Fatalf("expected rules.d/10-custom.dae in RoutingBody:\n%s", resp.RoutingBody)
+	}
+	if !strings.Contains(resp.RoutingBody, "大文件仅预览前 25 行") || !strings.Contains(resp.RoutingBody, "fallback: proxy") {
+		t.Fatalf("expected truncated 40-reject.dae and 99-fallback.dae in RoutingBody:\n%s", resp.RoutingBody)
+	}
+	if resp.RulesProfile == nil || resp.RulesProfile.Fallback != "proxy" || len(resp.RulesProfile.Rules) == 0 {
+		t.Fatalf("expected RulesProfile derived for read-only simple view: %+v", resp.RulesProfile)
 	}
 }
