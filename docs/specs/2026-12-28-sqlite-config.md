@@ -8,7 +8,7 @@
 
 | 阶段 | 状态 | 交付与退出条件 |
 |---|---|---|
-| P0 旧行为与样本 | 待做 | 固化下文两个覆盖反例，建立旧版合成目录、脱敏预期结果和启动基线，列全读写入口 |
+| P0 旧行为与样本 | 已完成（单测与合成基线） | 固化下文两个覆盖反例，建立旧版合成目录、脱敏预期结果和启动基线，列全读写入口 |
 | P1 存储与规则模型 | 待做 | 纯 Go 驱动、版本迁移、字段映射、并发冲突、分页和大表基准通过，尚不接管运行配置 |
 | P2 生成器与 API | 待做 | DAE、MITM、核心均可从一致快照生成候选产物，旧 API 可用，生成过程无系统副作用 |
 | P3 迁移与对比 | 待做 | 只读检查、离线导入、差异报告、重复运行和恢复演练通过，旧系统仍是唯一写入方 |
@@ -147,6 +147,24 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
 
 [guard](../../packaging/linux-router-kit-guard.service) 先于 networkd 和 SSH。迁移前搜索全部 `decode(`、`nettxn.Managed`、`Snapshot()` 及直接文件读取点，覆盖 lockdown、PPPoE、DHCPv6、租约、Tailscale、Web、CLI、初始化和升级。不能仅替换 live()。去掉 Netplan 头部之前，须建立与确认版本绑定的产物摘要及设备身份校验，保留外部修改检测。journal 的旧快照需兼容恢复。验证 /var 未就绪、数据库繁忙或损坏、/run 为空、缺少附加组件和断网启动。救援路径不依赖 Web、远程订阅或数据库在线写入。未完成此项时保留旧启动链。
 
+### 5.3.1 旧版读写入口完整清点（P0 核对）
+
+| 子系统 / 文件 | 入口函数 / 路径 | 读 / 写对象 | P4 接管要求 |
+|---|---|---|---|
+| `internal/gateway/system.go` | `encode`、`decode`、`Prepare`、`runtime.Check`、`live`、`enable`、`guard` | `/etc/netplan/90-linux-router-kit.yaml`、`journal.json`、`/run/linux-router-kit.conf` | 切换前保留 Netplan 产物摘要与设备身份校验，兼容旧 journal |
+| `internal/gateway/lockdown.go` | `runGuard`、`runPPPoEPreflight`、`readManagedState`、`syncManagedMarkerAfterTxnLocked` | `journal.json`、`90-linux-router-kit.yaml`、`/var/lib/linux-router-kit/managed` | 启动前 guard 不依赖 Web/远程订阅，库受损或 /var 异常 fail-closed |
+| `internal/gateway/dhcp6c.go` | `runDHCP6CPreflight`、hook / merge-dns | `journal.json`、`90-linux-router-kit.yaml`、`/run/linux-router-kit-dhcp6c.conf` | 切换后从统一配置快照与提交摘要校验 |
+| `internal/gateway/lease.go` | `reconcile`、`reconcileHomeDNS`、`reconcileCustomDAEGuard` | `store.Inspect` → `decode`、`/run/linux-router-kit.conf` | 保持 pending 禁止激活，回滚后不重套旧版本 |
+| `internal/gateway/command.go` | `Run` (`status`/`plan`/`configure`/`confirm`/`removable`/`online`/`guard`/`uninstall`) | `live()`、`store.Snapshot`、`store.Inspect`、`store.Begin/Confirm/Recover` | CLI 与 Web 共用同一配置服务与锁顺序 |
+| `internal/gateway/web.go` | `webPlan`、`webPrepare`、`webChange`、`api`、`handleDAESourceOp`、`handleMITMOp` | `store.Snapshot`、`decode`、`encode`、`/etc/dae/config.dae`、`dae-rules.json`、`config.toml` | 托管模式改为 SQLite 结构化读写 + 乐观锁版本检查 |
+| `internal/gateway/tailscale.go` | `syncTailscalePrefs`、`tailscaleCommand`、`handleTailscaleOp` | `store.Inspect` → `decode`、`component-consumers.json` | Tailscale 意图读自 `tailscale_config` 表 |
+| `internal/gateway/pppoe.go` | `readPPPoESecret`、`savePPPoESecret`、`pppoe.draft.json` | `/etc/linux-router-kit/pppoe.secret`、`pppoe.draft.json`、`/etc/ppp/peers/...` | 凭据保持 0600 外部引用，草稿与配置分离 |
+| `internal/gateway/proxy.go` | `daeConfig`、`configureDAE`、`fallback` | `/etc/linux-router-kit/node.url`、`/run/linux-router-kit.dae`、`/run/linux-router-kit-dae.env` | 统一到 `/run/linux-router-kit/` 单向生成与重启前离线重建 |
+| `internal/gateway/dae_sources.go` & `dae_rules_json.go` | `buildDAESourcesResponse`、`handleDAESourceOp`、`loadDAERulesProfile`、`saveDAERulesProfileFile` | `/etc/dae/config.dae`、`/etc/linux-router-kit/dae-rules.json` | P5 托管模式移除反向解析与直接写入，保留外部只读/导入 |
+| `internal/gateway/mitm.go` & `mitm_dae_sync.go` | `loadMITMConfig`、`saveMITMConfig`、`saveMITMModule`、`syncDAEMITMWithPaths`、`inspectDAESyncStatus` | `/etc/lrk-mitm/config.toml`、`/etc/lrk-mitm/modules/`、`/etc/dae/config.dae` | 托管模式由 Go 单向生成 `mitm.toml` 与 DAE 联动，不再文本注入 |
+| `internal/gateway/components_demand.go` & `components_install.go` & `addons.go` | `loadComponentOwnershipLocked`、`loadComponentConsumersLocked`、`setAddonsEnabled` | `/var/lib/linux-router-kit/component-ownership.json`、`/etc/linux-router-kit/component-consumers.json`、`/etc/linux-router-kit/addons/` | 迁移至 `component_ownership` / `component_consumers` 表，保持多消费者保护 |
+| `internal/gateway/bootstrap.go` & `init_wizard.go` & `packaging/postinst` & `packaging/prerm` | `runBootstrap`、`runInitCommand`、`postinst`、`prerm` | `/etc/dae/config.dae`、`90-linux-router-kit.yaml`、`journal.json`、systemd units | 升级脚本不得静默覆盖旧配置，保留未迁移安装兼容 |
+
 ## 6. 必测反例和交付记录
 
 - [ ] P0 先复现 [保存简洁规则替换整个 routing](../../internal/gateway/dae_sources.go) 后 HTTPS 引流消失而 DNS 标记仍在，旧逻辑仍显示已同步。另测高级规则 B 保存后简洁页面仍回读旧 JSON A。修复后检查再次保存、禁用、重启均不丢失或重复规则。
@@ -156,4 +174,9 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
 - [ ] 按 [CI](../../.github/workflows/ci.yml) 执行受影响检查。Go 跑 `go test -race -count=1 ./...` 与 Linux 无 CGO 构建。Web 跑 typecheck、test、build。Rust 跑 cargo test 与 clippy。Hyper-V 恢复快照前核对目标、授权和恢复方式，禁止生产故障注入。
 - [ ] 每批 PR 回填阶段、提交、验证层级、耗时、差异、恢复结果及独立评审发现。标明单测、隔离 VM 和实机各自证据。未验证项不得勾选。
 
-**当前证据**。仅完成源码检查、本机临时配置函数反例和第 3 节合成基准。仓库中尚无上述数据库实现、迁移命令、永久回归用例或实机验收结果。
+**当前证据与分阶段交付记录**
+
+- **P0（旧行为与样本）**：
+  - 范围：`internal/configfixture`（12 类合成旧版根目录：全新安装、内建代理、单文件自定义 DAE+MITM、include 自定义 DAE、旧脚本、独立 MITM、双栈 PPPoE+Tailscale+多消费者、规则冲突漂移、残缺标记+缺失快照、损坏 JSON/TOML、pending 事务、外部所有权）、`internal/gateway/sqlite_p0_baseline_test.go`（固化两项覆盖反例与启动基线）、5.3.1 旧版读写入口全量清点。
+  - 验证层级：本机单测 `go test -race -count=1 ./internal/configfixture ./internal/gateway`、`go vet ./...`、`cargo test` + `cargo clippy`、`pnpm --dir web run typecheck && test` 全部通过（基线 `be97db2`/`8fafb85`）。
+  - 遗留与未验证项：尚无隔离 Linux VM 实机验证与独立评审；后续在 P4/P5 修复两项覆盖反例并补充修复后防回归验证。
