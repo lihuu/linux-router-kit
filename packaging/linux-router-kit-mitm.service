@@ -15,8 +15,8 @@ StateDirectory=lrk-mitm
 StateDirectoryMode=0700
 ConfigurationDirectory=lrk-mitm
 ExecStartPre=+/usr/bin/router-kit rebuild --component mitm
-ExecStartPre=/bin/sh -c 'CFG=/etc/lrk-mitm/config.toml; [ -f /run/linux-router-kit/mitm.toml ] && CFG=/run/linux-router-kit/mitm.toml; exec /usr/lib/linux-router-kit/lrk-mitm validate --config "$CFG"'
-ExecStart=/bin/sh -c 'CFG=/etc/lrk-mitm/config.toml; [ -f /run/linux-router-kit/mitm.toml ] && CFG=/run/linux-router-kit/mitm.toml; exec /usr/lib/linux-router-kit/lrk-mitm serve --config "$CFG" --auto-init-ca'
+ExecStartPre=/bin/sh -c 'if [ -f /run/linux-router-kit/.sqlite-managed ]; then CFG=/run/linux-router-kit/mitm.toml; [ -r "$CFG" ] || { echo "sqlite-managed mitm.toml unreadable: $CFG" >&2; exit 1; }; else CFG=/etc/lrk-mitm/config.toml; [ -r /run/linux-router-kit/mitm.toml ] && CFG=/run/linux-router-kit/mitm.toml; fi; exec /usr/lib/linux-router-kit/lrk-mitm validate --config "$CFG"'
+ExecStart=/bin/sh -c 'if [ -f /run/linux-router-kit/.sqlite-managed ]; then CFG=/run/linux-router-kit/mitm.toml; [ -r "$CFG" ] || { echo "sqlite-managed mitm.toml unreadable: $CFG" >&2; exit 1; }; else CFG=/etc/lrk-mitm/config.toml; [ -r /run/linux-router-kit/mitm.toml ] && CFG=/run/linux-router-kit/mitm.toml; fi; exec /usr/lib/linux-router-kit/lrk-mitm serve --config "$CFG" --auto-init-ca'
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

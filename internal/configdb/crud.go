@@ -486,6 +486,79 @@ func (s *Store) ReplaceDAERules(ctx context.Context, baseRevision int64, actor s
 	})
 }
 
+// ReplaceDAERulesAndFallback atomically replaces manual DAE rules (or appends
+// when replaceAll=false) and optionally updates dae_config.fallback_outbound in
+// a single SQLite transaction so partial failure never leaves split state.
+func (s *Store) ReplaceDAERulesAndFallback(ctx context.Context, baseRevision int64, actor string, rules []DAERule, replaceAll bool, fallback string) (int64, error) {
+	return s.withWriteTx(ctx, baseRevision, actor, fmt.Sprintf("update %d dae rules", len(rules)), func(tx *sql.Tx) error {
+		if err := insertDAERulesTx(ctx, tx, rules, replaceAll); err != nil {
+			return err
+		}
+		if fb := strings.TrimSpace(fallback); fb != "" {
+			if _, err := ValidateOutboundName(fb); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE dae_config SET fallback_outbound = ? WHERE id = 1`, fb); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// UpsertDAESourceAndBindGroup atomically upserts a subscription or node and
+// ensures the named group (e.g. "proxy") includes it in a single transaction.
+func (s *Store) UpsertDAESourceAndBindGroup(ctx context.Context, baseRevision int64, actor, kind, name, rawURL string, enabled bool, position int, groupName string) (int64, int64, error) {
+	var id int64
+	rev, err := s.withWriteTx(ctx, baseRevision, actor, "upsert dae "+kind+" "+name, func(tx *sql.Tx) error {
+		var e error
+		if kind == "subscription" {
+			id, e = upsertDAESubscriptionTx(ctx, tx, DAESubscription{Name: name, URL: rawURL, Enabled: enabled, Position: position})
+		} else {
+			id, e = upsertDAENodeTx(ctx, tx, DAENode{Name: name, URI: rawURL, Enabled: enabled, Position: position})
+		}
+		if e != nil {
+			return e
+		}
+		if groupName == "" {
+			return nil
+		}
+		var gid int64
+		err := tx.QueryRowContext(ctx, `SELECT id FROM dae_groups WHERE name = ?`, groupName).Scan(&gid)
+		if errors.Is(err, sql.ErrNoRows) {
+			gid, e = upsertDAEGroupTx(ctx, tx, DAEGroup{Name: groupName, Policy: "min_moving_avg", Position: 10})
+			if e != nil {
+				return e
+			}
+		} else if err != nil {
+			return err
+		}
+		var exists int
+		if kind == "subscription" {
+			_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM dae_group_members WHERE group_id = ? AND member_kind = 'subscription' AND subscription_id = ?`, gid, id).Scan(&exists)
+		} else {
+			_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM dae_group_members WHERE group_id = ? AND member_kind = 'node' AND node_id = ?`, gid, id).Scan(&exists)
+		}
+		if exists == 0 {
+			var maxPos sql.NullInt64
+			_ = tx.QueryRowContext(ctx, `SELECT MAX(position) FROM dae_group_members WHERE group_id = ?`, gid).Scan(&maxPos)
+			nextPos := int(maxPos.Int64) + 10
+			var subID, nodeID sql.NullInt64
+			if kind == "subscription" {
+				subID = sql.NullInt64{Int64: id, Valid: true}
+			} else {
+				nodeID = sql.NullInt64{Int64: id, Valid: true}
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO dae_group_members(group_id, member_kind, subscription_id, node_id, position) VALUES (?, ?, ?, ?, ?)`,
+				gid, kind, subID, nodeID, nextPos); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return id, rev, err
+}
+
 func insertDAERulesTx(ctx context.Context, tx *sql.Tx, rules []DAERule, replace bool) error {
 	if replace {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM dae_rules`); err != nil {

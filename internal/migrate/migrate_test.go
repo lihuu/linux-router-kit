@@ -241,3 +241,42 @@ func TestPreActivationRecoverQuarantinesCandidateWithoutTouchingLegacy(t *testin
 		t.Fatalf("expected candidate moved to quarantine, stat err=%v", err)
 	}
 }
+
+func TestReviewFixes_RecoverPreVerifiesBackupBeforeTouchingLiveDB(t *testing.T) {
+	base := t.TempDir()
+	ctx := context.Background()
+	bf, err := configfixture.Materialize(base, configfixture.ScenarioCustomDAESingle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := InspectOptions{Root: bf.Root, Offline: true}
+	prep, err := Prepare(ctx, opts, NoopTimerController{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Import(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Activate(ctx, bf.Root, prep.BackupDir, prep.Manifest.TimerStates); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt one backed-up file in manifest.
+	corruptTarget := filepath.Join(prep.BackupDir, filepath.FromSlash(prep.Manifest.Files[0].BackupRel))
+	if err := os.WriteFile(corruptTarget, []byte("corrupted-backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Recover(ctx, bf.Root, true, NoopTimerController{}); err == nil {
+		t.Fatal("expected Recover to fail on corrupt backup file")
+	}
+	// Live DB MUST remain intact and still in sqlite_managed mode!
+	st, err := configdb.Open(liveDBPath(bf.Root), configdb.OpenOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("live router.db should not have been archived when backup failed pre-verification: %v", err)
+	}
+	defer st.Close()
+	meta, err := st.Meta(ctx)
+	if err != nil || meta.ActiveMode != "sqlite_managed" {
+		t.Fatalf("expected live DB still sqlite_managed, got %+v err=%v", meta, err)
+	}
+}

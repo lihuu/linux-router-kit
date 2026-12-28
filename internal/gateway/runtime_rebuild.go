@@ -79,8 +79,16 @@ func rebuildRuntimeArtifactsWithOptions(ctx context.Context, opts rebuildOptions
 		// Candidate/legacy DB has not taken over yet.
 		return nil
 	}
-	if err := os.MkdirAll(opts.RuntimeDir, 0755); err != nil {
+	if err := mkdirAllWithMode(opts.RuntimeDir, 0755); err != nil {
 		return err
+	}
+	managedMarker := filepath.Join(opts.RuntimeDir, ".sqlite-managed")
+	if snap.Meta.ActiveMode == "sqlite_managed" {
+		if err := writeAtomicWithMode(managedMarker, []byte("sqlite_managed\n"), 0644); err != nil {
+			return err
+		}
+	} else {
+		_ = os.Remove(managedMarker)
 	}
 
 	want := func(c string) bool { return opts.Component == "" || opts.Component == c }
@@ -93,32 +101,43 @@ func rebuildRuntimeArtifactsWithOptions(ctx context.Context, opts rebuildOptions
 		}
 		d := mitmArt.Descriptor
 		mitmDesc = &d
-		if want("mitm") && snap.MITM.ServiceEnabled {
-			if err := materializeCandidateFiles(mitmArt.Files, true); err != nil {
-				return err
+		if want("mitm") {
+			if snap.MITM.ServiceEnabled {
+				if err := materializeCandidateFiles(mitmArt.Files, opts.RuntimeDir, true); err != nil {
+					return err
+				}
+			} else {
+				_ = os.Remove(filepath.Join(opts.RuntimeDir, "mitm.toml"))
+				_ = os.RemoveAll(filepath.Join(opts.RuntimeDir, "mitm"))
 			}
 		}
 	}
 
-	if want("dae") && (snap.DAE.Mode == "managed_custom" || snap.DAE.Mode == "builtin") {
-		builtinNode := ""
-		if snap.DAE.Mode == "builtin" {
-			builtinNode = textFile(nodeFile)
-		}
-		daeArt, err := configgen.GenerateDAE(snap, mitmDesc, builtinNode, opts.RuntimeDir)
-		if err != nil {
-			return err
-		}
-		if daeArt.ConfigText != "" {
-			cfgPath := filepath.Join(opts.RuntimeDir, "config.dae")
-			if err := writeAtomicWithMode(cfgPath, []byte(daeArt.ConfigText), 0640); err != nil {
+	if want("dae") {
+		cfgPath := filepath.Join(opts.RuntimeDir, "config.dae")
+		envPath := filepath.Join(opts.RuntimeDir, "dae.env")
+		if snap.DAE.Mode == "managed_custom" || snap.DAE.Mode == "builtin" {
+			builtinNode := ""
+			if snap.DAE.Mode == "builtin" {
+				builtinNode = textFile(nodeFile)
+			}
+			daeArt, err := configgen.GenerateDAE(snap, mitmDesc, builtinNode, opts.RuntimeDir)
+			if err != nil {
 				return err
 			}
-			daeSourcesChown(cfgPath)
-			envPath := filepath.Join(opts.RuntimeDir, "dae.env")
-			if err := writeAtomicWithMode(envPath, []byte("DAE_CONFIG="+cfgPath+"\n"), 0640); err != nil {
-				return err
+			if daeArt.ConfigText != "" {
+				if err := writeAtomicWithMode(cfgPath, []byte(daeArt.ConfigText), 0640); err != nil {
+					return err
+				}
+				daeSourcesChown(cfgPath)
+				if err := writeAtomicWithMode(envPath, []byte("DAE_CONFIG="+cfgPath+"\n"), 0640); err != nil {
+					return err
+				}
 			}
+		} else {
+			// Mode switched to external or disabled: remove stale generated DAE runtime files!
+			_ = os.Remove(cfgPath)
+			_ = os.Remove(envPath)
 		}
 	}
 
@@ -134,10 +153,39 @@ func rebuildRuntimeArtifactsWithOptions(ctx context.Context, opts rebuildOptions
 	return nil
 }
 
-func materializeCandidateFiles(files []configgen.CandidateFile, mitmPerms bool) error {
+// mkdirAllWithMode creates dir and explicitly chmods every directory from
+// baseRoot down to dir so process UMask(0027) never blocks unprivileged service
+// users (such as lrk-mitm) from traversing /run/linux-router-kit.
+func mkdirAllWithMode(dir string, mode os.FileMode) error {
+	if err := os.MkdirAll(dir, mode); err != nil {
+		return err
+	}
+	return os.Chmod(dir, mode)
+}
+
+func mkdirTreeWithMode(baseDir, targetDir string, mode os.FileMode) error {
+	if err := os.MkdirAll(targetDir, mode); err != nil {
+		return err
+	}
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(targetDir)
+	cur := cleanTarget
+	for {
+		if err := os.Chmod(cur, mode); err != nil {
+			return err
+		}
+		if cur == cleanBase || cur == filepath.Dir(cur) {
+			break
+		}
+		cur = filepath.Dir(cur)
+	}
+	return nil
+}
+
+func materializeCandidateFiles(files []configgen.CandidateFile, baseDir string, mitmPerms bool) error {
 	for _, f := range files {
 		dir := filepath.Dir(f.Path)
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if err := mkdirTreeWithMode(baseDir, dir, 0755); err != nil {
 			return err
 		}
 		if err := writeAtomicWithMode(f.Path, []byte(f.Content), os.FileMode(f.Mode)); err != nil {

@@ -111,7 +111,7 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 	if runtimeDir == "" {
 		runtimeDir = runtimeArtifactsDir
 	}
-	if err := os.MkdirAll(runtimeDir, 0755); err != nil {
+	if err := mkdirAllWithMode(runtimeDir, 0755); err != nil {
 		return err
 	}
 
@@ -148,7 +148,7 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 		if serr != nil {
 			return serr
 		}
-		if err := materializeCandidateFiles(stageMITM.Files, false); err != nil {
+		if err := materializeCandidateFiles(stageMITM.Files, stageDir, false); err != nil {
 			return err
 		}
 		if hooks.ValidateMITM != nil {
@@ -186,7 +186,7 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 		}
 		if prevMITM, merr := configgen.GenerateMITM(prevSnap, runtimeDir); merr == nil {
 			if prevSnap.MITM.ServiceEnabled {
-				_ = materializeCandidateFiles(prevMITM.Files, true)
+				_ = materializeCandidateFiles(prevMITM.Files, runtimeDir, true)
 				if hooks.RestartMITM != nil {
 					_ = hooks.RestartMITM()
 				}
@@ -197,6 +197,7 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 			if prevDAE, derr := configgen.GenerateDAE(prevSnap, &prevDesc, builtinNode, runtimeDir); derr == nil && prevDAE.ConfigText != "" {
 				cfgPath := filepath.Join(runtimeDir, "config.dae")
 				_ = writeAtomicWithMode(cfgPath, []byte(prevDAE.ConfigText), 0640)
+				daeSourcesChown(cfgPath)
 				_ = writeAtomicWithMode(filepath.Join(runtimeDir, "dae.env"), []byte("DAE_CONFIG="+cfgPath+"\n"), 0640)
 				if hooks.ReloadDAE != nil {
 					_ = hooks.ReloadDAE()
@@ -286,7 +287,7 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 			})
 			return nil
 		}
-		if err := materializeCandidateFiles(mitmArt.Files, true); err != nil {
+		if err := materializeCandidateFiles(mitmArt.Files, runtimeDir, true); err != nil {
 			return err
 		}
 		if hooks.RestartMITM != nil {

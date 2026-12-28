@@ -681,6 +681,60 @@ func Recover(ctx context.Context, root string, confirmDiscardNew bool, timers Ti
 
 		backupDir := snap.Activation.BackupDir
 		timerStates := snap.Activation.TimerStates
+
+		// Pre-verify ALL backup manifest entries and SHA-256 digests BEFORE
+		// modifying router.db or overwriting any legacy file!
+		type verifiedFile struct {
+			dst  string
+			data []byte
+			mode os.FileMode
+		}
+		var toRestore []verifiedFile
+		if backupDir != "" {
+			mBytes, merr := os.ReadFile(filepath.Join(backupDir, "manifest.json"))
+			if merr != nil {
+				_ = st.Close()
+				return fmt.Errorf("read backup manifest before recovery: %w", merr)
+			}
+			var manifest BackupManifest
+			if err := json.Unmarshal(mBytes, &manifest); err != nil {
+				_ = st.Close()
+				return fmt.Errorf("parse backup manifest before recovery: %w", err)
+			}
+			for _, f := range manifest.Files {
+				src := filepath.Join(backupDir, filepath.FromSlash(f.BackupRel))
+				data, rerr := os.ReadFile(src)
+				if rerr != nil {
+					_ = st.Close()
+					return fmt.Errorf("backup file missing for %s: %w", f.LogicalPath, rerr)
+				}
+				if sha256Bytes(data) != f.SHA256 {
+					_ = st.Close()
+					return fmt.Errorf("backup integrity failure for %s", f.LogicalPath)
+				}
+				toRestore = append(toRestore, verifiedFile{
+					dst:  rootJoin(root, f.LogicalPath),
+					data: data,
+					mode: os.FileMode(f.Mode),
+				})
+			}
+			if len(manifest.TimerStates) > 0 {
+				timerStates = manifest.TimerStates
+			}
+		}
+
+		// Backup verified — now atomically restore legacy files, then deactivate/archive DB.
+		for _, rf := range toRestore {
+			if err := os.MkdirAll(filepath.Dir(rf.dst), 0755); err != nil {
+				_ = st.Close()
+				return err
+			}
+			if err := atomicWriteFile(rf.dst, rf.data, rf.mode); err != nil {
+				_ = st.Close()
+				return err
+			}
+		}
+
 		_ = st.SetActiveMode(ctx, "legacy")
 		_ = st.SaveActivationState(ctx, configdb.ActivationState{
 			Stage:          "idle",
@@ -699,45 +753,43 @@ func Recover(ctx context.Context, root string, confirmDiscardNew bool, timers Ti
 		_ = os.Remove(livePath + "-wal")
 		_ = os.Remove(livePath + "-shm")
 
-		restored := 0
-		if backupDir != "" {
-			mBytes, merr := os.ReadFile(filepath.Join(backupDir, "manifest.json"))
-			if merr == nil {
-				var manifest BackupManifest
-				if json.Unmarshal(mBytes, &manifest) == nil {
-					for _, f := range manifest.Files {
-						src := filepath.Join(backupDir, filepath.FromSlash(f.BackupRel))
-						data, rerr := os.ReadFile(src)
-						if rerr != nil {
-							return rerr
-						}
-						if sha256Bytes(data) != f.SHA256 {
-							return fmt.Errorf("backup integrity failure for %s", f.LogicalPath)
-						}
-						dst := rootJoin(root, f.LogicalPath)
-						if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-							return err
-						}
-						if err := os.WriteFile(dst, data, os.FileMode(f.Mode)); err != nil {
-							return err
-						}
-						_ = os.Chmod(dst, os.FileMode(f.Mode))
-						restored++
-					}
-					if len(manifest.TimerStates) > 0 {
-						timerStates = manifest.TimerStates
-					}
-				}
-			}
-		}
 		if err := timers.RestoreLegacyTimers(timerStates); err != nil {
 			return err
 		}
 
 		out.Action = "restored_from_backup"
-		out.RestoredFiles = restored
+		out.RestoredFiles = len(toRestore)
 		out.LegacyKeptIntact = true
 		return nil
 	})
 	return out, err
+}
+
+func atomicWriteFile(dst string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, ".lrk-restore-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, dst)
 }

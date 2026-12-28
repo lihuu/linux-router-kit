@@ -691,7 +691,7 @@ func parseStrictTOMLStrArray(val string) ([]string, error) {
 	}
 	var out []string
 	var cur strings.Builder
-	inQuote := false
+	var quote rune
 	escaped := false
 	for _, r := range inner {
 		if escaped {
@@ -699,17 +699,22 @@ func parseStrictTOMLStrArray(val string) ([]string, error) {
 			escaped = false
 			continue
 		}
-		if r == '\\' && inQuote {
+		if r == '\\' && quote == '"' {
 			cur.WriteRune(r)
 			escaped = true
 			continue
 		}
-		if r == '"' {
-			inQuote = !inQuote
+		if quote == 0 && (r == '"' || r == '\'') {
+			quote = r
 			cur.WriteRune(r)
 			continue
 		}
-		if r == ',' && !inQuote {
+		if quote != 0 && r == quote {
+			quote = 0
+			cur.WriteRune(r)
+			continue
+		}
+		if r == ',' && quote == 0 {
 			tok := strings.TrimSpace(cur.String())
 			if tok != "" {
 				s, err := unquoteTOMLStr(tok)
@@ -723,7 +728,7 @@ func parseStrictTOMLStrArray(val string) ([]string, error) {
 		}
 		cur.WriteRune(r)
 	}
-	if inQuote {
+	if quote != 0 {
 		return nil, errors.New("unterminated string in TOML array")
 	}
 	if tok := strings.TrimSpace(cur.String()); tok != "" {

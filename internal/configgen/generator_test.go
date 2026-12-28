@@ -217,3 +217,38 @@ func TestGenerateCore_PureNetplanNoHeaderAndFailClosedWhenDAEInactive(t *testing
 		t.Fatalf("expected restricted DNS and safe local home.arpa fallback:\n%s", core.DNSMasqConf)
 	}
 }
+
+func TestReviewFixes_SingleQuoteRejectedEmptyAllowedValidAndExtraFilterMITMExclusion(t *testing.T) {
+	// 1. Single-quote breakout in subscription URL must be rejected.
+	snap := sampleManagedSnapshot()
+	snap.DAESubscriptions[0].URL = "https://sub.example.test/'injected"
+	if _, err := GenerateDAE(snap, nil, "", "/run/linux-router-kit"); err == nil {
+		t.Fatal("expected single-quote subscription URL to be rejected")
+	}
+
+	// 2. Group with only negative ExtraFilters must STILL receive !name(mitm_local) exclusion.
+	snap2 := sampleManagedSnapshot()
+	snap2.DAEGroups[0].Members = nil
+	snap2.DAEGroups[0].ExtraFilters = []string{"!keyword(test)"}
+	art, err := GenerateDAE(snap2, nil, "", "/run/linux-router-kit")
+	if err != nil {
+		t.Fatalf("GenerateDAE with ExtraFilters: %v", err)
+	}
+	if !strings.Contains(art.ConfigText, "filter: !name(mitm_local)") {
+		t.Fatalf("expected !name(mitm_local) even when ExtraFilters present:\n%s", art.ConfigText)
+	}
+
+	// 3. Builtin proxy mode with empty ProxyDirect must not emit invalid empty nftables set `{  }`.
+	snap3 := sampleManagedSnapshot()
+	snap3.DAE.Mode = "builtin"
+	snap3.DAE.ProxyDirect = nil
+	snap3.DAE.ProxyOrdinary = nil
+	snap3.DAE.ProxyAllowFallback = false
+	core, err := GenerateCore(snap3, router.Inventory{}, false, true)
+	if err != nil {
+		t.Fatalf("GenerateCore builtin empty direct: %v", err)
+	}
+	if strings.Contains(core.NFTablesRules, "{  }") || strings.Contains(core.NFTablesRules, "{ }") {
+		t.Fatalf("invalid empty nftables set emitted:\n%s", core.NFTablesRules)
+	}
+}

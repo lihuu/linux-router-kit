@@ -301,7 +301,11 @@ func renderCoreNFTables(snap configdb.Snapshot, daeActive bool) string {
 		if snap.DAE.ProxyAllowFallback {
 			allowed = append(allowed, snap.DAE.ProxyOrdinary...)
 		}
-		fmt.Fprintf(&b, " iifname %q oifname %q ip daddr != { %s } counter drop\n iifname %q meta l4proto {tcp, udp} th dport 53 counter drop\n", l, w, strings.Join(allowed, ", "), l)
+		if len(allowed) == 0 {
+			fmt.Fprintf(&b, " iifname %q oifname %q counter drop\n iifname %q meta l4proto {tcp, udp} th dport 53 counter drop\n", l, w, l)
+		} else {
+			fmt.Fprintf(&b, " iifname %q oifname %q ip daddr != { %s } counter drop\n iifname %q meta l4proto {tcp, udp} th dport 53 counter drop\n", l, w, strings.Join(allowed, ", "), l)
+		}
 	case "managed_custom", "external":
 		fmt.Fprintf(&b, " iifname %q meta l4proto {tcp, udp} th dport 53 counter drop\n", l)
 		if !daeActive {
@@ -833,6 +837,9 @@ func GenerateDAE(snap configdb.Snapshot, desc *MITMDescriptor, builtinNodeURI, r
 		if strings.TrimSpace(builtinNodeURI) == "" {
 			return DAEArtifacts{}, errors.New("builtin proxy mode requires SOCKS5 node URI from node.url")
 		}
+		if strings.ContainsAny(builtinNodeURI, "'\r\n\\\x00") {
+			return DAEArtifacts{}, errors.New("builtin node URI contains illegal characters")
+		}
 		lanIP := ""
 		if pfx, err := netip.ParsePrefix(snap.Network.Router.LAN.AddressCIDR); err == nil {
 			lanIP = pfx.Addr().String()
@@ -955,6 +962,9 @@ routing {
 			if !s.Enabled {
 				continue
 			}
+			if strings.ContainsAny(s.URL, "'\r\n\\\x00") {
+				return DAEArtifacts{}, fmt.Errorf("subscription %q URL contains illegal quote or control characters", s.Name)
+			}
 			fmt.Fprintf(&b, "  %s: '%s'\n", s.Name, s.URL)
 		}
 		b.WriteString("}\n\n")
@@ -965,6 +975,9 @@ routing {
 	for _, n := range snap.DAENodes {
 		if !n.Enabled {
 			continue
+		}
+		if strings.ContainsAny(n.URI, "'\r\n\\\x00") {
+			return DAEArtifacts{}, fmt.Errorf("node %q URI contains illegal quote or control characters", n.Name)
 		}
 		fmt.Fprintf(&b, "  %s: '%s'\n", n.Name, n.URI)
 	}
@@ -1013,25 +1026,24 @@ routing {
 	b.WriteString("group {\n")
 	for _, g := range snap.DAEGroups {
 		fmt.Fprintf(&b, "  %s {\n", g.Name)
-		hasFilter := false
+		hasPositiveMember := false
 		for _, m := range g.Members {
 			if m.MemberKind == "subscription" {
 				if sub, ok := subByID[m.SubscriptionID]; ok && sub.Enabled {
 					fmt.Fprintf(&b, "    filter: subtag(%s)\n", sub.Name)
-					hasFilter = true
+					hasPositiveMember = true
 				}
 			} else if m.MemberKind == "node" {
 				if node, ok := nodeByID[m.NodeID]; ok && node.Enabled {
 					fmt.Fprintf(&b, "    filter: name(%s)\n", node.Name)
-					hasFilter = true
+					hasPositiveMember = true
 				}
 			}
 		}
 		for _, ef := range g.ExtraFilters {
 			fmt.Fprintf(&b, "    filter: %s\n", ef)
-			hasFilter = true
 		}
-		if needMITMNode && !hasFilter {
+		if needMITMNode && !hasPositiveMember {
 			fmt.Fprintf(&b, "    filter: !name(%s)\n", MITMNodeName)
 		}
 		fmt.Fprintf(&b, "    policy: %s\n  }\n", g.Policy)

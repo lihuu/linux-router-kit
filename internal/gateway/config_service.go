@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,6 +14,8 @@ import (
 	"linux-router-kit/internal/configgen"
 	"linux-router-kit/internal/router"
 )
+
+var mitmScriptPathRefRe = regexp.MustCompile(`(?i)script-path\s*=\s*([^\s,]+)`)
 
 var (
 	configDBPath        = configdb.DefaultDBPath
@@ -269,11 +273,14 @@ func handleConfigDAEMutate(q request) (any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	meta, err := st.Meta(ctx)
+	snap, err := st.ReadSnapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if m.Op == "raw_routing_overwrite" && meta.ActiveMode == "sqlite_managed" {
+	if snap.Meta.ActiveMode == "external_dae" || snap.DAE.Mode == "external" {
+		return nil, errors.New("外部原生 DAE 模式下禁止通过结构化 API 修改配置，请先显式导入或切换模式")
+	}
+	if m.Op == "raw_routing_overwrite" && snap.Meta.ActiveMode == "sqlite_managed" {
 		return nil, errors.New("托管模式下禁止全文直接覆盖 routing，请使用结构化规则或批量文本导入")
 	}
 
@@ -299,25 +306,9 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if len(unsupported) > 0 {
 			return nil, fmt.Errorf("存在无法无损解析的规则（已拒绝导入，不会转为 direct）: %s", strings.Join(unsupported, "; "))
 		}
-		var newRev int64
-		if m.ReplaceAll {
-			newRev, err = st.ReplaceDAERules(ctx, m.BaseRevision, "web", parsed)
-		} else {
-			newRev, err = st.BulkInsertDAERules(ctx, m.BaseRevision, "web", parsed)
-		}
+		newRev, err := st.ReplaceDAERulesAndFallback(ctx, m.BaseRevision, "web", parsed, m.ReplaceAll, strings.TrimSpace(m.Fallback))
 		if err != nil {
 			return nil, err
-		}
-		if fb := strings.TrimSpace(m.Fallback); fb != "" {
-			snap, serr := st.ReadSnapshot(ctx)
-			if serr != nil {
-				return nil, serr
-			}
-			snap.DAE.FallbackOutbound = fb
-			newRev, err = st.SaveDAEConfig(ctx, newRev, "web", snap.DAE)
-			if err != nil {
-				return nil, err
-			}
 		}
 		return map[string]any{
 			"revision":       newRev,
@@ -493,13 +484,52 @@ func handleConfigMITMMutate(q request) (any, error) {
 		if m.ModuleEnabled != nil {
 			en = *m.ModuleEnabled
 		}
-		id, newRev, err := st.UpsertMITMModule(ctx, m.BaseRevision, "web", configdb.MITMModule{
-			Filename: rel, Position: 10, Enabled: en, Content: m.ModuleContent,
-		}, m.ScriptIDs)
+		snap, err := st.ReadSnapshot(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"id": id, "revision": newRev, "filename": rel}, nil
+		scriptIDByPath := map[string]int64{}
+		for _, sc := range snap.MITMScripts {
+			scriptIDByPath[sc.Filename] = sc.ID
+		}
+		resolvedIDs := append([]int64(nil), m.ScriptIDs...)
+		for _, match := range mitmScriptPathRefRe.FindAllStringSubmatch(m.ModuleContent, -1) {
+			if len(match) == 2 {
+				sp := strings.Trim(strings.TrimSpace(match[1]), `"'`)
+				if strings.HasPrefix(sp, "scripts/") {
+					sid, ok := scriptIDByPath[sp]
+					if !ok {
+						return nil, fmt.Errorf("module %q references missing script %q; upload the script first", rel, sp)
+					}
+					if !slices.Contains(resolvedIDs, sid) {
+						resolvedIDs = append(resolvedIDs, sid)
+					}
+				}
+			}
+		}
+		mod := configdb.MITMModule{
+			Filename: rel, Position: 10, Enabled: en, Content: m.ModuleContent, ScriptIDs: resolvedIDs,
+		}
+		// Validate candidate MITM snapshot before persisting.
+		updated := false
+		for i := range snap.MITMModules {
+			if snap.MITMModules[i].Filename == rel {
+				snap.MITMModules[i] = mod
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			snap.MITMModules = append(snap.MITMModules, mod)
+		}
+		if _, err := configgen.GenerateMITM(snap, runtimeArtifactsDir); err != nil {
+			return nil, err
+		}
+		id, newRev, err := st.UpsertMITMModule(ctx, m.BaseRevision, "web", mod, resolvedIDs)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"id": id, "revision": newRev, "filename": rel, "script_ids": resolvedIDs}, nil
 
 	case "delete_module":
 		newRev, err := st.DeleteMITMModule(ctx, m.BaseRevision, "web", m.ModuleID)

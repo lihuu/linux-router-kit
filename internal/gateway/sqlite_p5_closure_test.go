@@ -2,10 +2,13 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"linux-router-kit/internal/configdb"
 	"linux-router-kit/internal/nettxn"
@@ -25,6 +28,8 @@ func TestP5Closure_ManagedModeEliminatesBothP0Counterexamples(t *testing.T) {
 	origCfg := daeSourcesConfigPath
 	origJSON := daeRulesJSONPath
 	origBin := daeSourcesResolveBin
+	origVal := daeSourcesValidate
+	origReload := daeSourcesReload
 	origActive := daeSourcesIsActive
 	origChown := daeSourcesChown
 	origHome := sysHomeDNSOK
@@ -35,6 +40,8 @@ func TestP5Closure_ManagedModeEliminatesBothP0Counterexamples(t *testing.T) {
 		daeSourcesConfigPath = origCfg
 		daeRulesJSONPath = origJSON
 		daeSourcesResolveBin = origBin
+		daeSourcesValidate = origVal
+		daeSourcesReload = origReload
 		daeSourcesIsActive = origActive
 		daeSourcesChown = origChown
 		sysHomeDNSOK = origHome
@@ -54,6 +61,8 @@ func TestP5Closure_ManagedModeEliminatesBothP0Counterexamples(t *testing.T) {
 	daeSourcesConfigPath = func() string { return legacyDAE }
 	daeRulesJSONPath = legacyJSON
 	daeSourcesResolveBin = func() string { return "/usr/bin/dae" }
+	daeSourcesValidate = func(_, _ string) (string, error) { return "", nil }
+	daeSourcesReload = func() (string, error) { return "", nil }
 	daeSourcesIsActive = func() bool { return true }
 	daeSourcesChown = func(string) {}
 	sysHomeDNSOK = func() bool { return false }
@@ -158,5 +167,213 @@ func TestP5Closure_ManagedModeEliminatesBothP0Counterexamples(t *testing.T) {
 	}
 	if _, err := handleDAESourceOp(request{DAESourceOp: "add", DAESourceKind: "node", DAESourceName: "n1", DAESourceURL: "socks5://1.2.3.4:1080"}); err == nil {
 		t.Fatal("expected external_dae write to be rejected")
+	}
+}
+
+func TestReviewFixes_RuntimeDirPermsUnderStrictUmaskAndStaleCleanup(t *testing.T) {
+	origChown := daeSourcesChown
+	origHome := sysHomeDNSOK
+	t.Cleanup(func() {
+		daeSourcesChown = origChown
+		sysHomeDNSOK = origHome
+	})
+	daeSourcesChown = func(string) {}
+	sysHomeDNSOK = func() bool { return false }
+
+	st, dbPath, rtDir, rev := setupManagedSQLiteFixture(t)
+	ctx := context.Background()
+	sid, rev, err := st.UpsertMITMScript(ctx, rev, "test", configdb.MITMScript{
+		Filename: "scripts/shared.js", Content: "$done({});\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rev, err = st.UpsertMITMModule(ctx, rev, "test", configdb.MITMModule{
+		Filename: "demo.sgmodule", Position: 10, Enabled: true,
+		Content: "[Script]\ns = type=http-response,pattern=^https://a$,script-path=scripts/shared.js\n",
+	}, []int64{sid})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate router-kit startup UMask(0027): runtime dirs must STILL be 0755 so User=lrk-mitm can traverse!
+	oldMask := syscall.Umask(0027)
+	t.Cleanup(func() { syscall.Umask(oldMask) })
+
+	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{RuntimeDir: rtDir, DBPath: dbPath}); err != nil {
+		t.Fatalf("rebuild under umask 0027: %v", err)
+	}
+	for _, rel := range []string{"", "mitm", "mitm/modules", "mitm/modules/scripts"} {
+		p := filepath.Join(rtDir, rel)
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if info.Mode().Perm() != 0755 {
+			t.Fatalf("dir %s mode = %04o, want 0755", p, info.Mode().Perm())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(rtDir, ".sqlite-managed")); err != nil {
+		t.Fatalf("expected .sqlite-managed marker: %v", err)
+	}
+
+	// Finding #2: switching DAE to external and disabling MITM must remove stale runtime files!
+	snap, err := st.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.DAE.Mode = "external"
+	snap.DAE.CustomPath = "/etc/dae/config.dae"
+	rev, err = st.SaveDAEConfig(ctx, rev, "test", snap.DAE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.MITM.ServiceEnabled = false
+	if _, err := st.SaveMITMConfig(ctx, rev, "test", snap.MITM); err != nil {
+		t.Fatal(err)
+	}
+	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{RuntimeDir: rtDir, DBPath: dbPath}); err != nil {
+		t.Fatalf("rebuild after external/disable: %v", err)
+	}
+	for _, stale := range []string{"config.dae", "dae.env", "mitm.toml", "mitm"} {
+		if _, err := os.Stat(filepath.Join(rtDir, stale)); !os.IsNotExist(err) {
+			t.Fatalf("expected stale artifact %s removed, stat err=%v", stale, err)
+		}
+	}
+}
+
+func TestReviewFixes_PendingGuardExternalDAEBlockAndAutoScriptLink(t *testing.T) {
+	origDB := configDBPath
+	origRT := runtimeArtifactsDir
+	origStore := store
+	origBin := daeSourcesResolveBin
+	origVal := daeSourcesValidate
+	origReload := daeSourcesReload
+	origActive := daeSourcesIsActive
+	origChown := daeSourcesChown
+	origHome := sysHomeDNSOK
+	t.Cleanup(func() {
+		configDBPath = origDB
+		runtimeArtifactsDir = origRT
+		store = origStore
+		daeSourcesResolveBin = origBin
+		daeSourcesValidate = origVal
+		daeSourcesReload = origReload
+		daeSourcesIsActive = origActive
+		daeSourcesChown = origChown
+		sysHomeDNSOK = origHome
+	})
+
+	st, dbPath, rtDir, rev := setupManagedSQLiteFixture(t)
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	netplanDir := filepath.Join(tmp, "netplan")
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(netplanDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	configDBPath = dbPath
+	runtimeArtifactsDir = rtDir
+	store = nettxn.Store{Netplan: netplanDir, State: stateDir}
+	daeSourcesResolveBin = func() string { return "/usr/bin/dae" }
+	daeSourcesValidate = func(_, _ string) (string, error) { return "", nil }
+	reloads := 0
+	daeSourcesReload = func() (string, error) { reloads++; return "", nil }
+	daeSourcesIsActive = func() bool { return true }
+	daeSourcesChown = func(string) {}
+	sysHomeDNSOK = func() bool { return false }
+
+	// Finding #5: upsert_module auto-links script-path=scripts/shared.js and rejects missing script!
+	if _, err := handleConfigMITMMutate(request{
+		ConfigMITMMutate: &configMITMMutateReq{
+			Op:             "upsert_module",
+			BaseRevision:   rev,
+			ModuleFilename: "auto.sgmodule",
+			ModuleContent:  "[Script]\ns = type=http-response,pattern=^https://a$,script-path=scripts/missing.js\n",
+		},
+	}); err == nil {
+		t.Fatal("expected upsert_module to reject missing script reference")
+	}
+	resScr, err := handleConfigMITMMutate(request{
+		ConfigMITMMutate: &configMITMMutateReq{
+			Op:             "upsert_script",
+			BaseRevision:   rev,
+			ScriptFilename: "scripts/shared.js",
+			ScriptContent:  "$done({});\n",
+		},
+	})
+	if err != nil {
+		t.Fatalf("upsert_script: %v", err)
+	}
+	rev = resScr.(map[string]any)["revision"].(int64)
+	resMod, err := handleConfigMITMMutate(request{
+		ConfigMITMMutate: &configMITMMutateReq{
+			Op:             "upsert_module",
+			BaseRevision:   rev,
+			ModuleFilename: "auto.sgmodule",
+			ModuleContent:  "[Script]\ns = type=http-response,pattern=^https://a$,script-path=scripts/shared.js\n",
+		},
+	})
+	if err != nil {
+		t.Fatalf("upsert_module with existing script: %v", err)
+	}
+	rev = resMod.(map[string]any)["revision"].(int64)
+	// Deleting shared.js must now fail due to auto-linked FK RESTRICT!
+	if _, err := handleConfigMITMMutate(request{
+		ConfigMITMMutate: &configMITMMutateReq{
+			Op:             "delete_script",
+			BaseRevision:   rev,
+			ScriptFilename: "scripts/shared.js",
+		},
+	}); err == nil {
+		t.Fatal("expected delete_script to fail while auto-linked module references it")
+	}
+
+	// Finding #4: syncDAEMITMSQLite reloads active DAE!
+	if _, err := syncDAEMITMWithPaths(defaultMITMPaths(), "", true); err != nil {
+		t.Fatalf("syncDAEMITMWithPaths: %v", err)
+	}
+	if reloads == 0 {
+		t.Fatal("expected syncDAEMITMSQLite to reload active DAE")
+	}
+
+	// Finding #3a: syncDAEMITMSQLite must reject mutations during a pending nettxn!
+	curSnap := nettxn.Snapshot{nettxn.Managed: {Data: []byte("network:\n  version: 2\n"), Mode: 0600}}
+	if err := os.WriteFile(filepath.Join(netplanDir, nettxn.Managed), curSnap[nettxn.Managed].Data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	jBytes, _ := json.Marshal(map[string]any{
+		"Original": curSnap,
+		"Current":  curSnap,
+		"Pending": map[string]any{
+			"ID":       "pending-txn-01",
+			"Deadline": time.Now().Add(time.Minute),
+			"Before":   curSnap,
+			"After":    curSnap,
+		},
+	})
+	if err := os.WriteFile(filepath.Join(stateDir, "journal.json"), jBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncDAEMITMWithPaths(defaultMITMPaths(), "", false); err == nil || !strings.Contains(err.Error(), "pending") {
+		t.Fatalf("expected syncDAEMITMSQLite blocked by pending txn, got %v", err)
+	}
+	_ = os.Remove(filepath.Join(stateDir, "journal.json"))
+
+	// Finding #3b: handleConfigDAEMutate must block writes in external_dae mode!
+	if err := st.SetActiveMode(context.Background(), "external_dae"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleConfigDAEMutate(request{
+		ConfigDAEMutate: &configDAEMutateReq{
+			Op:           "set_fallback",
+			BaseRevision: rev,
+			Fallback:     "proxy",
+		},
+	}); err == nil {
+		t.Fatal("expected handleConfigDAEMutate rejected in external_dae mode")
 	}
 }
