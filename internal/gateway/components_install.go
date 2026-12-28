@@ -492,7 +492,7 @@ func installDAEComponent(opts componentActionOpts, out io.Writer) error {
 	}
 	const targetBin = "/usr/local/bin/dae"
 	const targetAssetDir = "/usr/local/share/dae"
-	if err := os.MkdirAll(targetAssetDir, 0755); err != nil {
+	if err := mkdirAllWithMode(targetAssetDir, 0755); err != nil {
 		return err
 	}
 
@@ -599,7 +599,7 @@ func installDAEComponent(opts componentActionOpts, out io.Writer) error {
 		return err
 	}
 	if !unitInstalled(daeService) {
-		if err := os.WriteFile("/etc/systemd/system/"+daeService, []byte(daeServiceUnitContent), 0644); err != nil {
+		if err := writeWorldReadableUnit("/etc/systemd/system/"+daeService, daeServiceUnitContent); err != nil {
 			return err
 		}
 		_ = do("systemctl", "daemon-reload")
@@ -649,7 +649,7 @@ func installMITMComponent(opts componentActionOpts, out io.Writer) error {
 		}
 	}
 	if !unitInstalled(mitmService) {
-		if err := os.WriteFile("/etc/systemd/system/"+mitmService, []byte(mitmServiceUnitContent), 0644); err != nil {
+		if err := writeWorldReadableUnit("/etc/systemd/system/"+mitmService, mitmServiceUnitContent); err != nil {
 			return err
 		}
 		_ = do("systemctl", "daemon-reload")
@@ -670,7 +670,7 @@ func installMITMComponent(opts componentActionOpts, out io.Writer) error {
 func installXrayComponent(opts componentActionOpts, out io.Writer) error {
 	const targetBin = "/usr/local/bin/xray"
 	const targetAssetDir = "/usr/local/share/xray"
-	if err := os.MkdirAll(targetAssetDir, 0755); err != nil {
+	if err := mkdirAllWithMode(targetAssetDir, 0755); err != nil {
 		return err
 	}
 	if opts.FromFile != "" {
@@ -752,12 +752,19 @@ func installXrayComponent(opts componentActionOpts, out io.Writer) error {
 		}
 	}
 	if !unitInstalled("linux-router-kit-xray.service") {
-		if err := os.WriteFile("/etc/systemd/system/linux-router-kit-xray.service", []byte(xrayServiceUnitContent), 0644); err != nil {
+		if err := writeWorldReadableUnit("/etc/systemd/system/linux-router-kit-xray.service", xrayServiceUnitContent); err != nil {
 			return err
 		}
 		_ = do("systemctl", "daemon-reload")
 	}
 	return nil
+}
+
+func writeWorldReadableUnit(path, content string) error {
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0644)
 }
 
 func validateDAESingleQuotedToken(name, val string) (string, error) {

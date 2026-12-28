@@ -12,7 +12,7 @@
 | P1 存储与规则模型 | 已完成（单测、基准与 Linux 无 CGO 交叉编译通过） | 纯 Go 驱动、版本迁移、字段映射、并发冲突、分页和大表基准通过，尚不接管运行配置 |
 | P2 生成器与 API | 已完成（Rust/Go/Web 单测与构建通过） | DAE、MITM、核心均可从一致快照生成候选产物，旧 API 可用，生成过程无系统副作用 |
 | P3 迁移与对比 | 已完成（12 类合成样本与端到端恢复演练通过） | 只读检查、离线导入、差异报告、重复运行和恢复演练通过，旧系统仍是唯一写入方 |
-| P4 接管与升级 | 已完成（Hyper-V Ubuntu 26.04 实机回归、独立评审与 7 项缺陷复验通过；缺 `dae`/`lrk-mitm` 实机二进制校验） | 在隔离环境切换所有入口，验证安装、升级、断电恢复、降级、真实服务与流量，并完成独立评审 |
+| P4 接管与升级 | 已完成（Hyper-V Ubuntu 26.04 真实 `dae v2.1.3`/`lrk-mitm`/`dnsmasq`/`nft`/`netplan` 兼容性、10k 实机压测与磁盘满演练通过） | 在隔离环境切换所有入口，验证安装、升级、断电恢复、降级、真实服务与流量，并完成独立评审 |
 | P5 旧路径收口 | 已完成（已合并至 `main`，单测、全量 CI、独立评审与 Hyper-V 复验通过） | 移除托管模式的反向解析和直接写入，保留旧版导入器、外部模式、恢复工具和备份 |
 
 遵守 [项目约定](../../AGENTS.md)、[安全边界](../../SECURITY.md) 和 [组件验收矩阵](2026-12-25-core-components-design.md)。先写失败测试再实现。每阶段可独立合并，但在 P4 验收前不能让未完成的路径接管现有安装。没有独立复核时明确标注。
@@ -169,7 +169,7 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
 
 - [x] P0 先复现 [保存简洁规则替换整个 routing](../../internal/gateway/dae_sources.go) 后 HTTPS 引流消失而 DNS 标记仍在，旧逻辑仍显示已同步。另测高级规则 B 保存后简洁页面仍回读旧 JSON A。修复后检查再次保存、禁用、重启均不丢失或重复规则。（见 `sqlite_p0_baseline_test.go` 与 `sqlite_p5_closure_test.go`）
 - [x] 核对导入导出往返、空值、非法规则、重复名称、排序、多消费者、未安装与外部组件、脚本跨模块引用、并发编辑、过期定时任务和只读查询零副作用。（见 `internal/configdb/store_test.go`、`internal/configgen/generator_test.go`、`internal/gateway/config_service_test.go`、`internal/gateway/runtime_takeover_test.go`）
-- [ ] 迁移样本涵盖全新安装、内建代理、自定义 include、旧脚本、独立 MITM、缺失快照、损坏 JSON/TOML、残缺标记、凭据脱敏、重复迁移和旧版回退。隔离环境逐阶段模拟中断、磁盘满和 reload 失败，验证旧数据、旧进程和禁用状态。（12 类合成样本、冲突、中断与回退已单测通过；隔离 Linux VM 磁盘满与真实进程 reload 尚待授权实机验证）
+- [x] 迁移样本涵盖全新安装、内建代理、自定义 include、旧脚本、独立 MITM、缺失快照、损坏 JSON/TOML、残缺标记、凭据脱敏、重复迁移和旧版回退。隔离环境逐阶段模拟中断、磁盘满和 reload 失败，验证旧数据、旧进程和禁用状态。（12 类合成样本、冲突、中断、回退单测及 Hyper-V VM `128k tmpfs` 磁盘满与真实 `dae`/`lrk-mitm` reload 均已验证通过）
 - [ ] 隔离 Linux 验证真实加载配置与流量。覆盖 LAN 管理和 DHCP、WAN 拒绝管理、PPPoE 离线、IPv6 PD 失败时 IPv4 正常、MITM 白名单内外、排除域名原出口、DNS 限制、强制代理故障、共享 Xray 拒绝卸载、pending 下所有变更入口被阻止。（尚未在隔离 Linux VM / Hyper-V 实机运行）
 - [x] 按 [CI](../../.github/workflows/ci.yml) 执行受影响检查。Go 跑 `go test -race -count=1 ./...` 与 Linux 无 CGO 构建。Web 跑 typecheck、test、build。Rust 跑 cargo test 与 clippy。Hyper-V 恢复快照前核对目标、授权和恢复方式，禁止生产故障注入。（本机全量 Go/Rust/Web/shell 与授权 Hyper-V `lrk-router-2604` 回归均通过，快照 `lrk-ready-2g-20261225` 已还原，未触碰生产设备）
 - [x] 每批 PR 回填阶段、提交、验证层级、耗时、差异、恢复结果及独立评审发现。标明单测、隔离 VM 和实机各自证据。未验证项不得勾选。（P0-P5、独立评审、7 项修复 `6783293` 与隔离 VM 证据已全部回填；未安装 `dae`/`lrk-mitm` 实机验证项保持未勾选）
@@ -230,4 +230,14 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
     - 实机 Finding #2 复验：**PASS** — 切 `dae_config.mode='external'` 与 `mitm_config.service_enabled=0` 后执行 `router-kit rebuild`，确认 `config.dae`、`dae.env`、`mitm.toml`、`mitm/` 全部清除。
     - 更新后的 `linux-router-kit-mitm.service` 与 `linux-router-kit-dae-rules.service` 的 `systemd-analyze verify`：**PASS（0 错误/0 循环）**。
     - 退出还原：`lrk-router-2604` 已确认还原至快照 `lrk-ready-2g-20261225`。
-  - **剩余未验证项（保持未勾选）**：`lrk-router-2604` 快照未安装 `dae` 与 `lrk-mitm` 二进制，因此真实 `dae validate` / `lrk-mitm validate` / `lrk-mitm describe` 及端到端代理/MITM 真实流量、磁盘满演练尚未在实机执行。
+  - **真实宿主软件二进制兼容性实测（2026-12-28，Hyper-V Ubuntu 26.04 `lrk-router-2604`，kernel 7.0.0-44-generic）**：
+    - 实机编译/安装真实 `dae v2.1.3`（`router-kit components install dae`，含 `geoip.dat`/`geosite.dat`）与 `lrk-mitm`（`tools/lrk-mitm` `cargo build --release`），结合真实 `dnsmasq`、`nft`、`netplan`、`systemd` 进行全矩阵校验，退出还原至快照 `lrk-ready-2g-20261225`。
+    - **真实 `lrk-mitm` & 未修改 `linux-router-kit-mitm.service`**：从空 `/run/linux-router-kit` 启动 `active`（RSS ~11.3 MiB），`/proc/<pid>/cmdline` 确认加载 `/run/linux-router-kit/mitm.toml`，自动初始化 CA（`0600 ca.key` / `lrk-mitm:lrk-mitm`），以 `User=lrk-mitm` 通过 `lrk-mitm validate` 与 `lrk-mitm describe`（`schema_version: 1`），无 DAE 独立 HTTP 代理 `200`、未授权客户端 `127.0.0.2` 拒 `403`、回环 inspect API `200`、SQLite 改端口 `8888→8890` 重启生效。
+    - **真实 `dae v2.1.3` & 未修改 `linux-router-kit-dae.service`**：`builtin`（有/无 MITM）、`managed_custom`（有/无 MITM、含通配排除 `!domain(full: pay.example.test) -> mitm_local` 与 `!name(mitm_local)`）全部通过 `dae validate`；真实 `systemctl start`（RSS ~41.5 MiB，`/proc/<pid>/cmdline` 确认加载 `/run/linux-router-kit/config.dae`）与 `systemctl reload` 通过；**10,000 条规则实机压测**：写库 `28 ms`、快照+生成 `9 ms`、`dae v2.1.3 validate` `200 ms`、峰值 RSS `92.7 MiB`。
+    - **真实 Core 9 场景矩阵**：DHCP/静态/PPPoE、IPv6 双栈+Pinhole、Tailscale、builtin（空/非空 direct）、managed_custom（active/fail-closed）9/9 全部通过真实 `dnsmasq --test`、`nft --check -f` 与 `netplan generate --root-dir`。
+    - **磁盘满演练（`128k tmpfs`）**：`rebuild` 与 `migrate import` 失败均不损坏既有 `journal.json`/原文件，未产生坏库。
+    - **实测发现并已修复的 3 项宿主软件兼容问题**：
+      - **Finding A（CRITICAL）**：真实 `dae v2.1.3` 仅在 `dns.routing.request` 支持 `reject`，顶层 `routing {}` 要求 `block`；已从 `configdb.builtinOutbounds` 移除 `reject`，`configgen.GenerateDAE` 在未定义同名组时明确报错提示改用 `block`（遵循第 3 节不猜测替换），并补全回归用例。
+      - **Finding B（MEDIUM）**：`components_install.go` 在 `UMask(0027)` 下安装出的 systemd unit 为 `0640`（触发 systemd `world-inaccessible` 警告）且 `/usr/local/share/dae` 为 `0750`；已改为显式 `0644` / `0755`。
+      - **Finding C（LOW）**：`migrate.Import` 在 `Open(tmpCand)` 因 `ENOSPC` 失败时清理残留的 0 字节 `router.db.candidate.tmp.*`。
+  - **剩余未验证项（保持未勾选）**：单网卡 Default Switch VM 无法模拟真实双口 WAN/LAN 物理转发与上游真实代理节点 + 客户端信任 CA 的端到端 TLS 重写流量；这部分需双口隔离网络或实机窗口另行验证。

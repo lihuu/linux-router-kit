@@ -130,7 +130,7 @@ func Materialize(baseDir string, s Scenario) (BuiltFixture, error) {
 			"rules": []string{
 				"IP-CIDR,127.0.0.1,direct",
 				"GEOIP,private,direct",
-				"DOMAIN,ads.example.test,reject",
+				"DOMAIN,ads.example.test,block",
 				"DOMAIN-SUFFIX,example.test,proxy",
 			},
 			"rule_sets": []string{},
@@ -677,7 +677,7 @@ routing {
   # END LRK-MITM ROUTING
   dip(127.0.0.1) -> direct
   dip(geoip:private) -> direct
-  domain(full: ads.example.test) -> reject
+  domain(full: ads.example.test) -> block
   domain(suffix: example.test) -> proxy
   fallback: direct
 }

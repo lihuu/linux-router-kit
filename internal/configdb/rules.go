@@ -51,7 +51,6 @@ var (
 	builtinOutbounds = map[string]bool{
 		"direct":      true,
 		"proxy":       true,
-		"reject":      true,
 		"block":       true,
 		"must_direct": true,
 		"must_rules":  true,

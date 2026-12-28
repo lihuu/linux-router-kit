@@ -84,7 +84,7 @@ func TestP5Closure_ManagedModeEliminatesBothP0Counterexamples(t *testing.T) {
 		_, err := handleDAESourceOp(request{
 			DAESourceOp: "save_rules_profile",
 			DAERulesProfile: &DAERulesProfile{
-				Rules:    []string{"DOMAIN-SUFFIX,openai.com,proxy", "DOMAIN,ads.example.test,reject"},
+				Rules:    []string{"DOMAIN-SUFFIX,openai.com,proxy", "DOMAIN,ads.example.test,block"},
 				RuleSets: []string{},
 				Fallback: "direct",
 			},
@@ -215,6 +215,14 @@ func TestReviewFixes_RuntimeDirPermsUnderStrictUmaskAndStaleCleanup(t *testing.T
 	}
 	if _, err := os.Stat(filepath.Join(rtDir, ".sqlite-managed")); err != nil {
 		t.Fatalf("expected .sqlite-managed marker: %v", err)
+	}
+	// Finding B: unit writer must produce 0644 even under UMask(0027).
+	unitPath := filepath.Join(t.TempDir(), "test.service")
+	if err := writeWorldReadableUnit(unitPath, "[Unit]\nDescription=test\n"); err != nil {
+		t.Fatalf("writeWorldReadableUnit: %v", err)
+	}
+	if stUnit, err := os.Stat(unitPath); err != nil || stUnit.Mode().Perm() != 0644 {
+		t.Fatalf("unit mode = %04o (err=%v), want 0644", stUnit.Mode().Perm(), err)
 	}
 
 	// Finding #2: switching DAE to external and disabling MITM must remove stale runtime files!

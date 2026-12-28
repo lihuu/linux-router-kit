@@ -64,7 +64,7 @@ func sampleManagedSnapshot() configdb.Snapshot {
 			},
 		},
 		DAERules: []configdb.DAERule{
-			{ID: 1, Position: 10, Enabled: true, Kind: configdb.RuleKindDomain, Value: "ads.example.test", Outbound: "reject"},
+			{ID: 1, Position: 10, Enabled: true, Kind: configdb.RuleKindDomain, Value: "ads.example.test", Outbound: "block"},
 			{ID: 2, Position: 20, Enabled: true, Kind: configdb.RuleKindDomainSuffix, Value: "example.test", Outbound: "proxy", OutboundGroupID: 10},
 		},
 		MITM: configdb.MITMConfig{
@@ -250,5 +250,19 @@ func TestReviewFixes_SingleQuoteRejectedEmptyAllowedValidAndExtraFilterMITMExclu
 	}
 	if strings.Contains(core.NFTablesRules, "{  }") || strings.Contains(core.NFTablesRules, "{ }") {
 		t.Fatalf("invalid empty nftables set emitted:\n%s", core.NFTablesRules)
+	}
+
+	// 4. Finding A (real dae v2.1.3): `reject` is NOT a built-in routing outbound (`block` is required).
+	snap4 := sampleManagedSnapshot()
+	snap4.DAERules = []configdb.DAERule{
+		{ID: 1, Position: 10, Enabled: true, Kind: configdb.RuleKindDomain, Value: "ads.example.test", Outbound: "reject"},
+	}
+	if _, err := GenerateDAE(snap4, nil, "", "/run/linux-router-kit"); err == nil || !strings.Contains(err.Error(), "block") {
+		t.Fatalf("expected reject routing outbound to fail with guidance toward block, got %v", err)
+	}
+	// If the user explicitly defines a group named `reject`, it is allowed without guessing.
+	snap4.DAEGroups = append(snap4.DAEGroups, configdb.DAEGroup{ID: 99, Name: "reject", Policy: "fixed(0)", Position: 20})
+	if _, err := GenerateDAE(snap4, nil, "", "/run/linux-router-kit"); err != nil {
+		t.Fatalf("expected explicit group named reject to succeed, got %v", err)
 	}
 }

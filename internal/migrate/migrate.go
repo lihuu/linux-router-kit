@@ -285,6 +285,9 @@ func Import(ctx context.Context, opts InspectOptions) (ImportResult, error) {
 
 		st, err := configdb.Open(tmpCand, configdb.OpenOptions{})
 		if err != nil {
+			_ = os.Remove(tmpCand)
+			_ = os.Remove(tmpCand + "-wal")
+			_ = os.Remove(tmpCand + "-shm")
 			return err
 		}
 		cleanupTmp := func() {

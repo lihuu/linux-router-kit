@@ -113,7 +113,7 @@ func TestConfigAPI_ReadOnlyZeroSideEffectsAndOptimisticConflict409(t *testing.T)
 			"op":            "import_rules_text",
 			"base_revision": rev,
 			"replace_all":   true,
-			"rules_text":    "DOMAIN-SUFFIX,example.test,proxy\nDOMAIN,ads.example.test,reject\n",
+			"rules_text":    "DOMAIN-SUFFIX,example.test,proxy\nDOMAIN,ads.example.test,block\n",
 			"fallback":      "direct",
 		},
 	})

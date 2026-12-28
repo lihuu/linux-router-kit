@@ -928,6 +928,9 @@ routing {
 		if configdb.IsBuiltinOutbound(out) || validGroups[out] {
 			return nil
 		}
+		if out == "reject" {
+			return errors.New(`outbound "reject" is not a built-in DAE routing action (dae uses "block" in routing{} and "reject" in dns{}); define a group named "reject" or use "block"`)
+		}
 		return fmt.Errorf("dangling DAE outbound reference %q (not a builtin or defined group)", out)
 	}
 	if err := checkOutbound(snap.DAE.FallbackOutbound); err != nil {
