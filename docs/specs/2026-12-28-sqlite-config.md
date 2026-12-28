@@ -9,7 +9,7 @@
 | 阶段 | 状态 | 交付与退出条件 |
 |---|---|---|
 | P0 旧行为与样本 | 已完成（单测与合成基线） | 固化下文两个覆盖反例，建立旧版合成目录、脱敏预期结果和启动基线，列全读写入口 |
-| P1 存储与规则模型 | 待做 | 纯 Go 驱动、版本迁移、字段映射、并发冲突、分页和大表基准通过，尚不接管运行配置 |
+| P1 存储与规则模型 | 已完成（单测、基准与 Linux 无 CGO 交叉编译通过） | 纯 Go 驱动、版本迁移、字段映射、并发冲突、分页和大表基准通过，尚不接管运行配置 |
 | P2 生成器与 API | 待做 | DAE、MITM、核心均可从一致快照生成候选产物，旧 API 可用，生成过程无系统副作用 |
 | P3 迁移与对比 | 待做 | 只读检查、离线导入、差异报告、重复运行和恢复演练通过，旧系统仍是唯一写入方 |
 | P4 接管与升级 | 待做 | 在隔离环境切换所有入口，验证安装、升级、断电恢复、降级、真实服务与流量，并完成独立评审 |
@@ -180,3 +180,7 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
   - 范围：`internal/configfixture`（12 类合成旧版根目录：全新安装、内建代理、单文件自定义 DAE+MITM、include 自定义 DAE、旧脚本、独立 MITM、双栈 PPPoE+Tailscale+多消费者、规则冲突漂移、残缺标记+缺失快照、损坏 JSON/TOML、pending 事务、外部所有权）、`internal/gateway/sqlite_p0_baseline_test.go`（固化两项覆盖反例与启动基线）、5.3.1 旧版读写入口全量清点。
   - 验证层级：本机单测 `go test -race -count=1 ./internal/configfixture ./internal/gateway`、`go vet ./...`、`cargo test` + `cargo clippy`、`pnpm --dir web run typecheck && test` 全部通过（基线 `be97db2`/`8fafb85`）。
   - 遗留与未验证项：尚无隔离 Linux VM 实机验证与独立评审；后续在 P4/P5 修复两项覆盖反例并补充修复后防回归验证。
+- **P1（存储与规则模型）**：
+  - 范围：引入 `modernc.org/sqlite v1.64.0`（`CGO_ENABLED=0`），新增 `internal/configdb`（`schema.go`、`model.go`、`rules.go`、`store.go`、`crud.go`、`store_test.go`、`bench_test.go`）。覆盖全量字段映射（含 `RequestPD` 三态、`IPv6`/Tailscale 可选块、网桥顺序、`PortForwards`/`IPv6Rules` 禁用与端口范围、MITM 三独立意图、多消费者与 tracked 区分、凭据外置引用）、每连接强制 `PRAGMA foreign_keys=1`、高版本 schema 拒绝降级、乐观锁冲突（`RevisionConflictError`）、组改名稳定 ID、共享脚本外键 `RESTRICT`、规则集候选批次切换（拒绝空批次覆盖）、游标分页、`idx_dae_rules_ord` 索引计划检查、遮蔽提示、脱敏导出标记 `restorable_backup=false`、三态密钥补丁与 `VACUUM INTO` 在线一致性备份。
+  - 验证层级：本机单测 `go test -race -count=1 ./internal/configdb`、`go vet ./...`、`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...` 通过；Go benchmark（Darwin arm64, Apple M4 Pro, `benchtime=3x`）：10k 乱序/部分禁用流式渲染 5.41 ms（2.75 MB/op）、100k 乱序/部分禁用流式渲染 136.10 ms（30.34 MB/op）、100k 首页 100 行 3.88 ms（69 KB/op）、10k 冷开读取 4.56 ms、并发写期间分页读 0.59 ms。
+  - 遗留与未验证项：P1 尚不接管运行配置；目标 Linux 隔离机真实生成/DAE validate/reload 与 RSS 指标留待 P4 隔离验证。
