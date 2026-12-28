@@ -2598,6 +2598,8 @@ func api(q request) (any, error) {
 		return handlePCAPCapture(q)
 	case "config_meta":
 		return handleConfigMeta()
+	case "config_dae_overview":
+		return handleConfigDAEOverview()
 	case "config_rules_page":
 		return handleConfigRulesPage(q)
 	case "config_preview":

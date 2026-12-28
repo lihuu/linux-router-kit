@@ -9,7 +9,7 @@ import (
 
 const (
 	DefaultDBPath        = "/var/lib/linux-router-kit/router.db"
-	CurrentSchemaVersion = 1
+	CurrentSchemaVersion = 2
 )
 
 var (
@@ -79,13 +79,20 @@ type DNSUpstream struct {
 
 // DNSConfig holds core/DAE DNS routing intent.
 type DNSConfig struct {
-	BindAddr         string        `json:"bind_addr"`
-	DirectDNS        string        `json:"direct_dns,omitempty"`
-	ProtectedDNS     string        `json:"protected_dns,omitempty"`
-	DirectDomains    []string      `json:"direct_domains"`
-	Upstreams        []DNSUpstream `json:"upstreams"`
-	FallbackUpstream string        `json:"fallback_upstream"`
-	HomeDNSEnabled   bool          `json:"home_dns_enabled"`
+	BindAddr             string         `json:"bind_addr"`
+	DirectDNS            string         `json:"direct_dns,omitempty"`
+	ProtectedDNS         string         `json:"protected_dns,omitempty"`
+	DirectDomains        []string       `json:"direct_domains"`
+	Upstreams            []DNSUpstream  `json:"upstreams"`
+	FallbackUpstream     string         `json:"fallback_upstream"`
+	HomeDNSEnabled       bool           `json:"home_dns_enabled"`
+	ExtraOptions         []string       `json:"extra_options,omitempty"`
+	FakeIPEnabled        bool           `json:"fakeip_enabled,omitempty"`
+	FakeIPInet4Range     string         `json:"fakeip_inet4_range,omitempty"`
+	FakeIPTTL            int            `json:"fakeip_ttl,omitempty"`
+	FakeIPStore          string         `json:"fakeip_store,omitempty"`
+	FakeIPDirectUpstream string         `json:"fakeip_direct_upstream,omitempty"`
+	FixedDomainTTL       map[string]int `json:"fixed_domain_ttl,omitempty"`
 }
 
 // DNSRule represents one ordered DNS routing rule.
@@ -108,6 +115,7 @@ type DAEConfig struct {
 	AutoConfigKernelParameter bool     `json:"auto_config_kernel_parameter"`
 	DisableWaitingNetwork     bool     `json:"disable_waiting_network"`
 	FallbackOutbound          string   `json:"fallback_outbound"`
+	ExtraGlobalLines          []string `json:"extra_global_lines,omitempty"`
 	ProxyDirect               []string `json:"proxy_direct"`
 	ProxyOrdinary             []string `json:"proxy_ordinary"`
 	ProxyForced               []string `json:"proxy_forced"`
@@ -179,8 +187,10 @@ type DAERuleset struct {
 	MaskedSourceURL  string `json:"masked_source_url,omitempty"`
 	DefaultOutbound  string `json:"default_outbound"`
 	DefaultGroupID   int64  `json:"default_group_id,omitempty"`
+	Proto            string `json:"proto,omitempty"` // "" | "tcp" | "udp"
 	Enabled          bool   `json:"enabled"`
 	ActiveGeneration int64  `json:"active_generation"`
+	EntryCount       int    `json:"entry_count,omitempty"`
 	LastError        string `json:"last_error,omitempty"`
 	UpdatedAt        string `json:"updated_at,omitempty"`
 }

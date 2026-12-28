@@ -948,8 +948,16 @@ routing {
 
 	var b strings.Builder
 	b.WriteString("# Generated from SQLite by linux-router-kit (unidirectional artifact)\n")
-	fmt.Fprintf(&b, "global {\n  lan_interface: %s\n  auto_config_kernel_parameter: %t\n  disable_waiting_network: %t\n  dial_mode: %s\n  log_level: %s\n}\n\n",
+	fmt.Fprintf(&b, "global {\n  lan_interface: %s\n  auto_config_kernel_parameter: %t\n  disable_waiting_network: %t\n  dial_mode: %s\n  log_level: %s\n",
 		lan, snap.DAE.AutoConfigKernelParameter, snap.DAE.DisableWaitingNetwork, snap.DAE.DialMode, snap.DAE.LogLevel)
+	for _, extra := range snap.DAE.ExtraGlobalLines {
+		line := strings.TrimSpace(extra)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fmt.Fprintf(&b, "  %s\n", line)
+	}
+	b.WriteString("}\n\n")
 
 	// Subscriptions
 	hasEnabledSubs := false
@@ -996,6 +1004,41 @@ routing {
 	}
 	b.WriteString("dns {\n")
 	fmt.Fprintf(&b, "  bind: '%s'\n", bindAddr)
+	for _, opt := range snap.DNS.ExtraOptions {
+		line := strings.TrimSpace(opt)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fmt.Fprintf(&b, "  %s\n", line)
+	}
+	if len(snap.DNS.FixedDomainTTL) > 0 {
+		keys := make([]string, 0, len(snap.DNS.FixedDomainTTL))
+		for k := range snap.DNS.FixedDomainTTL {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		b.WriteString("  fixed_domain_ttl {\n")
+		for _, k := range keys {
+			fmt.Fprintf(&b, "    %s: %d\n", k, snap.DNS.FixedDomainTTL[k])
+		}
+		b.WriteString("  }\n")
+	}
+	if snap.DNS.FakeIPEnabled {
+		b.WriteString("  fakeip {\n    enabled: true\n")
+		if snap.DNS.FakeIPInet4Range != "" {
+			fmt.Fprintf(&b, "    inet4_range: %s\n", snap.DNS.FakeIPInet4Range)
+		}
+		if snap.DNS.FakeIPTTL > 0 {
+			fmt.Fprintf(&b, "    ttl: %d\n", snap.DNS.FakeIPTTL)
+		}
+		if snap.DNS.FakeIPStore != "" {
+			fmt.Fprintf(&b, "    store: %s\n", snap.DNS.FakeIPStore)
+		}
+		if snap.DNS.FakeIPDirectUpstream != "" {
+			fmt.Fprintf(&b, "    direct_upstream: %s\n", snap.DNS.FakeIPDirectUpstream)
+		}
+		b.WriteString("  }\n")
+	}
 	b.WriteString("  upstream {\n")
 	upstreams := snap.DNS.Upstreams
 	if len(upstreams) == 0 {
@@ -1011,7 +1054,16 @@ routing {
 	for _, line := range mitmDNSLines {
 		fmt.Fprintf(&b, "      %s\n", line)
 	}
-	b.WriteString("      qname(suffix: home.arpa, suffix: local) -> localdns\n")
+	hasLocalDNSRule := false
+	for _, r := range snap.DNSRules {
+		if r.Enabled && r.Target == "localdns" && strings.Contains(r.Value, "home.arpa") {
+			hasLocalDNSRule = true
+			break
+		}
+	}
+	if !hasLocalDNSRule {
+		b.WriteString("      qname(suffix: home.arpa, suffix: local) -> localdns\n")
+	}
 	for _, r := range snap.DNSRules {
 		if !r.Enabled {
 			continue
@@ -1056,7 +1108,8 @@ routing {
 	}
 	b.WriteString("}\n\n")
 
-	// Routing: MITM derived HTTPS redirect (if enabled) -> manual rules -> active rulesets -> fallback.
+	// Routing: MITM derived HTTPS redirect (if enabled) -> manual rules & active rulesets
+	// interleaved by shared position (manual before ruleset on equal position) -> fallback.
 	var warnings []string
 	ruleCount := 0
 	b.WriteString("routing {\n")
@@ -1064,20 +1117,42 @@ routing {
 		fmt.Fprintf(&b, "  %s\n", line)
 		ruleCount++
 	}
-	for _, r := range snap.DAERules {
+	type routingItem struct {
+		pos     int
+		isRS    bool
+		ruleIdx int
+		rsIdx   int
+	}
+	items := make([]routingItem, 0, len(snap.DAERules)+len(snap.DAERulesets))
+	for i, r := range snap.DAERules {
 		if !r.Enabled {
 			continue
 		}
-		if err := checkOutbound(r.Outbound); err != nil {
-			return DAEArtifacts{}, err
-		}
-		fmt.Fprintf(&b, "  %s\n", configdb.RenderDAERule(r))
-		ruleCount++
+		items = append(items, routingItem{pos: r.Position, isRS: false, ruleIdx: i})
 	}
-	for _, rs := range snap.DAERulesets {
+	for i, rs := range snap.DAERulesets {
 		if !rs.Enabled {
 			continue
 		}
+		items = append(items, routingItem{pos: rs.Position, isRS: true, rsIdx: i})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].pos != items[j].pos {
+			return items[i].pos < items[j].pos
+		}
+		return !items[i].isRS && items[j].isRS
+	})
+	for _, it := range items {
+		if !it.isRS {
+			r := snap.DAERules[it.ruleIdx]
+			if err := checkOutbound(r.Outbound); err != nil {
+				return DAEArtifacts{}, err
+			}
+			fmt.Fprintf(&b, "  %s\n", configdb.RenderDAERule(r))
+			ruleCount++
+			continue
+		}
+		rs := snap.DAERulesets[it.rsIdx]
 		if err := checkOutbound(rs.DefaultOutbound); err != nil {
 			return DAEArtifacts{}, err
 		}
@@ -1085,6 +1160,10 @@ routing {
 		if len(entries) == 0 {
 			warnings = append(warnings, fmt.Sprintf("ruleset %q has no active entries (gen=%d)", rs.Name, rs.ActiveGeneration))
 			continue
+		}
+		protoSuffix := ""
+		if rs.Proto == "tcp" || rs.Proto == "udp" {
+			protoSuffix = " && l4proto(" + rs.Proto + ")"
 		}
 		for _, e := range entries {
 			out := rs.DefaultOutbound
@@ -1094,7 +1173,11 @@ routing {
 				}
 				out = e.OutboundOverride
 			}
-			fmt.Fprintf(&b, "  %s -> %s\n", configdb.RenderDAEMatcher(e.Kind, e.Value, e.RawExpr), out)
+			matcher := configdb.RenderDAEMatcher(e.Kind, e.Value, e.RawExpr)
+			if protoSuffix != "" && !strings.Contains(matcher, "l4proto(") {
+				matcher += protoSuffix
+			}
+			fmt.Fprintf(&b, "  %s -> %s\n", matcher, out)
 			ruleCount++
 		}
 	}

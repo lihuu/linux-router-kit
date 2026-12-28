@@ -247,8 +247,21 @@ func saveDNSConfigTx(ctx context.Context, tx *sql.Tx, cfg DNSConfig, rules []DNS
 	if cfg.Upstreams == nil {
 		cfg.Upstreams = []DNSUpstream{}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE dns_config SET bind_addr=?, direct_dns=?, protected_dns=?, direct_domains_json=?, upstream_json=?, fallback_upstream=?, home_dns_enabled=? WHERE id=1`,
-		cfg.BindAddr, cfg.DirectDNS, cfg.ProtectedDNS, mustJSON(cfg.DirectDomains), mustJSON(cfg.Upstreams), cfg.FallbackUpstream, boolToInt(cfg.HomeDNSEnabled)); err != nil {
+	if cfg.ExtraOptions == nil {
+		cfg.ExtraOptions = []string{}
+	}
+	if cfg.FixedDomainTTL == nil {
+		cfg.FixedDomainTTL = map[string]int{}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE dns_config SET
+		bind_addr=?, direct_dns=?, protected_dns=?, direct_domains_json=?, upstream_json=?,
+		fallback_upstream=?, home_dns_enabled=?, extra_options_json=?,
+		fakeip_enabled=?, fakeip_inet4_range=?, fakeip_ttl=?, fakeip_store=?, fakeip_direct_upstream=?,
+		fixed_domain_ttl_json=? WHERE id=1`,
+		cfg.BindAddr, cfg.DirectDNS, cfg.ProtectedDNS, mustJSON(cfg.DirectDomains), mustJSON(cfg.Upstreams),
+		cfg.FallbackUpstream, boolToInt(cfg.HomeDNSEnabled), mustJSON(cfg.ExtraOptions),
+		boolToInt(cfg.FakeIPEnabled), cfg.FakeIPInet4Range, cfg.FakeIPTTL, cfg.FakeIPStore, cfg.FakeIPDirectUpstream,
+		mustJSON(cfg.FixedDomainTTL)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM dns_rules`); err != nil {
@@ -274,6 +287,16 @@ func (s *Store) SaveDAEConfig(ctx context.Context, baseRevision int64, actor str
 	})
 }
 
+// SaveDAEAndDNSConfig atomically updates DAE global settings, DNS config, and DNS rules.
+func (s *Store) SaveDAEAndDNSConfig(ctx context.Context, baseRevision int64, actor string, daeCfg DAEConfig, dnsCfg DNSConfig, dnsRules []DNSRule) (int64, error) {
+	return s.withWriteTx(ctx, baseRevision, actor, "update dae and dns config", func(tx *sql.Tx) error {
+		if err := saveDAEConfigTx(ctx, tx, daeCfg); err != nil {
+			return err
+		}
+		return saveDNSConfigTx(ctx, tx, dnsCfg, dnsRules)
+	})
+}
+
 func saveDAEConfigTx(ctx context.Context, tx *sql.Tx, cfg DAEConfig) error {
 	if cfg.Mode == "" {
 		cfg.Mode = "disabled"
@@ -290,6 +313,9 @@ func saveDAEConfigTx(ctx context.Context, tx *sql.Tx, cfg DAEConfig) error {
 	if _, err := ValidateOutboundName(cfg.FallbackOutbound); err != nil {
 		return err
 	}
+	if cfg.ExtraGlobalLines == nil {
+		cfg.ExtraGlobalLines = []string{}
+	}
 	if cfg.ProxyDirect == nil {
 		cfg.ProxyDirect = []string{}
 	}
@@ -302,10 +328,12 @@ func saveDAEConfigTx(ctx context.Context, tx *sql.Tx, cfg DAEConfig) error {
 	_, err := tx.ExecContext(ctx, `UPDATE dae_config SET
 		mode=?, custom_path=?, lan_interface=?, dial_mode=?, log_level=?,
 		auto_config_kernel_parameter=?, disable_waiting_network=?, fallback_outbound=?,
+		extra_global_lines_json=?,
 		proxy_direct_json=?, proxy_ordinary_json=?, proxy_forced_json=?, proxy_allow_fallback=?,
 		node_url_ref=?, external_reason=? WHERE id=1`,
 		cfg.Mode, cfg.CustomPath, cfg.LANInterface, cfg.DialMode, cfg.LogLevel,
 		boolToInt(cfg.AutoConfigKernelParameter), boolToInt(cfg.DisableWaitingNetwork), cfg.FallbackOutbound,
+		mustJSON(cfg.ExtraGlobalLines),
 		mustJSON(cfg.ProxyDirect), mustJSON(cfg.ProxyOrdinary), mustJSON(cfg.ProxyForced), boolToInt(cfg.ProxyAllowFallback),
 		cfg.NodeURLRef, cfg.ExternalReason)
 	return err
@@ -763,20 +791,132 @@ func upsertDAERulesetTx(ctx context.Context, tx *sql.Tx, rs DAERuleset) (int64, 
 	if err != nil {
 		return 0, err
 	}
+	proto := strings.ToLower(strings.TrimSpace(rs.Proto))
+	if proto != "" && proto != "tcp" && proto != "udp" {
+		return 0, fmt.Errorf("invalid ruleset proto %q (allowed: '', 'tcp', 'udp')", rs.Proto)
+	}
 	var grpID sql.NullInt64
 	if rs.DefaultGroupID > 0 {
 		grpID = sql.NullInt64{Int64: rs.DefaultGroupID, Valid: true}
+	} else {
+		var foundID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM dae_groups WHERE name = ?`, out).Scan(&foundID); err == nil {
+			grpID = sql.NullInt64{Int64: foundID, Valid: true}
+		}
 	}
 	ts := nowRFC3339()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO dae_rulesets(position, name, source_url, default_outbound, default_group_id, enabled, active_generation, last_error, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(name) DO UPDATE SET position=excluded.position, source_url=excluded.source_url, default_outbound=excluded.default_outbound, default_group_id=excluded.default_group_id, enabled=excluded.enabled, last_error=excluded.last_error, updated_at=excluded.updated_at`,
-		rs.Position, rs.Name, rs.SourceURL, out, grpID, boolToInt(rs.Enabled), rs.ActiveGeneration, rs.LastError, ts); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO dae_rulesets(position, name, source_url, default_outbound, default_group_id, proto, enabled, active_generation, last_error, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET position=excluded.position, source_url=excluded.source_url, default_outbound=excluded.default_outbound, default_group_id=excluded.default_group_id, proto=excluded.proto, enabled=excluded.enabled, last_error=excluded.last_error, updated_at=excluded.updated_at`,
+		rs.Position, rs.Name, rs.SourceURL, out, grpID, proto, boolToInt(rs.Enabled), rs.ActiveGeneration, rs.LastError, ts); err != nil {
 		return 0, err
 	}
 	var id int64
 	err = tx.QueryRowContext(ctx, `SELECT id FROM dae_rulesets WHERE name = ?`, rs.Name).Scan(&id)
 	return id, err
+}
+
+// DeleteDAEGroup deletes a proxy group by name if not referenced as fallback or by rules/rulesets.
+func (s *Store) DeleteDAEGroup(ctx context.Context, baseRevision int64, actor, name string) (int64, error) {
+	return s.withWriteTx(ctx, baseRevision, actor, "delete dae group "+name, func(tx *sql.Tx) error {
+		var fb string
+		if err := tx.QueryRowContext(ctx, `SELECT fallback_outbound FROM dae_config WHERE id = 1`).Scan(&fb); err == nil && fb == name {
+			return fmt.Errorf("group %q is currently used as fallback_outbound", name)
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM dae_groups WHERE name = ?`, name)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+// DeleteDAERuleset deletes a ruleset (and its generations/entries via CASCADE) by name.
+func (s *Store) DeleteDAERuleset(ctx context.Context, baseRevision int64, actor, name string) (int64, error) {
+	return s.withWriteTx(ctx, baseRevision, actor, "delete dae ruleset "+name, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM dae_rulesets WHERE name = ?`, name)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+// UpsertDAERule inserts (ID==0) or updates (ID>0) a single manual DAE rule.
+func (s *Store) UpsertDAERule(ctx context.Context, baseRevision int64, actor string, r DAERule) (int64, int64, error) {
+	var id int64
+	rev, err := s.withWriteTx(ctx, baseRevision, actor, "upsert dae rule", func(tx *sql.Tx) error {
+		if err := ValidateRuleKind(r.Kind); err != nil {
+			return err
+		}
+		out, err := ValidateOutboundName(r.Outbound)
+		if err != nil {
+			return err
+		}
+		var grpID sql.NullInt64
+		if r.OutboundGroupID > 0 {
+			grpID = sql.NullInt64{Int64: r.OutboundGroupID, Valid: true}
+		} else {
+			var found int64
+			if err := tx.QueryRowContext(ctx, `SELECT id FROM dae_groups WHERE name = ?`, out).Scan(&found); err == nil {
+				grpID = sql.NullInt64{Int64: found, Valid: true}
+			}
+		}
+		opts := r.Options
+		if opts == nil {
+			opts = []string{}
+		}
+		pos := r.Position
+		if pos == 0 {
+			var maxPos sql.NullInt64
+			_ = tx.QueryRowContext(ctx, `SELECT MAX(position) FROM dae_rules`).Scan(&maxPos)
+			pos = int(maxPos.Int64) + 10
+		}
+		if r.ID > 0 {
+			res, err := tx.ExecContext(ctx, `UPDATE dae_rules SET position=?, enabled=?, kind=?, value=?, outbound=?, outbound_group_id=?, raw_expr=?, options_json=?, comment=? WHERE id=?`,
+				pos, boolToInt(r.Enabled), r.Kind, r.Value, out, grpID, r.RawExpr, mustJSON(opts), r.Comment, r.ID)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			if n == 0 {
+				return ErrNotFound
+			}
+			id = r.ID
+			return nil
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO dae_rules(position, enabled, kind, value, outbound, outbound_group_id, raw_expr, options_json, comment) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			pos, boolToInt(r.Enabled), r.Kind, r.Value, out, grpID, r.RawExpr, mustJSON(opts), r.Comment)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	})
+	return id, rev, err
+}
+
+// DeleteDAERule deletes a single manual DAE rule by ID.
+func (s *Store) DeleteDAERule(ctx context.Context, baseRevision int64, actor string, id int64) (int64, error) {
+	return s.withWriteTx(ctx, baseRevision, actor, "delete dae rule", func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM dae_rules WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 // StageRulesetGeneration writes a candidate generation and its expanded entries
@@ -1506,9 +1646,31 @@ func (s *Store) ReadSnapshot(ctx context.Context) (Snapshot, error) {
 	// DNS config & rules
 	var directDomJSON, upstreamsJSON string
 	var homeDNSInt int
-	if err := tx.QueryRowContext(ctx, `SELECT bind_addr, direct_dns, protected_dns, direct_domains_json, upstream_json, fallback_upstream, home_dns_enabled FROM dns_config WHERE id = 1`).
-		Scan(&snap.DNS.BindAddr, &snap.DNS.DirectDNS, &snap.DNS.ProtectedDNS, &directDomJSON, &upstreamsJSON, &snap.DNS.FallbackUpstream, &homeDNSInt); err != nil {
-		return Snapshot{}, err
+	if s.schemaVersion >= 2 {
+		var extraOptsJSON, fixedTTLJSON string
+		var fakeIPEnInt int
+		if err := tx.QueryRowContext(ctx, `SELECT bind_addr, direct_dns, protected_dns, direct_domains_json, upstream_json,
+			fallback_upstream, home_dns_enabled, extra_options_json,
+			fakeip_enabled, fakeip_inet4_range, fakeip_ttl, fakeip_store, fakeip_direct_upstream, fixed_domain_ttl_json
+			FROM dns_config WHERE id = 1`).
+			Scan(&snap.DNS.BindAddr, &snap.DNS.DirectDNS, &snap.DNS.ProtectedDNS, &directDomJSON, &upstreamsJSON,
+				&snap.DNS.FallbackUpstream, &homeDNSInt, &extraOptsJSON,
+				&fakeIPEnInt, &snap.DNS.FakeIPInet4Range, &snap.DNS.FakeIPTTL, &snap.DNS.FakeIPStore, &snap.DNS.FakeIPDirectUpstream, &fixedTTLJSON); err != nil {
+			return Snapshot{}, err
+		}
+		snap.DNS.FakeIPEnabled = intToBool(fakeIPEnInt)
+		snap.DNS.ExtraOptions, _ = parseJSONStringSlice(extraOptsJSON)
+		if strings.TrimSpace(fixedTTLJSON) != "" {
+			var m map[string]int
+			if err := json.Unmarshal([]byte(fixedTTLJSON), &m); err == nil && len(m) > 0 {
+				snap.DNS.FixedDomainTTL = m
+			}
+		}
+	} else {
+		if err := tx.QueryRowContext(ctx, `SELECT bind_addr, direct_dns, protected_dns, direct_domains_json, upstream_json, fallback_upstream, home_dns_enabled FROM dns_config WHERE id = 1`).
+			Scan(&snap.DNS.BindAddr, &snap.DNS.DirectDNS, &snap.DNS.ProtectedDNS, &directDomJSON, &upstreamsJSON, &snap.DNS.FallbackUpstream, &homeDNSInt); err != nil {
+			return Snapshot{}, err
+		}
 	}
 	snap.DNS.HomeDNSEnabled = intToBool(homeDNSInt)
 	snap.DNS.DirectDomains, _ = parseJSONStringSlice(directDomJSON)
@@ -1534,17 +1696,34 @@ func (s *Store) ReadSnapshot(ctx context.Context) (Snapshot, error) {
 
 	// DAE config
 	var autoKPInt, disableWaitInt, allowFbInt int
-	var pDirJSON, pOrdJSON, pForJSON string
-	if err := tx.QueryRowContext(ctx, `SELECT mode, custom_path, lan_interface, dial_mode, log_level,
-		auto_config_kernel_parameter, disable_waiting_network, fallback_outbound,
-		proxy_direct_json, proxy_ordinary_json, proxy_forced_json, proxy_allow_fallback,
-		node_url_ref, external_reason FROM dae_config WHERE id = 1`).Scan(
-		&snap.DAE.Mode, &snap.DAE.CustomPath, &snap.DAE.LANInterface, &snap.DAE.DialMode, &snap.DAE.LogLevel,
-		&autoKPInt, &disableWaitInt, &snap.DAE.FallbackOutbound,
-		&pDirJSON, &pOrdJSON, &pForJSON, &allowFbInt,
-		&snap.DAE.NodeURLRef, &snap.DAE.ExternalReason,
-	); err != nil {
-		return Snapshot{}, err
+	var pDirJSON, pOrdJSON, pForJSON, extraGlobJSON string
+	if s.schemaVersion >= 2 {
+		if err := tx.QueryRowContext(ctx, `SELECT mode, custom_path, lan_interface, dial_mode, log_level,
+			auto_config_kernel_parameter, disable_waiting_network, fallback_outbound,
+			extra_global_lines_json,
+			proxy_direct_json, proxy_ordinary_json, proxy_forced_json, proxy_allow_fallback,
+			node_url_ref, external_reason FROM dae_config WHERE id = 1`).Scan(
+			&snap.DAE.Mode, &snap.DAE.CustomPath, &snap.DAE.LANInterface, &snap.DAE.DialMode, &snap.DAE.LogLevel,
+			&autoKPInt, &disableWaitInt, &snap.DAE.FallbackOutbound,
+			&extraGlobJSON,
+			&pDirJSON, &pOrdJSON, &pForJSON, &allowFbInt,
+			&snap.DAE.NodeURLRef, &snap.DAE.ExternalReason,
+		); err != nil {
+			return Snapshot{}, err
+		}
+		snap.DAE.ExtraGlobalLines, _ = parseJSONStringSlice(extraGlobJSON)
+	} else {
+		if err := tx.QueryRowContext(ctx, `SELECT mode, custom_path, lan_interface, dial_mode, log_level,
+			auto_config_kernel_parameter, disable_waiting_network, fallback_outbound,
+			proxy_direct_json, proxy_ordinary_json, proxy_forced_json, proxy_allow_fallback,
+			node_url_ref, external_reason FROM dae_config WHERE id = 1`).Scan(
+			&snap.DAE.Mode, &snap.DAE.CustomPath, &snap.DAE.LANInterface, &snap.DAE.DialMode, &snap.DAE.LogLevel,
+			&autoKPInt, &disableWaitInt, &snap.DAE.FallbackOutbound,
+			&pDirJSON, &pOrdJSON, &pForJSON, &allowFbInt,
+			&snap.DAE.NodeURLRef, &snap.DAE.ExternalReason,
+		); err != nil {
+			return Snapshot{}, err
+		}
 	}
 	snap.DAE.AutoConfigKernelParameter = intToBool(autoKPInt)
 	snap.DAE.DisableWaitingNetwork = intToBool(disableWaitInt)
@@ -1646,14 +1825,25 @@ func (s *Store) ReadSnapshot(ctx context.Context) (Snapshot, error) {
 	}
 
 	// Rulesets and active entries
-	if rows, err := tx.QueryContext(ctx, `SELECT rs.id, rs.position, rs.name, rs.source_url, COALESCE(g.name, rs.default_outbound), COALESCE(rs.default_group_id, 0), rs.enabled, rs.active_generation, rs.last_error, rs.updated_at
-		FROM dae_rulesets rs LEFT JOIN dae_groups g ON g.id = rs.default_group_id ORDER BY rs.position, rs.id`); err == nil {
+	rsQuery := `SELECT rs.id, rs.position, rs.name, rs.source_url, COALESCE(g.name, rs.default_outbound), COALESCE(rs.default_group_id, 0), rs.enabled, rs.active_generation, rs.last_error, rs.updated_at
+		FROM dae_rulesets rs LEFT JOIN dae_groups g ON g.id = rs.default_group_id ORDER BY rs.position, rs.id`
+	if s.schemaVersion >= 2 {
+		rsQuery = `SELECT rs.id, rs.position, rs.name, rs.source_url, COALESCE(g.name, rs.default_outbound), COALESCE(rs.default_group_id, 0), rs.proto, rs.enabled, rs.active_generation, rs.last_error, rs.updated_at
+			FROM dae_rulesets rs LEFT JOIN dae_groups g ON g.id = rs.default_group_id ORDER BY rs.position, rs.id`
+	}
+	if rows, err := tx.QueryContext(ctx, rsQuery); err == nil {
 		for rows.Next() {
 			var rs DAERuleset
 			var en int
-			if err := rows.Scan(&rs.ID, &rs.Position, &rs.Name, &rs.SourceURL, &rs.DefaultOutbound, &rs.DefaultGroupID, &en, &rs.ActiveGeneration, &rs.LastError, &rs.UpdatedAt); err != nil {
+			var scanErr error
+			if s.schemaVersion >= 2 {
+				scanErr = rows.Scan(&rs.ID, &rs.Position, &rs.Name, &rs.SourceURL, &rs.DefaultOutbound, &rs.DefaultGroupID, &rs.Proto, &en, &rs.ActiveGeneration, &rs.LastError, &rs.UpdatedAt)
+			} else {
+				scanErr = rows.Scan(&rs.ID, &rs.Position, &rs.Name, &rs.SourceURL, &rs.DefaultOutbound, &rs.DefaultGroupID, &en, &rs.ActiveGeneration, &rs.LastError, &rs.UpdatedAt)
+			}
+			if scanErr != nil {
 				rows.Close()
-				return Snapshot{}, err
+				return Snapshot{}, scanErr
 			}
 			rs.Enabled = intToBool(en)
 			rs.MaskedSourceURL = MaskURL(rs.SourceURL)
@@ -1663,7 +1853,8 @@ func (s *Store) ReadSnapshot(ctx context.Context) (Snapshot, error) {
 	} else {
 		return Snapshot{}, err
 	}
-	for _, rs := range snap.DAERulesets {
+	for i := range snap.DAERulesets {
+		rs := &snap.DAERulesets[i]
 		if rs.ActiveGeneration <= 0 {
 			continue
 		}
@@ -1683,6 +1874,7 @@ func (s *Store) ReadSnapshot(ctx context.Context) (Snapshot, error) {
 		}
 		rows.Close()
 		snap.DAERulesetEntries[rs.ID] = entries
+		rs.EntryCount = len(entries)
 	}
 
 	// MITM config, modules, scripts

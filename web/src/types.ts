@@ -661,3 +661,111 @@ export interface ConfigPreviewPayload {
   dae_error?: string;
   mitm_error?: string;
 }
+
+
+export interface StructuredDNSUpstream {
+  name: string;
+  url: string;
+}
+
+export interface StructuredDNSConfig {
+  bind_addr: string;
+  direct_dns?: string;
+  protected_dns?: string;
+  direct_domains: string[];
+  upstreams: StructuredDNSUpstream[];
+  fallback_upstream: string;
+  home_dns_enabled: boolean;
+  extra_options?: string[];
+  fakeip_enabled?: boolean;
+  fakeip_inet4_range?: string;
+  fakeip_ttl?: number;
+  fakeip_store?: string;
+  fakeip_direct_upstream?: string;
+  fixed_domain_ttl?: Record<string, number>;
+}
+
+export interface StructuredDNSRule {
+  id?: number;
+  position: number;
+  enabled: boolean;
+  kind: string;
+  value: string;
+  target: string;
+}
+
+export interface StructuredDAEConfig {
+  mode: string;
+  custom_path?: string;
+  lan_interface?: string;
+  dial_mode: string;
+  log_level: string;
+  auto_config_kernel_parameter: boolean;
+  disable_waiting_network: boolean;
+  fallback_outbound: string;
+  extra_global_lines?: string[];
+}
+
+export interface StructuredDAESubscription {
+  id: number;
+  name: string;
+  masked_url?: string;
+  enabled: boolean;
+  position: number;
+  updated_at?: string;
+}
+
+export interface StructuredDAENode {
+  id: number;
+  name: string;
+  masked_uri?: string;
+  enabled: boolean;
+  position: number;
+  updated_at?: string;
+}
+
+export interface StructuredDAEGroupMember {
+  member_kind: "subscription" | "node";
+  subscription_id?: number;
+  node_id?: number;
+  position: number;
+}
+
+export interface StructuredDAEGroup {
+  id?: number;
+  name: string;
+  policy: string;
+  extra_filters: string[];
+  position: number;
+  members: StructuredDAEGroupMember[];
+}
+
+export interface StructuredDAERuleset {
+  id?: number;
+  position: number;
+  name: string;
+  masked_source_url?: string;
+  default_outbound: string;
+  proto?: string;
+  enabled: boolean;
+  active_generation?: number;
+  entry_count?: number;
+  last_error?: string;
+  updated_at?: string;
+}
+
+export interface ConfigDAEOverviewPayload {
+  db_present: boolean;
+  active_mode: string;
+  current_revision: number;
+  dae_installed: boolean;
+  dae_active: boolean;
+  dae?: StructuredDAEConfig;
+  dns?: StructuredDNSConfig;
+  dns_rules?: StructuredDNSRule[];
+  subscriptions?: StructuredDAESubscription[];
+  nodes?: StructuredDAENode[];
+  groups?: StructuredDAEGroup[];
+  rulesets?: StructuredDAERuleset[];
+  rules_total?: number;
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,16 +19,31 @@ import (
 
 func TestConfigAPI_ReadOnlyZeroSideEffectsAndOptimisticConflict409(t *testing.T) {
 	origDB := configDBPath
+	origRT := runtimeArtifactsDir
 	origStore := store
+	origBin := daeSourcesResolveBin
+	origActive := daeSourcesIsActive
+	origChown := daeSourcesChown
+	origHome := sysHomeDNSOK
 	t.Cleanup(func() {
 		configDBPath = origDB
+		runtimeArtifactsDir = origRT
 		store = origStore
+		daeSourcesResolveBin = origBin
+		daeSourcesIsActive = origActive
+		daeSourcesChown = origChown
+		sysHomeDNSOK = origHome
 	})
 
 	tmp := t.TempDir()
 	missingDB := filepath.Join(tmp, "nonexistent", "router.db")
 	configDBPath = missingDB
+	runtimeArtifactsDir = filepath.Join(tmp, "run")
 	store = nettxn.Store{Netplan: filepath.Join(tmp, "netplan"), State: filepath.Join(tmp, "state")}
+	daeSourcesResolveBin = func() string { return "" }
+	daeSourcesIsActive = func() bool { return false }
+	daeSourcesChown = func(string) {}
+	sysHomeDNSOK = func() bool { return false }
 
 	// Read-only config_meta & config_rules_page on missing DB must NOT create directories or files.
 	metaRes, err := api(request{Action: "config_meta"})
@@ -152,5 +168,119 @@ func TestConfigAPI_ReadOnlyZeroSideEffectsAndOptimisticConflict409(t *testing.T)
 	})
 	if rawRec.Code != http.StatusConflict {
 		t.Fatalf("expected raw_routing_overwrite rejected in sqlite_managed mode, got %d", rawRec.Code)
+	}
+}
+
+func TestConfigDAEOverviewAndStructuredTabMutationsWithRollback(t *testing.T) {
+	origDB := configDBPath
+	origRT := runtimeArtifactsDir
+	origStore := store
+	origBin := daeSourcesResolveBin
+	origVal := daeSourcesValidate
+	origReload := daeSourcesReload
+	origActive := daeSourcesIsActive
+	origChown := daeSourcesChown
+	origHome := sysHomeDNSOK
+	t.Cleanup(func() {
+		configDBPath = origDB
+		runtimeArtifactsDir = origRT
+		store = origStore
+		daeSourcesResolveBin = origBin
+		daeSourcesValidate = origVal
+		daeSourcesReload = origReload
+		daeSourcesIsActive = origActive
+		daeSourcesChown = origChown
+		sysHomeDNSOK = origHome
+	})
+
+	st, dbPath, rtDir, rev := setupManagedSQLiteFixture(t)
+	configDBPath = dbPath
+	runtimeArtifactsDir = rtDir
+	tmp := t.TempDir()
+	store = nettxn.Store{Netplan: filepath.Join(tmp, "netplan"), State: filepath.Join(tmp, "state")}
+	daeSourcesResolveBin = func() string { return "/usr/bin/dae" }
+	daeSourcesValidate = func(_, cfgPath string) (string, error) {
+		if !strings.HasSuffix(cfgPath, ".dae") {
+			return "must has suffix .dae", errors.New("exit 1")
+		}
+		return "", nil
+	}
+	reloads := 0
+	daeSourcesReload = func() (string, error) { reloads++; return "", nil }
+	daeSourcesIsActive = func() bool { return true }
+	daeSourcesChown = func(string) {}
+	sysHomeDNSOK = func() bool { return false }
+
+	// 1. Add group, ruleset (with proto=tcp), single rule, and save_global_dns
+	resGrp, err := handleConfigDAEMutate(request{
+		ConfigDAEMutate: &configDAEMutateReq{
+			Op:           "upsert_group",
+			BaseRevision: rev,
+			Group:        &configdb.DAEGroup{Name: "proxy_isp", Policy: "fixed(0)", ExtraFilters: []string{"name(keyword: 'ISP')"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("upsert_group: %v", err)
+	}
+	rev = resGrp.(map[string]any)["revision"].(int64)
+
+	resRS, err := handleConfigDAEMutate(request{
+		ConfigDAEMutate: &configDAEMutateReq{
+			Op:              "upsert_ruleset",
+			BaseRevision:    rev,
+			Ruleset:         &configdb.DAERuleset{Name: "strict-isp", Position: 400, DefaultOutbound: "proxy_isp", Proto: "tcp", Enabled: true},
+			RulesetURLPatch: &configdb.SecretFieldPatch{Mode: configdb.SecretReplace, Value: "https://rules.example.test/isp.list?token=SYNTHETIC_SECRET"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("upsert_ruleset: %v", err)
+	}
+	rev = resRS.(map[string]any)["revision"].(int64)
+
+	resRule, err := handleConfigDAEMutate(request{
+		ConfigDAEMutate: &configDAEMutateReq{
+			Op:           "upsert_rule",
+			BaseRevision: rev,
+			Rule:         &configdb.DAERule{Position: 200, Enabled: true, Kind: "domain_suffix", Value: "isp.example.test", Outbound: "proxy_isp", Comment: "manual"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("upsert_rule: %v", err)
+	}
+	rev = resRule.(map[string]any)["revision"].(int64)
+
+	// 2. Verify overview masks secrets and exposes all structured tables
+	ovRaw, err := handleConfigDAEOverview()
+	if err != nil {
+		t.Fatalf("handleConfigDAEOverview: %v", err)
+	}
+	ov := ovRaw.(map[string]any)
+	rsList := ov["rulesets"].([]configdb.DAERuleset)
+	if len(rsList) != 1 || rsList[0].SourceURL != "" || strings.Contains(rsList[0].MaskedSourceURL, "SYNTHETIC_SECRET") || rsList[0].Proto != "tcp" {
+		t.Fatalf("unexpected overview rulesets: %+v", rsList)
+	}
+	if reloads < 3 {
+		t.Fatalf("expected active DAE reloaded after structured mutations, got %d", reloads)
+	}
+
+	// 3. Failing dae validate must rollback router.db cleanly!
+	daeSourcesValidate = func(_, _ string) (string, error) { return "bad syntax", errors.New("exit 1") }
+	if _, err := handleConfigDAEMutate(request{
+		ConfigDAEMutate: &configDAEMutateReq{
+			Op:           "upsert_rule",
+			BaseRevision: rev,
+			Rule:         &configdb.DAERule{Position: 210, Enabled: true, Kind: "raw", Value: "broken_expr", RawExpr: "broken_expr", Outbound: "proxy"},
+		},
+	}); err == nil {
+		t.Fatal("expected validate failure to reject mutation")
+	}
+	snapAfterFail, err := st.ReadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range snapAfterFail.DAERules {
+		if r.RawExpr == "broken_expr" {
+			t.Fatalf("failed mutation was not rolled back from router.db: %+v", snapAfterFail.DAERules)
+		}
 	}
 }

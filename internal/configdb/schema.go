@@ -367,4 +367,19 @@ CREATE TABLE IF NOT EXISTS config_snapshots (
 );
 `,
 	},
+	{
+		version:     2,
+		description: "add DAE extra global lines, DNS fakeip/fixed_domain_ttl/extra options, and ruleset proto filter",
+		sql: `
+ALTER TABLE dae_config ADD COLUMN extra_global_lines_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE dns_config ADD COLUMN extra_options_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE dns_config ADD COLUMN fakeip_enabled INTEGER NOT NULL DEFAULT 0 CHECK (fakeip_enabled IN (0, 1));
+ALTER TABLE dns_config ADD COLUMN fakeip_inet4_range TEXT NOT NULL DEFAULT '';
+ALTER TABLE dns_config ADD COLUMN fakeip_ttl INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE dns_config ADD COLUMN fakeip_store TEXT NOT NULL DEFAULT '';
+ALTER TABLE dns_config ADD COLUMN fakeip_direct_upstream TEXT NOT NULL DEFAULT '';
+ALTER TABLE dns_config ADD COLUMN fixed_domain_ttl_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE dae_rulesets ADD COLUMN proto TEXT NOT NULL DEFAULT '' CHECK (proto IN ('', 'tcp', 'udp'));
+`,
+	},
 }

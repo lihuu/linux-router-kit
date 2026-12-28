@@ -17,9 +17,10 @@ import (
 
 // Store owns the SQLite connection pool and transactional configuration access.
 type Store struct {
-	path     string
-	readOnly bool
-	db       *sql.DB
+	path          string
+	readOnly      bool
+	schemaVersion int
+	db            *sql.DB
 }
 
 // Open opens or initializes a router configuration SQLite database.
@@ -147,6 +148,7 @@ func (s *Store) checkAndMigrate(ctx context.Context) error {
 		if current == 0 {
 			return errors.New("configdb: uninitialized database cannot be opened read-only")
 		}
+		s.schemaVersion = current
 		return nil
 	}
 
@@ -170,7 +172,9 @@ func (s *Store) checkAndMigrate(ctx context.Context) error {
 		if err := tx.Commit(); err != nil {
 			return err
 		}
+		current = m.version
 	}
+	s.schemaVersion = current
 
 	// Ensure singleton rows exist.
 	return s.ensureSingletons(ctx, now)

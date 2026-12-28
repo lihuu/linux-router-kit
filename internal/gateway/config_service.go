@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -28,8 +29,11 @@ type configRuleCursorReq struct {
 }
 
 type configDAEMutateReq struct {
-	Op              string                     `json:"op"` // import_rules_text | replace_rules | set_fallback | upsert_source | delete_source | raw_routing_overwrite
+	Op              string                     `json:"op"` // save_global_dns | import_rules_text | set_fallback | upsert_source | delete_source | upsert_group | delete_group | upsert_ruleset | delete_ruleset | refresh_rulesets | upsert_rule | delete_rule | raw_routing_overwrite
 	BaseRevision    int64                      `json:"base_revision"`
+	DAEConfig       *configdb.DAEConfig        `json:"dae_config,omitempty"`
+	DNSConfig       *configdb.DNSConfig        `json:"dns_config,omitempty"`
+	DNSRules        []configdb.DNSRule         `json:"dns_rules,omitempty"`
 	RulesText       string                     `json:"rules_text,omitempty"`
 	ReplaceAll      bool                       `json:"replace_all,omitempty"`
 	Fallback        string                     `json:"fallback,omitempty"`
@@ -37,6 +41,14 @@ type configDAEMutateReq struct {
 	SourceName      string                     `json:"source_name,omitempty"`
 	SourceURLPatch  *configdb.SecretFieldPatch `json:"source_url_patch,omitempty"`
 	SourceEnabled   *bool                      `json:"source_enabled,omitempty"`
+	BindGroup       string                     `json:"bind_group,omitempty"`
+	Group           *configdb.DAEGroup         `json:"group,omitempty"`
+	GroupName       string                     `json:"group_name,omitempty"`
+	Ruleset         *configdb.DAERuleset       `json:"ruleset,omitempty"`
+	RulesetURLPatch *configdb.SecretFieldPatch `json:"ruleset_url_patch,omitempty"`
+	RulesetName     string                     `json:"ruleset_name,omitempty"`
+	Rule            *configdb.DAERule          `json:"rule,omitempty"`
+	RuleID          int64                      `json:"rule_id,omitempty"`
 	RawRoutingBody  string                     `json:"raw_routing_body,omitempty"`
 }
 
@@ -74,6 +86,69 @@ func configDBActiveManaged() bool {
 	defer cancel()
 	meta, err := st.Meta(ctx)
 	return err == nil && meta.ActiveMode == "sqlite_managed"
+}
+
+func handleConfigDAEOverview() (any, error) {
+	st, err := openConfigDBReadOnly()
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]any{
+				"db_present":       false,
+				"active_mode":      "legacy",
+				"current_revision": 0,
+				"dae_installed":    daeSourcesResolveBin() != "",
+				"dae_active":       daeSourcesIsActive(),
+			}, nil
+		}
+		return nil, err
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	snap, err := st.ReadSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Never expose raw secrets in overview response.
+	subs := make([]configdb.DAESubscription, 0, len(snap.DAESubscriptions))
+	for _, s := range snap.DAESubscriptions {
+		s.URL = ""
+		subs = append(subs, s)
+	}
+	nodes := make([]configdb.DAENode, 0, len(snap.DAENodes))
+	for _, n := range snap.DAENodes {
+		n.URI = ""
+		nodes = append(nodes, n)
+	}
+	rulesets := make([]configdb.DAERuleset, 0, len(snap.DAERulesets))
+	for _, rs := range snap.DAERulesets {
+		rs.SourceURL = ""
+		rulesets = append(rulesets, rs)
+	}
+	groups := snap.DAEGroups
+	if groups == nil {
+		groups = []configdb.DAEGroup{}
+	}
+	dnsRules := snap.DNSRules
+	if dnsRules == nil {
+		dnsRules = []configdb.DNSRule{}
+	}
+	return map[string]any{
+		"db_present":       true,
+		"active_mode":      snap.Meta.ActiveMode,
+		"current_revision": snap.Meta.CurrentRevision,
+		"dae_installed":    daeSourcesResolveBin() != "",
+		"dae_active":       daeSourcesIsActive(),
+		"dae":              snap.DAE,
+		"dns":              snap.DNS,
+		"dns_rules":        dnsRules,
+		"subscriptions":    subs,
+		"nodes":            nodes,
+		"groups":           groups,
+		"rulesets":         rulesets,
+		"rules_total":      len(snap.DAERules),
+	}, nil
 }
 
 func handleConfigMeta() (any, error) {
@@ -284,7 +359,58 @@ func handleConfigDAEMutate(q request) (any, error) {
 		return nil, errors.New("托管模式下禁止全文直接覆盖 routing，请使用结构化规则或批量文本导入")
 	}
 
+	if m.Op == "refresh_rulesets" {
+		_ = st.Close()
+		rep, rerr := refreshDAERulesets(ctx, configDBPath, runtimeArtifactsDir)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return rep, nil
+	}
+
+	applyAfter := func(newRev int64, payload map[string]any) (any, error) {
+		if snap.Meta.ActiveMode != "sqlite_managed" {
+			return payload, nil
+		}
+		reloaded, aerr := validateRebuildAndReloadManagedDAE(ctx, st, snap, newRev)
+		if aerr != nil {
+			return nil, aerr
+		}
+		payload["reloaded"] = reloaded
+		return payload, nil
+	}
+
 	switch m.Op {
+	case "save_global_dns":
+		nextDAE := snap.DAE
+		if m.DAEConfig != nil {
+			nextDAE.LANInterface = strings.TrimSpace(m.DAEConfig.LANInterface)
+			if nextDAE.LANInterface == "" {
+				nextDAE.LANInterface = snap.DAE.LANInterface
+			}
+			nextDAE.DialMode = strings.TrimSpace(m.DAEConfig.DialMode)
+			nextDAE.LogLevel = strings.TrimSpace(m.DAEConfig.LogLevel)
+			nextDAE.AutoConfigKernelParameter = m.DAEConfig.AutoConfigKernelParameter
+			nextDAE.DisableWaitingNetwork = m.DAEConfig.DisableWaitingNetwork
+			if strings.TrimSpace(m.DAEConfig.FallbackOutbound) != "" {
+				nextDAE.FallbackOutbound = strings.TrimSpace(m.DAEConfig.FallbackOutbound)
+			}
+			nextDAE.ExtraGlobalLines = m.DAEConfig.ExtraGlobalLines
+		}
+		nextDNS := snap.DNS
+		if m.DNSConfig != nil {
+			nextDNS = *m.DNSConfig
+		}
+		nextDNSRules := snap.DNSRules
+		if m.DNSRules != nil {
+			nextDNSRules = m.DNSRules
+		}
+		newRev, err := st.SaveDAEAndDNSConfig(ctx, m.BaseRevision, "web", nextDAE, nextDNS, nextDNSRules)
+		if err != nil {
+			return nil, err
+		}
+		return applyAfter(newRev, map[string]any{"revision": newRev})
+
 	case "import_rules_text":
 		var parsed []configdb.DAERule
 		var skipped []string
@@ -310,30 +436,43 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{
+		return applyAfter(newRev, map[string]any{
 			"revision":       newRev,
 			"imported_count": len(parsed),
 			"skipped":        skipped,
-		}, nil
+		})
 
-	case "set_fallback":
-		snap, err := st.ReadSnapshot(ctx)
+	case "upsert_rule":
+		if m.Rule == nil {
+			return nil, errors.New("missing rule payload")
+		}
+		r := *m.Rule
+		id, newRev, err := st.UpsertDAERule(ctx, m.BaseRevision, "web", r)
 		if err != nil {
 			return nil, err
 		}
+		return applyAfter(newRev, map[string]any{"id": id, "revision": newRev})
+
+	case "delete_rule":
+		if m.RuleID <= 0 {
+			return nil, errors.New("invalid rule_id")
+		}
+		newRev, err := st.DeleteDAERule(ctx, m.BaseRevision, "web", m.RuleID)
+		if err != nil {
+			return nil, err
+		}
+		return applyAfter(newRev, map[string]any{"revision": newRev, "deleted_id": m.RuleID})
+
+	case "set_fallback":
 		snap.DAE.FallbackOutbound = strings.TrimSpace(m.Fallback)
 		newRev, err := st.SaveDAEConfig(ctx, m.BaseRevision, "web", snap.DAE)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"revision": newRev, "fallback": snap.DAE.FallbackOutbound}, nil
+		return applyAfter(newRev, map[string]any{"revision": newRev, "fallback": snap.DAE.FallbackOutbound})
 
 	case "upsert_source":
 		kind, name, err := validateDAESourceKindAndName(m.SourceKind, m.SourceName)
-		if err != nil {
-			return nil, err
-		}
-		snap, err := st.ReadSnapshot(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -364,13 +503,18 @@ func handleConfigDAEMutate(q request) (any, error) {
 					return nil, err
 				}
 			}
-			id, newRev, err := st.UpsertDAESubscription(ctx, m.BaseRevision, "web", configdb.DAESubscription{
-				Name: name, URL: nextURL, Enabled: en, Position: pos,
-			})
+			var id, newRev int64
+			if strings.TrimSpace(m.BindGroup) != "" {
+				id, newRev, err = st.UpsertDAESourceAndBindGroup(ctx, m.BaseRevision, "web", kind, name, nextURL, en, pos, strings.TrimSpace(m.BindGroup))
+			} else {
+				id, newRev, err = st.UpsertDAESubscription(ctx, m.BaseRevision, "web", configdb.DAESubscription{
+					Name: name, URL: nextURL, Enabled: en, Position: pos,
+				})
+			}
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"id": id, "revision": newRev, "masked_url": configdb.MaskURL(nextURL)}, nil
+			return applyAfter(newRev, map[string]any{"id": id, "revision": newRev, "masked_url": configdb.MaskURL(nextURL)})
 		}
 		cur := ""
 		pos := (len(snap.DAENodes) + 1) * 10
@@ -390,13 +534,18 @@ func handleConfigDAEMutate(q request) (any, error) {
 				return nil, err
 			}
 		}
-		id, newRev, err := st.UpsertDAENode(ctx, m.BaseRevision, "web", configdb.DAENode{
-			Name: name, URI: nextURI, Enabled: en, Position: pos,
-		})
+		var id, newRev int64
+		if strings.TrimSpace(m.BindGroup) != "" {
+			id, newRev, err = st.UpsertDAESourceAndBindGroup(ctx, m.BaseRevision, "web", kind, name, nextURI, en, pos, strings.TrimSpace(m.BindGroup))
+		} else {
+			id, newRev, err = st.UpsertDAENode(ctx, m.BaseRevision, "web", configdb.DAENode{
+				Name: name, URI: nextURI, Enabled: en, Position: pos,
+			})
+		}
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"id": id, "revision": newRev, "masked_uri": configdb.MaskURL(nextURI)}, nil
+		return applyAfter(newRev, map[string]any{"id": id, "revision": newRev, "masked_uri": configdb.MaskURL(nextURI)})
 
 	case "delete_source":
 		kind, name, err := validateDAESourceKindAndName(m.SourceKind, m.SourceName)
@@ -412,11 +561,134 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"revision": newRev, "deleted": name}, nil
+		return applyAfter(newRev, map[string]any{"revision": newRev, "deleted": name})
+
+	case "upsert_group":
+		if m.Group == nil {
+			return nil, errors.New("missing group payload")
+		}
+		g := *m.Group
+		g.Name = strings.TrimSpace(g.Name)
+		if g.Position == 0 {
+			g.Position = (len(snap.DAEGroups) + 1) * 10
+		}
+		id, newRev, err := st.UpsertDAEGroup(ctx, m.BaseRevision, "web", g)
+		if err != nil {
+			return nil, err
+		}
+		return applyAfter(newRev, map[string]any{"id": id, "revision": newRev})
+
+	case "delete_group":
+		name := strings.TrimSpace(m.GroupName)
+		if name == "" {
+			return nil, errors.New("missing group_name")
+		}
+		newRev, err := st.DeleteDAEGroup(ctx, m.BaseRevision, "web", name)
+		if err != nil {
+			return nil, err
+		}
+		return applyAfter(newRev, map[string]any{"revision": newRev, "deleted": name})
+
+	case "upsert_ruleset":
+		if m.Ruleset == nil {
+			return nil, errors.New("missing ruleset payload")
+		}
+		rs := *m.Ruleset
+		rs.Name = strings.TrimSpace(rs.Name)
+		if rs.Name == "" {
+			return nil, errors.New("missing ruleset name")
+		}
+		curURL := ""
+		for _, ex := range snap.DAERulesets {
+			if ex.Name == rs.Name {
+				curURL = ex.SourceURL
+				if rs.Position == 0 {
+					rs.Position = ex.Position
+				}
+				rs.ActiveGeneration = ex.ActiveGeneration
+				break
+			}
+		}
+		if rs.Position == 0 {
+			rs.Position = (len(snap.DAERulesets) + 1) * 100
+		}
+		if m.RulesetURLPatch != nil {
+			nextURL, err := configdb.ApplySecretPatch(curURL, *m.RulesetURLPatch)
+			if err != nil {
+				return nil, err
+			}
+			rs.SourceURL = nextURL
+		} else if strings.TrimSpace(rs.SourceURL) == "" {
+			rs.SourceURL = curURL
+		}
+		if strings.TrimSpace(rs.SourceURL) == "" {
+			return nil, errors.New("ruleset source_url cannot be empty")
+		}
+		id, newRev, err := st.UpsertDAERuleset(ctx, m.BaseRevision, "web", rs)
+		if err != nil {
+			return nil, err
+		}
+		return applyAfter(newRev, map[string]any{"id": id, "revision": newRev, "masked_source_url": configdb.MaskURL(rs.SourceURL)})
+
+	case "delete_ruleset":
+		name := strings.TrimSpace(m.RulesetName)
+		if name == "" {
+			return nil, errors.New("missing ruleset_name")
+		}
+		newRev, err := st.DeleteDAERuleset(ctx, m.BaseRevision, "web", name)
+		if err != nil {
+			return nil, err
+		}
+		return applyAfter(newRev, map[string]any{"revision": newRev, "deleted": name})
 
 	default:
 		return nil, fmt.Errorf("unsupported config_dae_mutate op %q", m.Op)
 	}
+}
+
+func validateRebuildAndReloadManagedDAE(ctx context.Context, st *configdb.Store, prevSnap configdb.Snapshot, newRev int64) (bool, error) {
+	curSnap, err := st.ReadSnapshot(ctx)
+	if err != nil {
+		return false, err
+	}
+	daeArt, gerr := configgen.GenerateDAE(curSnap, nil, "", runtimeArtifactsDir)
+	if gerr != nil {
+		_, _ = st.ApplyFullSnapshot(ctx, newRev, "rollback", "rollback invalid dae config", prevSnap)
+		return false, fmt.Errorf("DAE 配置生成失败（已回滚）: %w", gerr)
+	}
+	if bin := daeSourcesResolveBin(); bin != "" && daeArt.ConfigText != "" {
+		tmpFile, terr := os.CreateTemp("", ".lrk-dae-val-*.dae")
+		if terr != nil {
+			_, _ = st.ApplyFullSnapshot(ctx, newRev, "rollback", "rollback on temp file error", prevSnap)
+			return false, terr
+		}
+		tmpPath := tmpFile.Name()
+		_, werr := tmpFile.Write([]byte(daeArt.ConfigText))
+		_ = tmpFile.Chmod(0640)
+		_ = tmpFile.Close()
+		if werr != nil {
+			_ = os.Remove(tmpPath)
+			_, _ = st.ApplyFullSnapshot(ctx, newRev, "rollback", "rollback on write error", prevSnap)
+			return false, werr
+		}
+		outTxt, verr := daeSourcesValidate(bin, tmpPath)
+		_ = os.Remove(tmpPath)
+		if verr != nil {
+			_, _ = st.ApplyFullSnapshot(ctx, newRev, "rollback", "rollback failed dae validate", prevSnap)
+			return false, fmt.Errorf("DAE 校验失败（已回滚）: %s", strings.TrimSpace(outTxt+" "+verr.Error()))
+		}
+	}
+	if rerr := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{Component: "dae", RuntimeDir: runtimeArtifactsDir, DBPath: configDBPath}); rerr != nil {
+		return false, rerr
+	}
+	cfgPath := filepath.Join(runtimeArtifactsDir, "config.dae")
+	if filesExist(cfgPath) && daeSourcesIsActive() {
+		if outTxt, err := daeSourcesReload(); err != nil {
+			return false, fmt.Errorf("DAE 热重载失败: %s", strings.TrimSpace(outTxt+" "+err.Error()))
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 func handleConfigMITMMutate(q request) (any, error) {

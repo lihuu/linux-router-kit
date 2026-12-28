@@ -18,10 +18,12 @@ import {
 } from "@tabler/icons-react";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { DaeDailyChart } from "../components/DaeDailyChart";
+import { DaeManagedWorkspace } from "../components/DaeManagedWorkspace";
 import { StructuredConfigPanel } from "../components/StructuredConfigPanel";
 import { api } from "../api/client";
 import { copyText } from "../lib/format";
 import type {
+  ConfigDAEOverviewPayload,
   DAERulesProfile,
   DAESourceEntry,
   DAESourcesPayload,
@@ -138,6 +140,7 @@ export function DaePage({
   const ipv6Enabled = Boolean(status.plan.Config.ipv6?.enabled);
   const [daeStatus, setDaeStatus] = useState<DAEStatusPayload | null>(null);
   const [daeSources, setDaeSources] = useState<DAESourcesPayload | null>(null);
+  const [daeOverview, setDaeOverview] = useState<ConfigDAEOverviewPayload | null>(null);
   const [sourcesLoading, setSourcesLoading] = useState(false);
   const [sourcesError, setSourcesError] = useState("");
   const [sourceFeedback, setSourceFeedback] = useState<{
@@ -237,13 +240,29 @@ export function DaePage({
     if (tr?.dae_daily) setDaily(tr.dae_daily);
   };
 
+  const loadOverview = async () => {
+    try {
+      const ov = await api<ConfigDAEOverviewPayload>("config_dae_overview");
+      setDaeOverview(ov);
+    } catch {
+      setDaeOverview(null);
+    }
+  };
+
   useEffect(() => {
     if (!isActive) return;
     loadSources();
+    loadOverview();
     if (isCustom) {
       loadDAE().catch((err) => onNotice(err instanceof Error ? err.message : String(err)));
     }
   }, [isActive, isCustom]);
+
+  const isManagedSQLiteDAE = Boolean(
+    daeOverview?.db_present &&
+      daeOverview.active_mode === "sqlite_managed" &&
+      daeOverview.dae?.mode === "managed_custom",
+  );
 
   const runOp = async (op: string) => {
     setBusy(op);
@@ -1457,13 +1476,25 @@ export function DaePage({
         </div>
       </div>
 
-      <StructuredConfigPanel component="dae" isActive={isActive} onNotice={onNotice} />
+      {isManagedSQLiteDAE && daeOverview ? (
+        <DaeManagedWorkspace
+          overview={daeOverview}
+          onReloadOverview={async () => {
+            await Promise.all([loadOverview(), loadSources(), loadDAE().catch(() => {})]);
+          }}
+          onNotice={onNotice}
+        />
+      ) : (
+        <>
+          <StructuredConfigPanel component="dae" isActive={isActive} onNotice={onNotice} />
 
-      {/* Subscription & Node Management Card */}
-      {sourcesCard && <div className="col-12">{sourcesCard}</div>}
+          {/* Subscription & Node Management Card */}
+          {sourcesCard && <div className="col-12">{sourcesCard}</div>}
 
-      {/* Routing Rules Editor Card */}
-      {routingCard && <div className="col-12">{routingCard}</div>}
+          {/* Routing Rules Editor Card */}
+          {routingCard && <div className="col-12">{routingCard}</div>}
+        </>
+      )}
 
       {/* Timers Table */}
       <div className="col-xl-7">

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"linux-router-kit/internal/migrate"
 	"linux-router-kit/internal/router"
 )
 
@@ -705,6 +706,25 @@ func executeInitPlan(plan initPlan, opts initOpts, out io.Writer) error {
 	if plan.SelectMITM {
 		if err := enableComponent("lrk-mitm", out); err != nil {
 			return err
+		}
+	}
+
+	// Fresh installations automatically initialize and activate SQLite (`sqlite_managed`)
+	// when no legacy DAE shell scripts are present, so all DAE/MITM/Core edits flow
+	// unidirectionally from router.db right from day one.
+	if !filesExist(configDBPath) && !daeSourcesLegacyCheck() && !daeSourcesLegacyRulesCheck() {
+		initCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		migOpts := migrate.InspectOptions{Root: "/"}
+		if prep, perr := migrate.Prepare(initCtx, migOpts, migrate.NoopTimerController{}); perr == nil {
+			if _, ierr := migrate.Import(initCtx, migOpts); ierr == nil {
+				if _, verr := migrate.Verify(initCtx, migOpts, migrate.ValidatorHooks{}); verr == nil {
+					if _, aerr := migrate.Activate(initCtx, "/", prep.BackupDir, nil); aerr == nil {
+						_ = rebuildRuntimeArtifacts(initCtx)
+						fmt.Fprintln(out, "SQLite 配置库已自动初始化并启用（sqlite_managed 单向生成模式）。")
+					}
+				}
+			}
 		}
 	}
 	return nil
