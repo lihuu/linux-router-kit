@@ -1288,9 +1288,7 @@ export function DaePage({
     return (
       <div className="row row-cards g-3">
         {ipv6AdvisoryCard && <div className="col-12">{ipv6AdvisoryCard}</div>}
-        <div className="col-12">
-          <StructuredConfigPanel component="dae" isActive={isActive} onNotice={onNotice} />
-        </div>
+        <StructuredConfigPanel component="dae" isActive={isActive} onNotice={onNotice} />
         {componentGuidanceCard && <div className="col-12">{componentGuidanceCard}</div>}
         {sourcesCard && <div className="col-12">{sourcesCard}</div>}
         {routingCard && <div className="col-12">{routingCard}</div>}
@@ -1459,9 +1457,7 @@ export function DaePage({
         </div>
       </div>
 
-      <div className="col-12">
-        <StructuredConfigPanel component="dae" isActive={isActive} onNotice={onNotice} />
-      </div>
+      <StructuredConfigPanel component="dae" isActive={isActive} onNotice={onNotice} />
 
       {/* Subscription & Node Management Card */}
       {sourcesCard && <div className="col-12">{sourcesCard}</div>}

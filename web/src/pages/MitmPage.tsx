@@ -193,9 +193,7 @@ export function MitmPage({
 
   return (
     <div className="row row-cards g-3">
-      <div className="col-12">
-        <StructuredConfigPanel component="mitm" isActive={isActive} onNotice={onNotice} />
-      </div>
+      <StructuredConfigPanel component="mitm" isActive={isActive} onNotice={onNotice} />
       {/* Hero Status Card with Tabler datagrid */}
       <div className="col-12">
         <div className="card">
