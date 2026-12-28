@@ -170,7 +170,7 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
 - [x] P0 先复现 [保存简洁规则替换整个 routing](../../internal/gateway/dae_sources.go) 后 HTTPS 引流消失而 DNS 标记仍在，旧逻辑仍显示已同步。另测高级规则 B 保存后简洁页面仍回读旧 JSON A。修复后检查再次保存、禁用、重启均不丢失或重复规则。（见 `sqlite_p0_baseline_test.go` 与 `sqlite_p5_closure_test.go`）
 - [x] 核对导入导出往返、空值、非法规则、重复名称、排序、多消费者、未安装与外部组件、脚本跨模块引用、并发编辑、过期定时任务和只读查询零副作用。（见 `internal/configdb/store_test.go`、`internal/configgen/generator_test.go`、`internal/gateway/config_service_test.go`、`internal/gateway/runtime_takeover_test.go`）
 - [x] 迁移样本涵盖全新安装、内建代理、自定义 include、旧脚本、独立 MITM、缺失快照、损坏 JSON/TOML、残缺标记、凭据脱敏、重复迁移和旧版回退。隔离环境逐阶段模拟中断、磁盘满和 reload 失败，验证旧数据、旧进程和禁用状态。（12 类合成样本、冲突、中断、回退单测及 Hyper-V VM `128k tmpfs` 磁盘满与真实 `dae`/`lrk-mitm` reload 均已验证通过）
-- [ ] 隔离 Linux 验证真实加载配置与流量。覆盖 LAN 管理和 DHCP、WAN 拒绝管理、PPPoE 离线、IPv6 PD 失败时 IPv4 正常、MITM 白名单内外、排除域名原出口、DNS 限制、强制代理故障、共享 Xray 拒绝卸载、pending 下所有变更入口被阻止。（尚未在隔离 Linux VM / Hyper-V 实机运行）
+- [ ] 隔离 Linux 验证真实加载配置与流量。覆盖 LAN 管理和 DHCP、WAN 拒绝管理、PPPoE 离线、IPv6 PD 失败时 IPv4 正常、MITM 白名单内外、排除域名原出口、DNS 限制、强制代理故障、共享 Xray 拒绝卸载、pending 下所有变更入口被阻止。（Hyper-V 隔离双口实包 E2E 已实测通过除真实运营商 PPPoE 拨号/IPv6 PD 外的全部核心项，见下方双口实包记录；仅真实 ISP PPPoE/IPv6-PD 链路与公网受信任上游 CA 的 HTTPS 转发留待实机观察，故保持未勾选）
 - [x] 按 [CI](../../.github/workflows/ci.yml) 执行受影响检查。Go 跑 `go test -race -count=1 ./...` 与 Linux 无 CGO 构建。Web 跑 typecheck、test、build。Rust 跑 cargo test 与 clippy。Hyper-V 恢复快照前核对目标、授权和恢复方式，禁止生产故障注入。（本机全量 Go/Rust/Web/shell 与授权 Hyper-V `lrk-router-2604` 回归均通过，快照 `lrk-ready-2g-20261225` 已还原，未触碰生产设备）
 - [x] 每批 PR 回填阶段、提交、验证层级、耗时、差异、恢复结果及独立评审发现。标明单测、隔离 VM 和实机各自证据。未验证项不得勾选。（P0-P5、独立评审、7 项修复 `6783293` 与隔离 VM 证据已全部回填；未安装 `dae`/`lrk-mitm` 实机验证项保持未勾选）
 
@@ -240,4 +240,17 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
       - **Finding A（CRITICAL）**：真实 `dae v2.1.3` 仅在 `dns.routing.request` 支持 `reject`，顶层 `routing {}` 要求 `block`；已从 `configdb.builtinOutbounds` 移除 `reject`，`configgen.GenerateDAE` 在未定义同名组时明确报错提示改用 `block`（遵循第 3 节不猜测替换），并补全回归用例。
       - **Finding B（MEDIUM）**：`components_install.go` 在 `UMask(0027)` 下安装出的 systemd unit 为 `0640`（触发 systemd `world-inaccessible` 警告）且 `/usr/local/share/dae` 为 `0750`；已改为显式 `0644` / `0755`。
       - **Finding C（LOW）**：`migrate.Import` 在 `Open(tmpCand)` 因 `ENOSPC` 失败时清理残留的 0 字节 `router.db.candidate.tmp.*`。
-  - **剩余未验证项（保持未勾选）**：单网卡 Default Switch VM 无法模拟真实双口 WAN/LAN 物理转发与上游真实代理节点 + 客户端信任 CA 的端到端 TLS 重写流量；这部分需双口隔离网络或实机窗口另行验证。
+  - **双口 WAN/LAN 实包 E2E 闭环与 `rulesets refresh` 实测（2026-12-28，Hyper-V Ubuntu 26.04 `lrk-router-2604`，提交 `0ed7c20` → `45ad436` → `3c17813`）**：
+    - 补齐 `router-kit rulesets refresh`（`45ad436`，接入 `linux-router-kit-dae-rules.service` 与 `cmd/router-kit`），在 `lrk-router-2604` 内搭建隔离双口拓扑：`br-lan`（`192.168.20.1/24`）+ `veth-wan`（`198.51.100.2/24`）+ `ns-wan`（`198.51.100.1`，模拟上游 DNS、HTTP/HTTPS 源站、SOCKS5 代理 `mock_proxy`、规则集 HTTP 服务）+ `ns-lan-allow`（`192.168.20.10`，MITM 白名单）+ `ns-lan-other`（`192.168.20.20`，非白名单），全链路加载真实 `dae v2.1.3`、`lrk-mitm`、`dnsmasq`、`nftables`。
+    - **首轮双口实包 E2E（`45ad436`）全部实包项通过，并捕获 2 项真实问题**：
+      - 核心隔离与 DNS：LAN 管理（`192.168.20.1:8443`）可达，WAN 侧 `8443/22/53` 全部被丢弃；`dnsmasq` 正常解析；MITM DNS 拦截 `ads.example.test` 本地阻断且上游 DNS 零查询。
+      - `dae` eBPF → `lrk-mitm` 透明引流与防环：`ns-lan-allow` 访问 `https://api.example.test/v1/splash` 经 `dae` eBPF 透明转发至 `lrk-mitm` 本地返回 `{}`（证书签发者 `Linux Router Kit Local MITM CA`，上游零查询、零路由环路）；排除域名 `-pay.example.test` 绕过 MITM 并按 `mock_proxy` 出口（未落入全局 `direct`）；`direct.example.test` 直连 NAT；`blocked.example.test` 被 `dae` 阻断；非白名单 `ns-lan-other` 绕过 MITM 走 `mock_proxy`。
+      - 故障与守卫：停用 `dae` 后 `nftables` fail-closed 阻断直连出网与 53 端口 DNS 且保留 LAN 管理；WAN `down` 保留 LAN 管理与 DNS；`pending`/损坏 `journal.json` 正确阻断 `rulesets refresh`；复验 `0ed7c20` 的 `reject` 拒绝与 `0644`/`0755` 权限修复通过。
+      - **新捕获 2 项问题并修复于 `3c17813`**：
+        1. **CRITICAL**：`rulesets_refresh.go`（及 `dae_sources.go`）临时校验文件缺少 `.dae` 后缀，真实 `dae v2.1.3 validate` 报 `must has suffix .dae`；已统一改为 `*.dae` 并在 Go 单测强制断言后缀。
+        2. **MEDIUM**：`lrk-mitm` 的 SOCKS5 明文 HTTP 路径在 `parts.authority` 保留 `:80`（且 `dial_mode=ip` 未回退 HTTP `Host:` 头），导致 `^https?://api\.example\.test/v1/feed$` 未命中 QuickJS 改写；已在 `tools/lrk-mitm/src/{proxy.rs,ingress.rs}` 规范化剥离默认 `:80`/`:443` 并补充 `Host:` 头回退及单测。
+    - **二次定向复验（`3c17813`，`REVERIFY_3C17813_COMPLETE=OK`）**：
+      - `[7d]` 明文 HTTP 实包改写：`ns-lan-allow` 请求 `http://api.example.test/v1/feed` 经真实 `dae v2.1.3` eBPF → `lrk-mitm` → QuickJS 剔除 `is_ad: true` 并返回 `rewritten_by: lrk-mitm`（HTTP `200`）；`ns-lan-allow` HTTPS `reject-dict` 回归通过；`ns-lan-other` 绕过 MITM 经 `mock_proxy` 返回未改写原文。
+      - `[8c]` 远端规则集刷新与 systemd timer 联动：刷新前 `ai-test.other.test` 直连；`router-kit rulesets refresh` 拉取有效列表后激活 `gen 1`、通过真实 `dae v2.1.3 validate` 并热重载 `dae`，随后实包立即切走 `mock_proxy`；空响应与 HTTP `500` 均失败并保留 `gen 1` 不重载；`systemctl start linux-router-kit-dae-rules.service` 正常退出 `0` 并升级至 `gen 2`。
+      - 退出还原：`lrk-router-2604` 已确认还原至快照 `lrk-ready-2g-20261225`（`Running / Operating normally`），未触碰生产路由器 `li-router-ts`。
+  - **剩余仅限实机/公网环境项**：真实运营商 PPPoE 拨号离线与 DHCPv6-PD 分配失败（VM 无真实 ISP 线路）、以及面向公网受信任 CA 站点的 HTTPS 响应体改写转发（`lrk-mitm` / `hudsucker` 使用 `webpki-roots` 校验上游证书，对自签名测试源站按安全预期 fail-closed 返回 `502 UnknownIssuer`）。
