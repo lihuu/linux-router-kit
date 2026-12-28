@@ -12,7 +12,7 @@
 | P1 存储与规则模型 | 已完成（单测、基准与 Linux 无 CGO 交叉编译通过） | 纯 Go 驱动、版本迁移、字段映射、并发冲突、分页和大表基准通过，尚不接管运行配置 |
 | P2 生成器与 API | 已完成（Rust/Go/Web 单测与构建通过） | DAE、MITM、核心均可从一致快照生成候选产物，旧 API 可用，生成过程无系统副作用 |
 | P3 迁移与对比 | 已完成（12 类合成样本与端到端恢复演练通过） | 只读检查、离线导入、差异报告、重复运行和恢复演练通过，旧系统仍是唯一写入方 |
-| P4 接管与升级 | 待做 | 在隔离环境切换所有入口，验证安装、升级、断电恢复、降级、真实服务与流量，并完成独立评审 |
+| P4 接管与升级 | 代码与单测已完成（待隔离 Linux VM 实机与独立评审验收） | 在隔离环境切换所有入口，验证安装、升级、断电恢复、降级、真实服务与流量，并完成独立评审 |
 | P5 旧路径收口 | 待做 | 移除托管模式的反向解析和直接写入，保留旧版导入器、外部模式、恢复工具和备份 |
 
 遵守 [项目约定](../../AGENTS.md)、[安全边界](../../SECURITY.md) 和 [组件验收矩阵](2026-12-25-core-components-design.md)。先写失败测试再实现。每阶段可独立合并，但在 P4 验收前不能让未完成的路径接管现有安装。没有独立复核时明确标注。
@@ -195,3 +195,9 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
   - 范围：新增 `internal/migrate`（`inspect.go`、`migrate.go`、`migrate_test.go`）与 CLI `router-kit migrate inspect|prepare|import|verify|activate|recover`（`internal/gateway/migrate_cmd.go`、`runtime_rebuild.go`、`command.go`、`cmd/router-kit/main.go`）。支持 `--root` 离线根目录绝不回落宿主机、严格 TOML/JSON 解析、不执行旧 shell 脚本、MITM 标记成对校验、规则冲突 A/B 语义对比及 `--rule-choice` 显式裁决、计数守恒等式验证、`integrity_check`/`foreign_key_check`、同源幂等重跑、已接管库拒绝重导、切换前候选隔离恢复以及新库有新增写入时先全量备份并拒绝静默回退。
   - 验证层级：本机单测 `go test -race -count=1 ./internal/migrate ./cmd/router-kit` 与 `go vet ./...` 覆盖全部 12 类合成旧版样本（含全量脱敏断言）、端到端 prepare→import→repeat-import→verify→activate→re-import-reject→new-write-block→confirmed-recover 演练全部通过。
   - 遗留与未验证项：旧系统在 P3 仍为唯一运行写入方；真实 Linux 目标机 `dae validate`/`lrk-mitm validate` 与断电/磁盘满隔离 VM 演练留待 P4/实机验收。
+- **P4（接管与升级）**：
+  - 范围：
+    - `internal/gateway/runtime_takeover.go` 与 `system.go`：`decode` 支持无 `# lrk ` JSON 头部的纯净 Netplan 产物校验（绑定 SQLite 一致快照 + 字节对比 + 网卡 MAC 身份校验，同时兼容旧 `# lrk ` journal 快照）；实现 `ApplyManagedSnapshot`（启用时 MITM 就绪先于 DAE 引流、停用时 DAE 摘除先于 MITM 停止、改端口等中途失败自动回滚双服务至上一快照、写 `apply_state`）与 `RollbackSQLiteRevision`（网络事务回滚同步恢复 SQLite 快照并递增版本号阻断过期后台任务重套）。
+    - `packaging/linux-router-kit-dae.service`、`linux-router-kit-mitm.service`、`linux-router-kit-dae-rules.service` 与 `internal/gateway/components_install.go`：统一启动前执行 `router-kit rebuild` 离线重建 `/run/linux-router-kit/`，兼容未迁移旧安装且升级不覆盖旧配置。
+  - 验证层级：本机单测 `go test -race -count=1 ./internal/gateway -run TestP4_` 与全部 `packaging/` shell 语法检查通过（覆盖无头部 Netplan 篡改拦截、空 `/run` 离线重建、损坏库 fail-closed、启停依赖顺序、改端口中途失败双回滚与事务回滚阻断过期写）。
+  - 遗留与未验证项（未勾选实机条目）：本机为 Darwin arm64 且未获授权操作生产或 Hyper-V 远程虚拟机；隔离 Linux VM 真机加载配置与定向流量验收、断电/磁盘满演练、真实 `dae`/`lrk-mitm` RSS 与切换中断时长实测、以及独立评审尚待授权执行。

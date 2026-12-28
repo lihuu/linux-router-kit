@@ -30,7 +30,9 @@ After=linux-router-kit-guard.service linux-router-kit-core.target systemd-networ
 [Service]
 Slice=linux-router-kit.slice
 EnvironmentFile=-/run/linux-router-kit-dae.env
-ExecStart=/bin/sh -c 'if [ -z "${DAE_LOCATION_ASSET:-}" ]; then for d in /usr/local/share/dae /usr/share/linux-router-kit/dae /usr/share/dae; do [ -f "$d/geoip.dat" ] && export DAE_LOCATION_ASSET="$d" && break; done; fi; for b in /usr/lib/linux-router-kit/dae /usr/local/bin/dae /usr/bin/dae; do [ -x "$b" ] && exec "$b" run --disable-pidfile -c "${DAE_CONFIG:-/etc/dae/config.dae}"; done; echo "optional dae binary not found" >&2; exit 127'
+EnvironmentFile=-/run/linux-router-kit/dae.env
+ExecStartPre=+/usr/bin/router-kit rebuild --component dae
+ExecStart=/bin/sh -c 'if [ -z "${DAE_LOCATION_ASSET:-}" ]; then for d in /usr/local/share/dae /usr/share/linux-router-kit/dae /usr/share/dae; do [ -f "$d/geoip.dat" ] && export DAE_LOCATION_ASSET="$d" && break; done; fi; CFG="${DAE_CONFIG:-}"; if [ -z "$CFG" ]; then if [ -f /run/linux-router-kit/config.dae ]; then CFG=/run/linux-router-kit/config.dae; else CFG=/etc/dae/config.dae; fi; fi; for b in /usr/lib/linux-router-kit/dae /usr/local/bin/dae /usr/bin/dae; do [ -x "$b" ] && exec "$b" run --disable-pidfile -c "$CFG"; done; echo "optional dae binary not found" >&2; exit 127'
 ExecReload=/bin/sh -c 'for b in /usr/lib/linux-router-kit/dae /usr/local/bin/dae /usr/bin/dae; do [ -x "$b" ] && exec "$b" reload $MAINPID; done; exit 127'
 Restart=on-failure
 RestartSec=5s
@@ -81,14 +83,15 @@ Environment=RUST_LOG=info
 StateDirectory=lrk-mitm
 StateDirectoryMode=0700
 ConfigurationDirectory=lrk-mitm
-ExecStartPre=/usr/lib/linux-router-kit/lrk-mitm validate --config /etc/lrk-mitm/config.toml
-ExecStart=/usr/lib/linux-router-kit/lrk-mitm serve --config /etc/lrk-mitm/config.toml --auto-init-ca
+ExecStartPre=+/usr/bin/router-kit rebuild --component mitm
+ExecStartPre=/bin/sh -c 'CFG=/etc/lrk-mitm/config.toml; [ -f /run/linux-router-kit/mitm.toml ] && CFG=/run/linux-router-kit/mitm.toml; exec /usr/lib/linux-router-kit/lrk-mitm validate --config "$CFG"'
+ExecStart=/bin/sh -c 'CFG=/etc/lrk-mitm/config.toml; [ -f /run/linux-router-kit/mitm.toml ] && CFG=/run/linux-router-kit/mitm.toml; exec /usr/lib/linux-router-kit/lrk-mitm serve --config "$CFG" --auto-init-ca'
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=/var/lib/lrk-mitm
-ReadOnlyPaths=/etc/lrk-mitm
+ReadOnlyPaths=/etc/lrk-mitm -/run/linux-router-kit
 UMask=0077
 Restart=on-failure
 RestartSec=5s

@@ -241,6 +241,9 @@ func decode(f nettxn.File) (Plan, error) {
 	var p Plan
 	line, _, _ := bytes.Cut(f.Data, []byte("\n"))
 	if !bytes.HasPrefix(line, []byte("# lrk ")) {
+		if configDBActiveManaged() {
+			return decodeFromSQLite(f)
+		}
 		return p, nettxn.ErrConflict
 	}
 	if e := json.Unmarshal(line[6:], &p); e != nil {
