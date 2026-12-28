@@ -41,7 +41,8 @@ func Run(args []string, out io.Writer) error {
 	}
 	readOnlyTimers := args[0] == "timers" && (len(args) == 1 || args[1] == "status" || args[1] == "list" || strings.HasPrefix(args[1], "-"))
 	readOnlyReady := args[0] == "ready"
-	if args[0] != "status" && args[0] != "services" && !readOnlyTimers && !readOnlyReady {
+	readOnlyMigrate := args[0] == "migrate" && len(args) >= 2 && (args[1] == "inspect" || args[1] == "verify")
+	if args[0] != "status" && args[0] != "services" && !readOnlyTimers && !readOnlyReady && !readOnlyMigrate {
 		if err := os.MkdirAll(state, 0700); err != nil {
 			return err
 		}
@@ -62,6 +63,10 @@ func Run(args []string, out io.Writer) error {
 		return dhcp6cCommand(args, out)
 	case "mitm":
 		return mitmCommand(args, out)
+	case "migrate":
+		return migrateCommand(args, out)
+	case "rebuild":
+		return rebuildCommand(args, out)
 	case "netstate":
 		return netstateCommand(args, out)
 	case "pppoe":
