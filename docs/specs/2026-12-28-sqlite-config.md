@@ -1,0 +1,159 @@
+# SQLite 配置管理与旧数据迁移实施文档
+
+基线 `be97db2` · 2026-12-28 · 设计已整理，产品代码未切换，现有设备未迁移
+
+## 给接手 Agent
+
+先做 P0，按下表推进。每次交付同步更新本文的状态、对应 PR、已验证场景和遗留项。本文约定目标行为，表名、接口名和命令名是建议，文中的新命令尚未实现。生产迁移、合并和发布另行授权。
+
+| 阶段 | 状态 | 交付与退出条件 |
+|---|---|---|
+| P0 旧行为与样本 | 待做 | 固化下文两个覆盖反例，建立旧版合成目录、脱敏预期结果和启动基线，列全读写入口 |
+| P1 存储与规则模型 | 待做 | 纯 Go 驱动、版本迁移、字段映射、并发冲突、分页和大表基准通过，尚不接管运行配置 |
+| P2 生成器与 API | 待做 | DAE、MITM、核心均可从一致快照生成候选产物，旧 API 可用，生成过程无系统副作用 |
+| P3 迁移与对比 | 待做 | 只读检查、离线导入、差异报告、重复运行和恢复演练通过，旧系统仍是唯一写入方 |
+| P4 接管与升级 | 待做 | 在隔离环境切换所有入口，验证安装、升级、断电恢复、降级、真实服务与流量，并完成独立评审 |
+| P5 旧路径收口 | 待做 | 移除托管模式的反向解析和直接写入，保留旧版导入器、外部模式、恢复工具和备份 |
+
+遵守 [项目约定](../../AGENTS.md)、[安全边界](../../SECURITY.md) 和 [组件验收矩阵](2026-12-25-core-components-design.md)。先写失败测试再实现。每阶段可独立合并，但在 P4 验收前不能让未完成的路径接管现有安装。没有独立复核时明确标注。
+
+## 1. 设计决定
+
+**SQLite 保存用户设置，Go 对象表达业务含义，JSON 用于 API 和导入导出。** 托管模式下，每个配置项只有一个权威来源。禁止整份配置塞进 JSON 列、通用键值表、按组件并行维护 JSON 文件或长期双写。无需常驻数据库服务。Web、CLI、定时任务共用配置服务，CLI 可在 Web 停止时工作。
+
+```text
+Web / CLI / 更新任务 → Go 校验与变更服务 → SQLite
+SQLite 一致快照 + 固定版本的资源 → Go 组装目标配置 → 各组件校验 → 按需应用
+服务实际状态、文件漂移、流量观测 → 诊断 API → UI
+```
+
+- 配置只沿上述方向生成。运行状态不能覆盖用户设置。读取页面、诊断和生成预览不改库、不建目录、不刷新订阅、不重载服务。
+- 不把数据库放在转发、DNS 查询或 HTTPS 请求路径上。配置生效后由 DAE、MITM 等使用已加载的规则。仅启动、配置变更、资源刷新和显式重建需要读取相关完整规则。查询状态和改一个名称都无需全表加载。
+- 核心可在零附加组件下独立启动。MITM 可以单独作为显式 HTTP/SOCKS5 代理。分别保存 MITM 服务启用、DAE HTTPS 引流、DNS 拦截三个意图。服务是否安装、运行、加载成功分别查询。
+- 对用户已有的原生 DAE 提供外部模式。仅诊断、预览和显式导入，不自动接管、注入、重写或按同名服务推定所有权。无法无损导入时保留原有运行方式。
+
+### 文件与权限
+
+| 位置 | 约定 |
+|---|---|
+| `/var/lib/linux-router-kit/router.db` | 主库，受限目录、root 持有，库及临时副本仅授权进程可读。考虑 SQLite 伴随文件，在线备份用一致性备份接口 |
+| `/run/linux-router-kit/` | 按需生成 `config.dae`、`mitm.toml`、`dnsmasq.conf` 等。启动时从本地重建，各服务只能读自己的内容。权限确有需要时再建私有子目录 |
+| 原有 Netplan、guard、网络恢复日志路径 | 保留早期启动、确认与恢复约束。Netplan 输出不再承载业务 JSON，切换前必须完成所有旧读取方改造 |
+| 原有凭据、Web 证书、MITM CA 与持久化脚本状态 | 保持原权限、身份和路径，配置表只保存必要引用。禁止重建 CA、清空持久化数据或让组件读取整个主库 |
+
+生成文件随启动重建，不能把唯一的有效订阅、规则快照、模块或脚本留在 `/run`。数据库按敏感数据对待。订阅 URL、节点 URI、模块和脚本可能含密钥，API、SQL 日志、报告、默认导出都需脱敏。脱敏导出不能冒充可完整恢复的备份，回填时区分未修改、清空和替换。
+
+## 2. 数据模型与访问边界
+
+使用 `database/sql` 和支持 `CGO_ENABLED=0` 的驱动，优先验证 `modernc.org/sqlite`。不要求引入 ORM。先用显式 SQL 和类型化扫描做规则纵向样例，再决定是否引入代码生成。保留 [deb 构建](../../packaging/build-deb.sh) 和 Linux amd64 交叉编译。无需同时实现 JSON 文件后端。
+
+| 对象 | 建议映射 | 保留语义 |
+|---|---|---|
+| 核心网络 | `network_config`、`network_interfaces`、`static_routes`、`dhcp_reservations` | WAN/LAN、LinkOnly、MAC 绑定、网桥顺序、IPv6 PD/静态/ULA、DHCP、管理 ACL |
+| 防火墙与 DNS | `port_forwards`、`ipv6_rules`、`dns_config`、`dns_rules` | 端口范围、禁用标志、目标模式、受限 DNS、规则顺序 |
+| DAE | `dae_config`、`dae_subscriptions`、`dae_nodes`、`dae_groups`、组成员关联表 | 内建策略、托管自定义、外部模式，固定节点与订阅来源分开，组引用稳定 ID |
+| 路由 | `dae_rules`、`dae_rulesets`、`dae_ruleset_entries` | 手写规则、规则集定义、下载展开结果区分来源与版本，详见下节 |
+| MITM | `mitm_config`、`mitm_modules`、`mitm_scripts`、模块脚本关联 | 保留原文、相对文件名、启用状态、顺序和共享脚本，联动开关由 Go 编排层读取 |
+| 其他组件 | `tailscale_config`、按需增加受管 Xray 等表 | 外部原生文件明确标注外部所有权，禁止猜测后重写 |
+| 管理状态 | `component_ownership`、`component_consumers`、`config_revision`、`apply_state` | 期望配置、安装归属、共享消费者、已应用版本和失败原因分离 |
+
+实现前按 [router.Config](../../internal/router/model.go)、[Plan](../../internal/gateway/policy.go)、[代理策略](../../internal/gateway/proxy.go) 和 Web 请求字段逐项建立映射测试。表格列出覆盖范围，未列出的旧字段仍需明确处置，禁止静默丢弃。
+
+- 唯一配置对象用单行表，标量直接进有类型的列，布尔限定 0/1，枚举、端口和引用做约束。可选值保留缺省、显式 false、空数组区别。简单短数组可用 JSON 数组列并校验元素。需要独立编辑、检索、排序或引用的对象逐行保存，关系用外键。每条数据库连接都启用并测试外键。
+- 存储接口按领域提供 Get、List、Create、Update、Delete、Reorder。SQL 限于存储包。跨表生成和导出使用同一只读快照。Web 提交局部变更，携带基础版本，旧版本写入返回冲突与当前版本。CLI 和定时任务使用相同锁、校验和 pending 限制。
+- 用独立的 schema 版本管理有序数据库升级，业务 revision 表示一次提交。写事务只做数据变更与版本检查，下载、外部命令和服务操作放在事务外。多个写入口共用应用锁，提交前重查基础版本，禁止旧任务覆盖新配置。
+- 用户设置和生效状态分开。先构建候选并校验，再提交期望版本，按依赖应用，成功后记录各组件已应用版本和产物摘要。失败恢复上一有效产物、报告未生效并允许重试。保留足够的上一有效输入支持断电恢复。网络变更仍由现有 nettxn 确认和回滚，回滚同时恢复关联配置版本，禁止后台任务重新套用已拒绝版本。
+
+## 3. DAE 规则与性能
+
+### 三个业务字段，另加管理字段
+
+输入 `DOMAIN-SUFFIX,example.test,proxy`，解析为 `kind=domain_suffix`、`value=example.test`、`outbound=proxy`。渲染为 `domain(suffix: example.test) -> proxy`。第二条 `DOMAIN,ads.example.test,reject` 的出口也按原值保留，目标 DAE 版本必须实际支持并通过校验，不能猜测替换。两条有重叠时保留原始优先级，展示遮蔽提示，禁止自动改序。
+
+| id | position | enabled | kind | value | outbound |
+|---|---:|---:|---|---|---|
+| 41 | 10 | 1 | domain | ads.example.test | reject |
+| 42 | 20 | 1 | domain_suffix | example.test | proxy |
+
+示例表按先精确匹配、再匹配后缀的用户顺序排列。id 用于引用，position 用于显式排序。内建出口与自定义组统一校验，组使用稳定引用，改名后不得悬空。fallback 单独保存且最后输出。
+
+- 保持 [当前转换器](../../internal/gateway/dae_rules_json.go) 支持的别名、IPv6、端口、进程名及选项。导入时先识别语法，不能对整行简单按逗号切三段。复合 matcher、未知选项、原生 DAE 和当前跳过的规则要逐条报告。可无损支持的高级表达式用受控原生类型，否则留在外部模式。禁止把无法转换的规则改成 direct。
+- 手工规则和订阅展开行都按字段保存。规则集定义保留来源、默认出口、顺序、启用、当前有效批次。展开行按 `(ruleset_id, generation, position)` 读取，出口由定义继承，只有明确允许覆盖时才存行级覆盖。保留源内顺序和重复行。迁移现有简洁模式时先手工规则、再依定义顺序展开规则集、最后 fallback。遇到交错顺序无法表达时保留外部模式。
+- 新批次下载到候选区，解析、计数、校验并试生成通过才切换有效批次。拉取失败、意外空集、格式变化或校验失败要保留上一有效批次。没有可用批次且影响受保护策略时拒绝应用。定时器不得直接改 DAE 文件。
+- 为手工规则建立 `(enabled, position, id)` 索引，按 `ORDER BY position,id` 流式生成，页面按相同排序键做游标分页。查询计划和实际筛选负载决定其他索引。批量导入用预编译语句和批量事务，不逐行提交。规则编辑、重排与导出检查完整顺序。
+- 当前简洁规则上限 2,000 条、规则集 64 个、单次规则集下载 4 MiB。10 万行测试仅验证存储路径。为大批量导入设计单独的大小、行数、超时和内存限制，验证后才调整产品上限，保留防护。不要把整表发给浏览器。
+
+### 2026-12-28 本机合成基准
+
+Darwin arm64，Go 1.27.4，CGO 关闭，modernc.org/sqlite v1.64.0，临时磁盘库，单连接。全部启用，position 与 id 同序。查询投影只取三个业务字段，逐行 Scan 到三个 Go string。每项预热一次，再跑 11 次取中位数。写入为单轮单事务，含构造数据及提交，不含建表。
+
+| 行数 | 库及索引 | 批量写入 | 首页 100 行 | 有序读全表 | 有序读取并拼接文本 |
+|---:|---:|---:|---:|---:|---:|
+| 10,000 | 704,512 B | 22.73 ms | 0.063 ms | 3.18 ms | 3.11 ms |
+| 100,000 | 7,417,856 B | 155.66 ms | 0.039 ms | 27.89 ms | 32.87 ms |
+
+各列独立计时，微小倒挂属于测量波动。10 万行有序读取范围 26.83–31.05 ms，拼接后 4,755,562 字节。基准只做简单字符串拼接，不含产品解析、JSON 响应、DAE 校验、加载、网络或冷启动。不能据此承诺目标机器上的吞吐或延迟。
+
+复现时新建临时库，用下列 SQL，i 从 1 到 N，kind 固定 domain_suffix，value 为 cdn{i}.example.test，出口按 i 对 3 取余依次选择 proxy、reject、direct。首页追加 LIMIT 100。拼接用 strings.Builder，每行输出上述 suffix 格式及换行。
+
+```sql
+CREATE TABLE rules(id INTEGER PRIMARY KEY, position INTEGER, enabled INTEGER,
+                   kind TEXT, value TEXT, outbound TEXT);
+CREATE INDEX ord ON rules(enabled, position, id);
+SELECT kind, value, outbound FROM rules
+ WHERE enabled = 1 ORDER BY position, id;
+```
+
+P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、冷启动、写入期间读、峰值内存。P4 在目标 Linux 隔离机测产品实际生成、DAE validate、reload、RSS 和流量中断时长。若逐行输出成本过高，仅在证明优先级等价后合并相邻同类同出口规则，不能跨越其他规则。
+
+## 4. 单向生成与组件切换
+
+1. Rust 保留模块解析、拦截、脚本及 CA 管理。新增版本化结构描述接口，输出精确域名、后缀、排除、DNS 拦截及不支持项。沿用 [现有导出逻辑](../../tools/lrk-mitm/src/dae_export.rs) 做语义对照，托管路径不消费 Rust 拼好的 DAE 语句。
+2. Go 结合快照、客户端白名单、精确域名、通配授权和 DNS 作用范围生成完整 DAE 节点、组、过滤、DNS 和路由。排除解密表示继续原始路由，不能插入全局 direct。验证上游出口、回环、强制代理和受限 DNS，不允许放大客户端范围。MITM 派生节点与规则不写回用户表。
+3. 同一快照生成 MITM TOML、模块和脚本。验证模块路径、共享引用、脚本权限和候选配置，再更新正式产物。启用时先确认 MITM 就绪再引流，停用时反序。改端口等涉及两个服务的操作须演练中途失败，恢复旧端口和旧引流。无 DAE 时独立代理仍可启动。
+4. 将 [DAE 服务](../../packaging/linux-router-kit-dae.service)、[MITM 服务](../../packaging/linux-router-kit-mitm.service)、[安装模板](../../internal/gateway/components_install.go)、[启动配置](../../internal/gateway/proxy.go)、[规则更新服务](../../packaging/linux-router-kit-dae-rules.service) 和订阅定时器统一到相同产物路径与生成入口。启动前离线重建，防止环境变量或缺省路径加载旧文件。
+5. [DAE 页面](../../web/src/pages/DaePage.tsx) 和 [MITM 页面](../../web/src/pages/MitmPage.tsx) 读取结构化对象。保留批量文本导入、生成预览和脱敏导出。托管模式取消高级全文直接覆盖，旧写 API 通过同一校验转换或返回明确冲突。展示期望版本、实际路径、最近一次应用结果及证据不足状态。禁止凭注释存在、文件摘要或 active 推断流量已生效。
+
+## 5. 数据迁移操作规约
+
+### 5.1 旧入口清单
+
+所有路径指待迁移机器或合成根目录。导入器支持离线根目录，测试不能回落读取宿主机。先清点，后导入。区分未安装、缺失、权限错误、损坏、真实空值与显式禁用。只对确认全新安装使用默认配置。
+
+| 来源 | 导入与冲突处理 |
+|---|---|
+| `/etc/netplan/90-linux-router-kit.yaml`、`/var/lib/linux-router-kit/journal.json` | 用旧版 [encode/decode](../../internal/gateway/system.go) 及 [nettxn](../../internal/nettxn/store.go) 校验首行 Plan、重渲染结果、文件身份和 journal.Current。离线时将设备身份核验推迟到切换前。pending、外部漂移或身份不符阻止切换，禁止把 journal 当作用户配置覆盖现场 |
+| Plan.Proxy、CustomDAE、`/etc/linux-router-kit/node.url`、`/run/linux-router-kit-dae.env` | 区分内建、托管自定义、外部和未启用。对照 unit、进程加载路径、`/run/linux-router-kit.dae` 与 `/etc/dae/config.dae`。运行文件只用来核对，不能因为存在就作为主输入 |
+| `/etc/dae/config.dae` 及 include、`/etc/linux-router-kit/dae-rules.json` | 识别节点、订阅、组、过滤器、DNS、路由及 fallback。核对 [旧联动块](../../internal/gateway/mitm_dae_sync.go) 的边界和内容，只在候选副本排除已确认的派生项。标记残缺、同名手写节点、未知 include 或复杂语法不得自动剥离 |
+| `/etc/dae/subscription-sources.env`、`/etc/dae/rules-src/remote-rule-sources.conf`、旧脚本与 timer | 只解析已知数据格式，不执行或 source 用户脚本。保留来源、更新时间策略及可核验的本地内容。无原始快照时不能把展开结果冒充可追溯的订阅。未知写入方须隔离或保留外部模式 |
+| `/etc/lrk-mitm/config.toml`、`/etc/lrk-mitm/modules/` 及其 `scripts/` | 严格解析 TOML，不能用读取失败即默认的 [旧加载器](../../internal/gateway/mitm.go) 兜底。逐项核对监听、白名单、通配、排除、模块和脚本字节摘要及引用。保留 `/var/lib/lrk-mitm/ca`、`persistent_store.json` |
+| `/etc/linux-router-kit/component-consumers.json`、`/var/lib/linux-router-kit/component-ownership.json` | 对照 [组件管理](../../internal/gateway/components_demand.go) 逐项迁移消费者与所有权，保留多个消费者，不凭进程存在接管或卸载 |
+| PPPoE、Web、附加组件及 Tailscale | `pppoe.draft.json` 仅作草稿，`pppoe.secret`、Web 凭据与证书保留引用。核对 `/etc/linux-router-kit/addons/` 和受管 Xray 文件归属。Tailscale 意图从 Plan 迁移，不导入外部 daemon 私有状态 |
+
+**规则冲突判定**。优先验证旧 JSON 能否用当时规则集快照重现实际有效配置。比较有序匹配条件、客户端、出口、DNS、组成员与 fallback，不能仅比较行数。完全一致才默认采纳。若原生规则 B 与 JSON A 不同，或仅剩 MITM DNS 块，报告两份差异并保持原系统工作。可显式选择保留外部模式、人工映射或确认采用某一来源，记录选择和源摘要后重新预检。禁止按时间戳猜测、自动拼接或联网刷新掩盖冲突。
+
+### 5.2 从旧安装切换到新版本
+
+下列名称为拟实现的 `router-kit migrate` 子命令。先在合成目录与隔离 VM 完成全流程，包括恢复演练，再发布操作手册。
+
+1. **inspect**。只读列出旧版本、模式、所有权、写入入口、源摘要、条数、未映射项、磁盘余量与 pending 状态。输出脱敏报告，不能创建数据库、自动修复、触发下载或改服务。阻塞项返回非零。检查已有库版本，遇到更新版本拒绝降级打开。
+2. **prepare**。在授权迁移窗口获取全局变更锁，暂停旧定时写入并记住原启用状态，阻止 Web、CLI、自动升级及其他并发修改，不停止正常转发。复查 pending 与输入摘要。备份旧包、unit 与覆盖项、配置树及 include、权限属主、链接、日志快照、密钥和最后有效资源。受限保存，核验摘要和可恢复性。任何失败都释放锁并恢复被暂停的入口。
+3. **import**。在同文件系统的受限候选库执行 schema 初始化与批量导入。先基础配置、组与资源，再导入引用、规则与顺序。记录源版本、迁移 ID、输入摘要与稳定 ID 映射。事务失败不发布。核对每类输入总数等于成功、已识别派生、显式外部和阻塞项之和。执行 integrity_check、foreign_key_check 和业务校验。相同来源重跑不得重复插入，已切换的库不得被旧文件重新导入。
+4. **verify**。从候选库重新加载并导出规范化对象，对照旧对象逐字段比较。临时生成完整组件配置，调用相应版本的 DAE、MITM、Netplan 等验证器，禁止触及真实接口。核对模块摘要、处理顺序、旧版例外、启动依赖及服务用户可读性。报告版本、数量、差异和未验证项。未解决差异阻止切换。分步执行时，离开受锁窗口后必须恢复原写入方，后续重新加锁并核对摘要。
+5. **activate**。写入可跨重启恢复的切换阶段记录，保存上一有效版本与旧服务状态。确保数据库一致性落盘、关闭候选连接并处理伴随文件，禁止只复制活跃库主文件。切换数据库和新读取入口，停用旧脚本直写。通过现有 guard、确认和恢复路径切换网络产物，逐项应用组件。检查实际加载路径和定向流量，确认通过后才标记完成并开放新写入。升级脚本不擅自覆盖旧配置。
+6. **recover**。切换前失败只隔离候选，恢复旧入口。切换中断、超时或重启时，在开放转发和新写入前依据阶段记录恢复上一完整组合，含二进制、unit、旧配置、journal、运行产物及定时器状态。恢复失败保留 guard 和本地救援，禁止默认放行或创建空库。已接受新写入后回退须先保全新库，列出新增变更并确认如何回迁，禁止静默回到旧备份。旧数据保留供核对，不自动删除。
+
+### 5.3 启动依赖
+
+[guard](../../packaging/linux-router-kit-guard.service) 先于 networkd 和 SSH。迁移前搜索全部 `decode(`、`nettxn.Managed`、`Snapshot()` 及直接文件读取点，覆盖 lockdown、PPPoE、DHCPv6、租约、Tailscale、Web、CLI、初始化和升级。不能仅替换 live()。去掉 Netplan 头部之前，须建立与确认版本绑定的产物摘要及设备身份校验，保留外部修改检测。journal 的旧快照需兼容恢复。验证 /var 未就绪、数据库繁忙或损坏、/run 为空、缺少附加组件和断网启动。救援路径不依赖 Web、远程订阅或数据库在线写入。未完成此项时保留旧启动链。
+
+## 6. 必测反例和交付记录
+
+- [ ] P0 先复现 [保存简洁规则替换整个 routing](../../internal/gateway/dae_sources.go) 后 HTTPS 引流消失而 DNS 标记仍在，旧逻辑仍显示已同步。另测高级规则 B 保存后简洁页面仍回读旧 JSON A。修复后检查再次保存、禁用、重启均不丢失或重复规则。
+- [ ] 核对导入导出往返、空值、非法规则、重复名称、排序、多消费者、未安装与外部组件、脚本跨模块引用、并发编辑、过期定时任务和只读查询零副作用。
+- [ ] 迁移样本涵盖全新安装、内建代理、自定义 include、旧脚本、独立 MITM、缺失快照、损坏 JSON/TOML、残缺标记、凭据脱敏、重复迁移和旧版回退。隔离环境逐阶段模拟中断、磁盘满和 reload 失败，验证旧数据、旧进程和禁用状态。
+- [ ] 隔离 Linux 验证真实加载配置与流量。覆盖 LAN 管理和 DHCP、WAN 拒绝管理、PPPoE 离线、IPv6 PD 失败时 IPv4 正常、MITM 白名单内外、排除域名原出口、DNS 限制、强制代理故障、共享 Xray 拒绝卸载、pending 下所有变更入口被阻止。
+- [ ] 按 [CI](../../.github/workflows/ci.yml) 执行受影响检查。Go 跑 `go test -race -count=1 ./...` 与 Linux 无 CGO 构建。Web 跑 typecheck、test、build。Rust 跑 cargo test 与 clippy。Hyper-V 恢复快照前核对目标、授权和恢复方式，禁止生产故障注入。
+- [ ] 每批 PR 回填阶段、提交、验证层级、耗时、差异、恢复结果及独立评审发现。标明单测、隔离 VM 和实机各自证据。未验证项不得勾选。
+
+**当前证据**。仅完成源码检查、本机临时配置函数反例和第 3 节合成基准。仓库中尚无上述数据库实现、迁移命令、永久回归用例或实机验收结果。
