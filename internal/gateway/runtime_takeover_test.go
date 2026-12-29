@@ -158,14 +158,14 @@ func TestP4_EmptyRunOfflineRebuildAndCorruptDBFailClosed(t *testing.T) {
 	_, dbPath, rtDir, _ := setupManagedSQLiteFixture(t)
 	ctx := context.Background()
 
-	// Empty /run rebuild with zero network must recreate config.dae, dae.env, mitm.toml, dnsmasq.conf.
+	// Empty /run rebuild with zero network must recreate config.dae, mitm.toml, dnsmasq.conf (no dae.env needed).
 	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
 		RuntimeDir: rtDir,
 		DBPath:     dbPath,
 	}); err != nil {
 		t.Fatalf("rebuildRuntimeArtifactsWithOptions: %v", err)
 	}
-	for _, rel := range []string{"config.dae", "dae.env", "mitm.toml", "dnsmasq.conf"} {
+	for _, rel := range []string{"config.dae", "mitm.toml", "dnsmasq.conf"} {
 		if _, err := os.Stat(filepath.Join(rtDir, rel)); err != nil {
 			t.Fatalf("expected rebuilt artifact %s: %v", rel, err)
 		}

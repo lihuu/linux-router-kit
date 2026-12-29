@@ -7,4 +7,4 @@ Wants=network-online.target
 Slice=linux-router-kit.slice
 Type=oneshot
 ExecCondition=/usr/bin/systemctl is-active --quiet linux-router-kit-dae.service
-ExecStart=/bin/sh -c 'if [ -f /var/lib/linux-router-kit/router.db ]; then exec /usr/bin/router-kit rulesets refresh; fi; if [ -x /etc/dae/tools/apply-routing-rules.sh ] && [ -f /etc/dae/rules-src/remote-rule-sources.conf ]; then /bin/bash /etc/dae/tools/apply-routing-rules.sh && /usr/bin/router-kit mitm sync-dae; fi'
+ExecStart=/bin/sh -c 'if [ -f /var/lib/linux-router-kit/router.db ]; then if [ -z "${HTTPS_PROXY:-}" ] && systemctl is-active --quiet linux-router-kit-xray.service; then export HTTPS_PROXY=http://127.0.0.1:10809 HTTP_PROXY=http://127.0.0.1:10809; fi; exec /usr/bin/router-kit rulesets refresh; fi; if [ -x /etc/dae/tools/apply-routing-rules.sh ] && [ -f /etc/dae/rules-src/remote-rule-sources.conf ]; then /bin/bash /etc/dae/tools/apply-routing-rules.sh && /usr/bin/router-kit mitm sync-dae; fi'

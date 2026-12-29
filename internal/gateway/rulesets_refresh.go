@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -235,7 +234,7 @@ func refreshDAERulesets(ctx context.Context, dbPath, rtDir string) (rulesetRefre
 		if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{Component: "dae", RuntimeDir: rtDir, DBPath: dbPath}); err != nil {
 			return rep, err
 		}
-		cfgPath := filepath.Join(rtDir, "config.dae")
+		cfgPath := resolveManagedDAEConfigPath(rtDir)
 		if filesExist(cfgPath) && daeSourcesIsActive() {
 			if outTxt, err := daeSourcesReload(); err != nil {
 				return rep, fmt.Errorf("DAE reload after ruleset refresh failed: %s", strings.TrimSpace(outTxt+" "+err.Error()))

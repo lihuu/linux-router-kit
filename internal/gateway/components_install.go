@@ -26,13 +26,12 @@ Description=Router Kit optional DAE
 Requires=linux-router-kit-guard.service
 Wants=linux-router-kit-core.target
 PartOf=linux-router-kit-components.target
-After=linux-router-kit-guard.service linux-router-kit-core.target systemd-networkd.service
+After=linux-router-kit-guard.service linux-router-kit-core.target systemd-networkd.service linux-router-kit-xray.service linux-router-kit-node-dns.service linux-router-kit-home-dns.service
 [Service]
 Slice=linux-router-kit.slice
 EnvironmentFile=-/run/linux-router-kit-dae.env
-EnvironmentFile=-/run/linux-router-kit/dae.env
-ExecStartPre=+/usr/bin/router-kit rebuild --component dae
-ExecStart=/bin/sh -c 'if [ -z "${DAE_LOCATION_ASSET:-}" ]; then for d in /usr/local/share/dae /usr/share/linux-router-kit/dae /usr/share/dae; do [ -f "$d/geoip.dat" ] && export DAE_LOCATION_ASSET="$d" && break; done; fi; CFG="${DAE_CONFIG:-}"; if [ -z "$CFG" ]; then if [ -f /run/linux-router-kit/config.dae ]; then CFG=/run/linux-router-kit/config.dae; else CFG=/etc/dae/config.dae; fi; fi; for b in /usr/lib/linux-router-kit/dae /usr/local/bin/dae /usr/bin/dae; do [ -x "$b" ] && exec "$b" run --disable-pidfile -c "$CFG"; done; echo "optional dae binary not found" >&2; exit 127'
+ExecStartPre=/bin/sh -c '[ -f "${DAE_CONFIG:-/etc/dae/config.dae}" ] || /usr/bin/router-kit rebuild --component dae'
+ExecStart=/bin/sh -c 'if [ -z "${DAE_LOCATION_ASSET:-}" ]; then for d in /usr/local/share/dae /usr/share/linux-router-kit/dae /usr/share/dae; do [ -f "$d/geoip.dat" ] && export DAE_LOCATION_ASSET="$d" && break; done; fi; CFG="${DAE_CONFIG:-/etc/dae/config.dae}"; for b in /usr/lib/linux-router-kit/dae /usr/local/bin/dae /usr/bin/dae; do [ -x "$b" ] && exec "$b" run --disable-pidfile -c "$CFG"; done; echo "optional dae binary not found" >&2; exit 127'
 ExecReload=/bin/sh -c 'for b in /usr/lib/linux-router-kit/dae /usr/local/bin/dae /usr/bin/dae; do [ -x "$b" ] && exec "$b" reload $MAINPID; done; exit 127'
 Restart=on-failure
 RestartSec=5s

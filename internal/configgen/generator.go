@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	DefaultRuntimeDir = "/run/linux-router-kit"
-	MITMNodeName      = "mitm_local"
+	DefaultRuntimeDir    = "/run/linux-router-kit"
+	DefaultDAEConfigPath = "/etc/dae/config.dae"
+	MITMNodeName         = "mitm_local"
 )
 
 // MITMDescriptor matches the versioned JSON output of `lrk-mitm describe`.
@@ -801,10 +802,13 @@ func joinPrefixed(prefix string, items []string) string {
 // GenerateDAE unidirectionally renders a candidate DAE configuration from Snapshot
 // plus an optional MITMDescriptor (defaults to pure-Go description of snap modules).
 func GenerateDAE(snap configdb.Snapshot, desc *MITMDescriptor, builtinNodeURI, runtimeBaseDir string) (DAEArtifacts, error) {
+	targetPath := DefaultDAEConfigPath
+	if runtimeBaseDir != "" && runtimeBaseDir != DefaultRuntimeDir {
+		targetPath = filepath.Join(runtimeBaseDir, "config.dae")
+	}
 	if runtimeBaseDir == "" {
 		runtimeBaseDir = DefaultRuntimeDir
 	}
-	targetPath := filepath.Join(runtimeBaseDir, "config.dae")
 	switch snap.DAE.Mode {
 	case "", "disabled":
 		return DAEArtifacts{Mode: "disabled"}, nil

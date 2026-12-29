@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -683,7 +682,7 @@ func validateRebuildAndReloadManagedDAE(ctx context.Context, st *configdb.Store,
 	if rerr := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{Component: "dae", RuntimeDir: runtimeArtifactsDir, DBPath: configDBPath}); rerr != nil {
 		return false, rerr
 	}
-	cfgPath := filepath.Join(runtimeArtifactsDir, "config.dae")
+	cfgPath := resolveManagedDAEConfigPath(runtimeArtifactsDir)
 	if filesExist(cfgPath) && daeSourcesIsActive() {
 		if outTxt, err := daeSourcesReload(); err != nil {
 			return false, fmt.Errorf("DAE 热重载失败: %s", strings.TrimSpace(outTxt+" "+err.Error()))

@@ -36,7 +36,7 @@ func PlanFromSnapshot(snap configdb.Snapshot) Plan {
 			DirectDomains: append([]string(nil), snap.DNS.DirectDomains...),
 		}
 	case "managed_custom":
-		p.CustomDAE = filepath.Join(runtimeArtifactsDir, "config.dae")
+		p.CustomDAE = resolveManagedDAEConfigPath(runtimeArtifactsDir)
 	case "external":
 		if snap.DAE.CustomPath != "" {
 			p.CustomDAE = snap.DAE.CustomPath
@@ -195,11 +195,9 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 			}
 			prevDesc := prevMITM.Descriptor
 			if prevDAE, derr := configgen.GenerateDAE(prevSnap, &prevDesc, builtinNode, runtimeDir); derr == nil && prevDAE.ConfigText != "" {
-				_ = stageDAERelativeSubscriptionFiles(prevSnap, runtimeDir)
-				cfgPath := filepath.Join(runtimeDir, "config.dae")
+				cfgPath := resolveManagedDAEConfigPath(runtimeDir)
 				_ = writeAtomicWithMode(cfgPath, []byte(prevDAE.ConfigText), 0640)
 				daeSourcesChown(cfgPath)
-				_ = writeAtomicWithMode(filepath.Join(runtimeDir, "dae.env"), []byte("DAE_CONFIG="+cfgPath+"\n"), 0640)
 				if hooks.ReloadDAE != nil {
 					_ = hooks.ReloadDAE()
 				}
@@ -222,8 +220,7 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 		return cause
 	}
 
-	daeCfgPath := filepath.Join(runtimeDir, "config.dae")
-	daeEnvFilePath := filepath.Join(runtimeDir, "dae.env")
+	daeCfgPath := resolveManagedDAEConfigPath(runtimeDir)
 
 	applyDAE := func() error {
 		if daeArt.Mode == "disabled" {
@@ -250,16 +247,11 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 			})
 			return nil
 		}
-		if err := stageDAERelativeSubscriptionFiles(snap, runtimeDir); err != nil {
-			return err
-		}
+		backupExternalDAEOnce(daeCfgPath)
 		if err := writeAtomicWithMode(daeCfgPath, []byte(daeArt.ConfigText), 0640); err != nil {
 			return err
 		}
 		daeSourcesChown(daeCfgPath)
-		if err := writeAtomicWithMode(daeEnvFilePath, []byte("DAE_CONFIG="+daeCfgPath+"\n"), 0640); err != nil {
-			return err
-		}
 		if hooks.ReloadDAE != nil {
 			if err := hooks.ReloadDAE(); err != nil {
 				return fmt.Errorf("dae reload failed: %w", err)

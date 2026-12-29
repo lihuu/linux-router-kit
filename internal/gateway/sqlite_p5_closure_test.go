@@ -516,27 +516,27 @@ routing {
 	}
 }
 
-func TestRebuildRuntimeArtifacts_StagesRelativeFileSubscriptions(t *testing.T) {
+func TestRebuildRuntimeArtifacts_PersistsDAEDirectlyWithoutSymlinksAndBacksUpOnce(t *testing.T) {
 	origChown := daeSourcesChown
 	origHome := sysHomeDNSOK
-	origPersist := daePersistBaseDir
+	origManagedPath := managedDAEConfigPath
 	t.Cleanup(func() {
 		daeSourcesChown = origChown
 		sysHomeDNSOK = origHome
-		daePersistBaseDir = origPersist
+		managedDAEConfigPath = origManagedPath
 	})
 	daeSourcesChown = func(string) {}
 	sysHomeDNSOK = func() bool { return false }
 
-	persistDir := t.TempDir()
-	daePersistBaseDir = persistDir
-	if err := os.MkdirAll(filepath.Join(persistDir, "persist.d"), 0755); err != nil {
+	etcDAE := filepath.Join(t.TempDir(), "etc-dae")
+	if err := os.MkdirAll(filepath.Join(etcDAE, "persist.d"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	srcSub := filepath.Join(persistDir, "persist.d", "jms_sub.sub")
-	if err := os.WriteFile(srcSub, []byte("SYNTHETIC_SUB_PAYLOAD\n"), 0640); err != nil {
+	persistCfg := filepath.Join(etcDAE, "config.dae")
+	if err := os.WriteFile(persistCfg, []byte("# original hand-written dae config\n"), 0640); err != nil {
 		t.Fatal(err)
 	}
+	managedDAEConfigPath = persistCfg
 
 	st, dbPath, _, rev := setupManagedSQLiteFixture(t)
 	ctx := context.Background()
@@ -549,60 +549,60 @@ func TestRebuildRuntimeArtifacts_StagesRelativeFileSubscriptions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate fresh boot with completely empty /run/linux-router-kit tmpfs directory.
-	emptyRT := filepath.Join(t.TempDir(), "run-lrk")
+	// Pre-populate legacy tmpfs files in rtDir to verify rebuild cleans them up when persisting to /etc/dae/config.dae.
+	rtDir := filepath.Join(t.TempDir(), "run-lrk")
+	if err := os.MkdirAll(filepath.Join(rtDir, "persist.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(rtDir, "config.dae"), []byte("stale"), 0640)
+	_ = os.WriteFile(filepath.Join(rtDir, "dae.env"), []byte("DAE_CONFIG=stale\n"), 0640)
+
 	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
 		Component:  "dae",
-		RuntimeDir: emptyRT,
+		RuntimeDir: rtDir,
 		DBPath:     dbPath,
 	}); err != nil {
-		t.Fatalf("rebuild from empty tmpfs failed: %v", err)
+		t.Fatalf("rebuild persistent DAE failed: %v", err)
 	}
 
-	staged := filepath.Join(emptyRT, "persist.d", "jms_sub.sub")
-	b, err := os.ReadFile(staged)
+	// 1. Original hand-written file backed up once to config.dae.pre-sqlite.bak
+	bak, err := os.ReadFile(persistCfg + ".pre-sqlite.bak")
+	if err != nil || string(bak) != "# original hand-written dae config\n" {
+		t.Fatalf("expected pre-sqlite backup preserved, got %q (err=%v)", string(bak), err)
+	}
+	// 2. Persistent /etc/dae/config.dae written directly with relative file:// subscription intact
+	got, err := os.ReadFile(persistCfg)
 	if err != nil {
-		t.Fatalf("expected staged relative subscription at %s: %v", staged, err)
+		t.Fatalf("read persistent config.dae: %v", err)
 	}
-	if string(b) != "SYNTHETIC_SUB_PAYLOAD\n" {
-		t.Fatalf("unexpected staged subscription content: %q", string(b))
+	if !strings.Contains(string(got), "jms_sub: 'file://persist.d/jms_sub.sub'") {
+		t.Fatalf("persistent config.dae missing relative subscription:\n%s", string(got))
+	}
+	// 3. Legacy tmpfs config.dae, dae.env, and persist.d symlink/dir cleaned up
+	for _, legacy := range []string{"config.dae", "dae.env", "persist.d"} {
+		if _, err := os.Lstat(filepath.Join(rtDir, legacy)); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy tmpfs %s removed, stat err=%v", legacy, err)
+		}
 	}
 
-	// Idempotent re-run must also succeed.
+	// 4. Switching to external mode must NEVER delete persistent /etc/dae/config.dae!
+	snap, err := st.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.DAE.Mode = "external"
+	snap.DAE.CustomPath = persistCfg
+	if _, err := st.SaveDAEConfig(ctx, snap.Meta.CurrentRevision, "test", snap.DAE); err != nil {
+		t.Fatal(err)
+	}
 	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
 		Component:  "dae",
-		RuntimeDir: emptyRT,
+		RuntimeDir: rtDir,
 		DBPath:     dbPath,
 	}); err != nil {
-		t.Fatalf("second idempotent rebuild failed: %v", err)
+		t.Fatalf("rebuild in external mode: %v", err)
 	}
-
-	// Existing directory-level symlink (persist.d -> /etc/dae/persist.d) must also succeed cleanly.
-	symlinkRT := filepath.Join(t.TempDir(), "run-lrk-sym")
-	if err := os.MkdirAll(symlinkRT, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(persistDir, "persist.d"), filepath.Join(symlinkRT, "persist.d")); err != nil {
-		t.Fatal(err)
-	}
-	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
-		Component:  "dae",
-		RuntimeDir: symlinkRT,
-		DBPath:     dbPath,
-	}); err != nil {
-		t.Fatalf("rebuild with existing persist.d dir symlink failed: %v", err)
-	}
-
-	// Counterexample: missing source file must return an explicit error instead of letting dae crash silently.
-	if err := os.Remove(srcSub); err != nil {
-		t.Fatal(err)
-	}
-	missingRT := filepath.Join(t.TempDir(), "run-lrk-missing")
-	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
-		Component:  "dae",
-		RuntimeDir: missingRT,
-		DBPath:     dbPath,
-	}); err == nil {
-		t.Fatal("expected error when relative file:// subscription source is missing")
+	if _, err := os.Stat(persistCfg); err != nil {
+		t.Fatalf("external mode must never delete persistent config.dae: %v", err)
 	}
 }

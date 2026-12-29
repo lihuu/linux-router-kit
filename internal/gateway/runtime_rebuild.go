@@ -18,12 +18,38 @@ import (
 	"linux-router-kit/internal/router"
 )
 
-// daePersistBaseDir is the persistent directory under which relative `file://`
-// subscription files (e.g. `file://persist.d/jms_sub.sub`) live. Overridable in tests.
-var daePersistBaseDir = "/etc/dae"
+// managedDAEConfigPath is the persistent on-disk path where SQLite-managed DAE
+// config is written. Overridable in tests.
+var managedDAEConfigPath = configgen.DefaultDAEConfigPath
 
-// rebuildOptions controls offline-safe materialization of /run/linux-router-kit/*
-// from router.db before service startup or after a configuration update.
+func resolveManagedDAEConfigPath(rtDir string) string {
+	if managedDAEConfigPath != configgen.DefaultDAEConfigPath {
+		return managedDAEConfigPath
+	}
+	if rtDir != "" && rtDir != configgen.DefaultRuntimeDir {
+		return filepath.Join(rtDir, "config.dae")
+	}
+	return managedDAEConfigPath
+}
+
+func backupExternalDAEOnce(cfgPath string) {
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return
+	}
+	if strings.Contains(string(raw), "Generated from SQLite by linux-router-kit") {
+		return
+	}
+	bakPath := cfgPath + ".pre-sqlite.bak"
+	if _, err := os.Stat(bakPath); err == nil {
+		return
+	}
+	_ = writeAtomicWithMode(bakPath, raw, 0640)
+	daeSourcesChown(bakPath)
+}
+
+// rebuildOptions controls offline-safe materialization of runtime and persistent
+// service artifacts from router.db.
 type rebuildOptions struct {
 	Component string // "" (all) | "dae" | "mitm" | "dns"
 	RuntimeDir string
@@ -118,9 +144,11 @@ func rebuildRuntimeArtifactsWithOptions(ctx context.Context, opts rebuildOptions
 	}
 
 	if want("dae") {
-		cfgPath := filepath.Join(opts.RuntimeDir, "config.dae")
-		envPath := filepath.Join(opts.RuntimeDir, "dae.env")
-		if snap.DAE.Mode == "managed_custom" || snap.DAE.Mode == "builtin" {
+		cfgPath := resolveManagedDAEConfigPath(opts.RuntimeDir)
+		legacyRunCfg := filepath.Join(opts.RuntimeDir, "config.dae")
+		legacyRunEnv := filepath.Join(opts.RuntimeDir, "dae.env")
+		legacyRunPersist := filepath.Join(opts.RuntimeDir, "persist.d")
+		if snap.Meta.ActiveMode == "sqlite_managed" && (snap.DAE.Mode == "managed_custom" || snap.DAE.Mode == "builtin") {
 			builtinNode := ""
 			if snap.DAE.Mode == "builtin" {
 				builtinNode = textFile(nodeFile)
@@ -130,21 +158,24 @@ func rebuildRuntimeArtifactsWithOptions(ctx context.Context, opts rebuildOptions
 				return err
 			}
 			if daeArt.ConfigText != "" {
-				if err := stageDAERelativeSubscriptionFiles(snap, opts.RuntimeDir); err != nil {
-					return err
-				}
+				backupExternalDAEOnce(cfgPath)
 				if err := writeAtomicWithMode(cfgPath, []byte(daeArt.ConfigText), 0640); err != nil {
 					return err
 				}
 				daeSourcesChown(cfgPath)
-				if err := writeAtomicWithMode(envPath, []byte("DAE_CONFIG="+cfgPath+"\n"), 0640); err != nil {
-					return err
+				// Clean up legacy tmpfs DAE artifacts/symlinks when writing to persistent /etc/dae/config.dae.
+				if filepath.Clean(legacyRunCfg) != filepath.Clean(cfgPath) {
+					_ = os.Remove(legacyRunCfg)
+					_ = os.Remove(legacyRunEnv)
+					_ = os.RemoveAll(legacyRunPersist)
 				}
 			}
 		} else {
-			// Mode switched to external or disabled: remove stale generated DAE runtime files!
-			_ = os.Remove(cfgPath)
-			_ = os.Remove(envPath)
+			// Mode switched to external or disabled: never touch persistent /etc/dae/config.dae,
+			// only clean up any stale tmpfs runtime DAE files under opts.RuntimeDir.
+			_ = os.Remove(legacyRunCfg)
+			_ = os.Remove(legacyRunEnv)
+			_ = os.RemoveAll(legacyRunPersist)
 		}
 	}
 
@@ -155,47 +186,6 @@ func rebuildRuntimeArtifactsWithOptions(ctx context.Context, opts rebuildOptions
 		}
 		if err := writeAtomicWithMode(filepath.Join(opts.RuntimeDir, "dnsmasq.conf"), []byte(core.DNSMasqConf), 0644); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-// stageDAERelativeSubscriptionFiles ensures every enabled relative `file://<rel>`
-// subscription referenced by /run/linux-router-kit/config.dae resolves to the
-// persistent file under daePersistBaseDir (/etc/dae/<rel>). dae rejects absolute
-// file:/// paths at runtime and resolves relative file:// paths against the
-// directory containing config.dae, which lives on tmpfs (/run/linux-router-kit).
-func stageDAERelativeSubscriptionFiles(snap configdb.Snapshot, runtimeDir string) error {
-	for _, s := range snap.DAESubscriptions {
-		if !s.Enabled || !strings.HasPrefix(s.URL, "file://") {
-			continue
-		}
-		if strings.HasPrefix(s.URL, "file:///") {
-			return fmt.Errorf("subscription %q uses absolute file:/// path %q which dae rejects at runtime", s.Name, s.URL)
-		}
-		rel := filepath.Clean(strings.TrimPrefix(s.URL, "file://"))
-		if rel == "." || rel == "" || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("subscription %q has invalid relative file:// path %q", s.Name, s.URL)
-		}
-		src := filepath.Join(daePersistBaseDir, rel)
-		srcInfo, err := os.Stat(src)
-		if err != nil {
-			return fmt.Errorf("relative subscription %q source %s unavailable: %w", s.Name, src, err)
-		}
-		dst := filepath.Join(runtimeDir, rel)
-		if dstInfo, serr := os.Stat(dst); serr == nil && os.SameFile(srcInfo, dstInfo) {
-			continue
-		}
-		if err := mkdirTreeWithMode(runtimeDir, filepath.Dir(dst), 0755); err != nil {
-			return fmt.Errorf("prepare runtime dir for subscription %q: %w", s.Name, err)
-		}
-		if _, lerr := os.Lstat(dst); lerr == nil {
-			if err := os.Remove(dst); err != nil {
-				return fmt.Errorf("replace stale runtime subscription link %s: %w", dst, err)
-			}
-		}
-		if err := os.Symlink(src, dst); err != nil {
-			return fmt.Errorf("link runtime subscription %s -> %s: %w", dst, src, err)
 		}
 	}
 	return nil

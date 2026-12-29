@@ -126,7 +126,7 @@ func buildDAESourcesResponseFromSQLite(message string) (*daeSourcesResponse, boo
 	renderedLines = append(renderedLines, "fallback: "+snap.DAE.FallbackOutbound)
 
 	return &daeSourcesResponse{
-		ConfigPath:      filepath.Join(runtimeArtifactsDir, "config.dae"),
+		ConfigPath:      resolveManagedDAEConfigPath(runtimeArtifactsDir),
 		Editable:        true,
 		DAEInstalled:    installed,
 		DAEActive:       isActive,
@@ -270,7 +270,7 @@ func handleDAESourceOpSQLite(q request) (any, bool, error) {
 }
 
 func reloadActiveDAEIfManaged() error {
-	cfgPath := filepath.Join(runtimeArtifactsDir, "config.dae")
+	cfgPath := resolveManagedDAEConfigPath(runtimeArtifactsDir)
 	if !filesExist(cfgPath) {
 		return nil
 	}
