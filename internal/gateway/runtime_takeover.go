@@ -175,6 +175,11 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 		}
 	}
 
+	if daeArt.ConfigText != "" {
+		if err := backupExternalDAEOnce(resolveManagedDAEConfigPath(runtimeDir)); err != nil {
+			return err
+		}
+	}
 	// Capture rollback helper using previous snapshot if available.
 	rollback := func(cause error) error {
 		if prevRev <= 0 {
@@ -247,7 +252,6 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 			})
 			return nil
 		}
-		backupExternalDAEOnce(daeCfgPath)
 		if err := writeAtomicWithMode(daeCfgPath, []byte(daeArt.ConfigText), 0640); err != nil {
 			return err
 		}

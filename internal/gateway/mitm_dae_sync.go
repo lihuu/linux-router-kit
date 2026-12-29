@@ -90,6 +90,18 @@ func syncDAEMITMWithPaths(p mitmPaths, customPath string, enable bool) (daeSyncS
 	if st, handled, err := syncDAEMITMSQLite(enable); handled {
 		return st, err
 	}
+	return syncLegacyDAEMITM(p, customPath, enable)
+}
+
+// Called only by component actions that already hold the network lock.
+func syncDAEMITMUnderGuard(enable bool) (daeSyncStatus, error) {
+	if st, handled, err := syncDAEMITMSQLiteGuarded(enable, func(fn func() error) error { return fn() }); handled {
+		return st, err
+	}
+	return syncLegacyDAEMITM(defaultMITMPaths(), customDAEFile, enable)
+}
+
+func syncLegacyDAEMITM(p mitmPaths, customPath string, enable bool) (daeSyncStatus, error) {
 	daeBin := resolveDAEExecutable()
 	if daeBin == "" || !unitInstalled(daeService) {
 		return daeSyncStatus{

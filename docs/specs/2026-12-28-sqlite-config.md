@@ -260,3 +260,10 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
     - **关键架构修正（`0.8.0`）**：将 SQLite 托管模式下的 DAE 配置直接持久化生成至原始路径 `/etc/dae/config.dae`（首次覆盖前自动备份 `/etc/dae/config.dae.pre-sqlite.bak`，外部模式绝不写入或删除），彻底取消 `/run/linux-router-kit/config.dae` 临时产物与 `persist.d` 软链；精简 `linux-router-kit-dae.service`（仅缺失时 `rebuild`，补齐 `After=xray/node-dns/home-dns`）；为 `linux-router-kit-dae-rules.service` 补齐本地 Xray 代理支持并实测 18 秒跑通 11 个远程规则集刷新。
     - 实机验证：`dae` 加载 `/etc/dae/config.dae`（1.29s 启动，8 个引用出站健康），局域网实机 `macmini (192.168.2.3)` 验证 FakeIP DNS、直连（百度 `200`）、代理（GitHub `200`）与 Web 控制台（`http://192.168.2.1/` `200`）全部正常。
     - **后续可选改进（不阻塞本次收尾）**：`init_wizard.go` 自动 SQLite 初始化路径补充失败提示并在全新 VM 实跑验证；如未来 `c55s3` 中继变动，可将 `li-router-ts` 旧脚本 `sync_isp_jms_chain.py` 接入 SQLite 节点更新。
+
+### 0.8.0 后续验收修复 · [PR #8](https://github.com/lihuu/linux-router-kit/pull/8) · `f6191d0`
+
+- P3–P5 复验发现规则下载过程中进入 pending 后仍能激活，手动 rebuild 也可写入。现将下载放在锁外，激活时锁内复核 pending 和初始版本，DAE 重建遵守同一限制。
+- 修复规则、Web 与 MITM 联动重载失败仍保留新配置的问题。失败时撤销 SQLite 候选事务、恢复旧文件并尝试再次加载。恢复加载失败时明确报告运行状态未确认。
+- 首次覆盖备份不可用时保留原件。恢复命令在缺少关联清单或文件列表为空时保留在线库并报错。
+- 本机 Go Race 全量通过（gateway 20.36 秒），Vet、Linux amd64 无 CGO 构建通过。Linux arm64 隔离容器的 12 个网关反例通过（0.09 秒），2 MiB tmpfs 实际触发 ENOSPC 后原配置 1,560,000 字节逐字节一致。重载为测试替身。尚未独立复核、验证断电窗口或重跑真实 DAE 流量，未变更生产设备。

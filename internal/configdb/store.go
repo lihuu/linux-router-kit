@@ -21,6 +21,7 @@ type Store struct {
 	readOnly      bool
 	schemaVersion int
 	db            *sql.DB
+	candidate     *sql.Tx
 }
 
 // Open opens or initializes a router configuration SQLite database.

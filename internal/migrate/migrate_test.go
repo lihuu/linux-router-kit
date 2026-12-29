@@ -280,3 +280,25 @@ func TestReviewFixes_RecoverPreVerifiesBackupBeforeTouchingLiveDB(t *testing.T) 
 		t.Fatalf("expected live DB still sqlite_managed, got %+v err=%v", meta, err)
 	}
 }
+
+func TestRecoverRequiresLinkedBackup(t *testing.T) {
+	ctx := context.Background()
+	bf, e := configfixture.Materialize(t.TempDir(), configfixture.ScenarioCustomDAESingle)
+	if e != nil {
+		t.Fatal(e)
+	}
+	opts := InspectOptions{Root: bf.Root, Offline: true}
+	if _, e = Import(ctx, opts); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = Activate(ctx, bf.Root, "", nil); e != nil {
+		t.Fatal(e)
+	}
+	rec, e := Recover(ctx, bf.Root, false, NoopTimerController{})
+	if e == nil || rec.Action == "restored_from_backup" {
+		t.Fatalf("false recovery: %+v", rec)
+	}
+	if _, e = os.Stat(liveDBPath(bf.Root)); e != nil {
+		t.Fatal("lost live DB", e)
+	}
+}
