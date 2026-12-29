@@ -301,9 +301,9 @@ func parseSimpleNativeMatcher(expr, out string) (DAERule, bool) {
 	case strings.HasPrefix(expr, "dip(geoip:") && strings.HasSuffix(expr, ")"):
 		return makeRule(RuleKindGeoIP, strings.TrimSuffix(strings.TrimPrefix(expr, "dip(geoip:"), ")"))
 	case strings.HasPrefix(expr, "dip(") && strings.HasSuffix(expr, ")"):
-		return makeRule(RuleKindIPCIDR, strings.TrimSuffix(strings.TrimPrefix(expr, "dip("), ")"))
+		return makeRule(RuleKindIPCIDR, strings.Trim(strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(expr, "dip("), ")")), `"'`))
 	case strings.HasPrefix(expr, "sip(") && strings.HasSuffix(expr, ")"):
-		return makeRule(RuleKindSrcIPCIDR, strings.TrimSuffix(strings.TrimPrefix(expr, "sip("), ")"))
+		return makeRule(RuleKindSrcIPCIDR, strings.Trim(strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(expr, "sip("), ")")), `"'`))
 	case strings.HasPrefix(expr, "dport(") && strings.HasSuffix(expr, ")"):
 		return makeRule(RuleKindDstPort, strings.TrimSuffix(strings.TrimPrefix(expr, "dport("), ")"))
 	case strings.HasPrefix(expr, "sport(") && strings.HasSuffix(expr, ")"):
@@ -338,9 +338,9 @@ func RenderDAEMatcher(kind, value, rawExpr string) string {
 	case RuleKindGeoIP:
 		return "dip(geoip: " + value + ")"
 	case RuleKindIPCIDR:
-		return "dip(" + value + ")"
+		return "dip(" + quoteDAEIPv6Token(value) + ")"
 	case RuleKindSrcIPCIDR:
-		return "sip(" + value + ")"
+		return "sip(" + quoteDAEIPv6Token(value) + ")"
 	case RuleKindDstPort:
 		return "dport(" + value + ")"
 	case RuleKindSrcPort:
@@ -357,6 +357,14 @@ func RenderDAEMatcher(kind, value, rawExpr string) string {
 	default:
 		return value
 	}
+}
+
+func quoteDAEIPv6Token(v string) string {
+	s := strings.TrimSpace(v)
+	if strings.Contains(s, ":") && !strings.HasPrefix(s, "'") && !strings.HasPrefix(s, `"`) {
+		return "'" + s + "'"
+	}
+	return s
 }
 
 // DetectRuleShadows checks ordered enabled rules for overlapping earlier rules

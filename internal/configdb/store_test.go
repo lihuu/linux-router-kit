@@ -443,7 +443,7 @@ func TestParseDAERuleSyntaxPreservesOptionsAndNeverDefaultsUnsupportedToDirect(t
 			wantKind:   RuleKindIPCIDR,
 			wantVal:    "2001:db8::/32",
 			wantOut:    "direct",
-			wantRender: "dip(2001:db8::/32) -> direct",
+			wantRender: "dip('2001:db8::/32') -> direct",
 		},
 		{
 			line:       "PROCESS-NAME,curl,proxy",
@@ -558,5 +558,21 @@ func TestStreamActiveDAERulesUsesIndexAndRedactedExportMarksNonRestorable(t *tes
 	}
 	if _, err := ApplySecretPatch("old-secret", SecretFieldPatch{Mode: SecretReplace, Value: ""}); err == nil {
 		t.Fatal("expected replace with empty value to fail")
+	}
+}
+
+func TestRenderDAEMatcher_QuotesIPv6CIDRs(t *testing.T) {
+	if got := RenderDAEMatcher(RuleKindIPCIDR, "2403:300::/32", ""); got != "dip('2403:300::/32')" {
+		t.Fatalf("IPv6 dip want quoted, got %q", got)
+	}
+	if got := RenderDAEMatcher(RuleKindSrcIPCIDR, "fe80::/10", ""); got != "sip('fe80::/10')" {
+		t.Fatalf("IPv6 sip want quoted, got %q", got)
+	}
+	if got := RenderDAEMatcher(RuleKindIPCIDR, "1.2.3.0/24", ""); got != "dip(1.2.3.0/24)" {
+		t.Fatalf("IPv4 dip want unquoted, got %q", got)
+	}
+	pr := ParseDAERuleLine("dip('2403:300::/32') -> proxy")
+	if pr.Status != ParseStatusOK || pr.Rule.Kind != RuleKindIPCIDR || pr.Rule.Value != "2403:300::/32" {
+		t.Fatalf("round-trip quoted IPv6 failed: %+v", pr)
 	}
 }
