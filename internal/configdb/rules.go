@@ -332,7 +332,7 @@ func RenderDAEMatcher(kind, value, rawExpr string) string {
 	case RuleKindDomainKeyword:
 		return "domain(keyword: " + value + ")"
 	case RuleKindDomainWildcard:
-		return "domain(regexp: '" + wildcardToDAERegexp(value) + "')"
+		return "domain(regex: '" + wildcardToDAERegexp(value) + "')"
 	case RuleKindGeosite:
 		return "domain(geosite: " + value + ")"
 	case RuleKindGeoIP:
