@@ -27,7 +27,7 @@ const (
 	maxDAERuleEntries     = 2000
 	maxDAERuleSetEntries  = 64
 	maxDAERuleSetBytes    = 4 << 20
-	daeRuleSetFetchTimout = 10 * time.Second
+	daeRuleSetFetchTimout = 45 * time.Second
 )
 
 var (

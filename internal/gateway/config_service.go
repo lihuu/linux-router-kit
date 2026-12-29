@@ -361,7 +361,9 @@ func handleConfigDAEMutate(q request) (any, error) {
 
 	if m.Op == "refresh_rulesets" {
 		_ = st.Close()
-		rep, rerr := refreshDAERulesets(ctx, configDBPath, runtimeArtifactsDir)
+		rctx, rcancel := context.WithTimeout(context.Background(), 180*time.Second)
+		defer rcancel()
+		rep, rerr := refreshDAERulesets(rctx, configDBPath, runtimeArtifactsDir)
 		if rerr != nil {
 			return nil, rerr
 		}

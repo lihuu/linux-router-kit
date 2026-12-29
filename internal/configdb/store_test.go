@@ -575,4 +575,7 @@ func TestRenderDAEMatcher_QuotesIPv6CIDRs(t *testing.T) {
 	if pr.Status != ParseStatusOK || pr.Rule.Kind != RuleKindIPCIDR || pr.Rule.Value != "2403:300::/32" {
 		t.Fatalf("round-trip quoted IPv6 failed: %+v", pr)
 	}
+	if got := RenderDAEMatcher(RuleKindDomainWildcard, "a*.mzstatic.com", ""); got != "domain(regexp: '^a.*\\.mzstatic\\.com$')" {
+		t.Fatalf("wildcard render want regexp, got %q", got)
+	}
 }

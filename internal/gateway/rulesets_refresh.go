@@ -46,7 +46,7 @@ func rulesetsCommand(args []string, out io.Writer) error {
 	if err := fs.Parse(args[2:]); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	rep, err := refreshDAERulesets(ctx, *dbPath, *rtDir)
 	enc := json.NewEncoder(out)

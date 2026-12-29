@@ -332,7 +332,7 @@ func RenderDAEMatcher(kind, value, rawExpr string) string {
 	case RuleKindDomainKeyword:
 		return "domain(keyword: " + value + ")"
 	case RuleKindDomainWildcard:
-		return "domain(wildcard: " + value + ")"
+		return "domain(regexp: '" + wildcardToDAERegexp(value) + "')"
 	case RuleKindGeosite:
 		return "domain(geosite: " + value + ")"
 	case RuleKindGeoIP:
@@ -365,6 +365,13 @@ func quoteDAEIPv6Token(v string) string {
 		return "'" + s + "'"
 	}
 	return s
+}
+
+func wildcardToDAERegexp(pattern string) string {
+	quoted := regexp.QuoteMeta(strings.TrimSpace(pattern))
+	quoted = strings.ReplaceAll(quoted, `\*`, `.*`)
+	quoted = strings.ReplaceAll(quoted, `\?`, `.`)
+	return "^" + quoted + "$"
 }
 
 // DetectRuleShadows checks ordered enabled rules for overlapping earlier rules
