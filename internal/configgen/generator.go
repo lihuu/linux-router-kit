@@ -976,6 +976,16 @@ routing {
 			if strings.ContainsAny(s.URL, "'\r\n\\\x00") {
 				return DAEArtifacts{}, fmt.Errorf("subscription %q URL contains illegal quote or control characters", s.Name)
 			}
+			if strings.HasPrefix(s.URL, "file:///") {
+				return DAEArtifacts{}, fmt.Errorf("subscription %q URL uses an absolute file:/// path which dae rejects at runtime; use a relative file://<path> under /etc/dae (e.g. file://persist.d/sub.txt)", s.Name)
+			}
+			if strings.HasPrefix(s.URL, "file://") {
+				rel := strings.TrimPrefix(s.URL, "file://")
+				clean := filepath.Clean(rel)
+				if clean == "." || clean == "" || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+					return DAEArtifacts{}, fmt.Errorf("subscription %q has invalid relative file:// path %q", s.Name, s.URL)
+				}
+			}
 			fmt.Fprintf(&b, "  %s: '%s'\n", s.Name, s.URL)
 		}
 		b.WriteString("}\n\n")

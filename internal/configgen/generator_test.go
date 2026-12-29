@@ -266,3 +266,28 @@ func TestReviewFixes_SingleQuoteRejectedEmptyAllowedValidAndExtraFilterMITMExclu
 		t.Fatalf("expected explicit group named reject to succeed, got %v", err)
 	}
 }
+
+func TestGenerateDAE_FileSubscriptionPathValidation(t *testing.T) {
+	// Real dae rejects absolute file:/// subscription URLs at runtime even though `dae validate` passes.
+	snap := sampleManagedSnapshot()
+	snap.DAESubscriptions[0].URL = "file:///etc/dae/persist.d/jms_sub.sub"
+	if _, err := GenerateDAE(snap, nil, "", "/run/linux-router-kit"); err == nil || !strings.Contains(err.Error(), "file:///") {
+		t.Fatalf("expected absolute file:/// subscription URL to be rejected, got %v", err)
+	}
+
+	// Path traversal in relative file:// must also be rejected.
+	snap.DAESubscriptions[0].URL = "file://../etc/shadow"
+	if _, err := GenerateDAE(snap, nil, "", "/run/linux-router-kit"); err == nil {
+		t.Fatalf("expected traversal file:// subscription URL to be rejected")
+	}
+
+	// Clean relative file:// path must be preserved verbatim.
+	snap.DAESubscriptions[0].URL = "file://persist.d/jms_sub.sub"
+	art, err := GenerateDAE(snap, nil, "", "/run/linux-router-kit")
+	if err != nil {
+		t.Fatalf("expected relative file:// subscription URL to succeed, got %v", err)
+	}
+	if !strings.Contains(art.ConfigText, "main_sub: 'file://persist.d/jms_sub.sub'") {
+		t.Fatalf("expected relative file:// subscription preserved verbatim:\n%s", art.ConfigText)
+	}
+}

@@ -144,13 +144,16 @@ func ImportExternalDAE(ctx context.Context, opts ImportDAEOptions, hooks Validat
 					continue
 				}
 				seenSub[name] = true
-				// Resolve relative file:// subscription cache paths (e.g. file://persist.d/jms_sub.sub)
-				// against baseDir so generated /run/linux-router-kit/config.dae still finds them.
-				if strings.HasPrefix(val, "file://") && !strings.HasPrefix(val, "file:///") {
-					relSub := strings.TrimPrefix(val, "file://")
-					absSub := filepath.Join(baseDir, filepath.Clean(relSub))
-					val = "file://" + absSub
-					warnings = append(warnings, fmt.Sprintf("resolved relative subscription %q path to %s", name, val))
+				// dae rejects absolute file:/// subscription URLs at runtime and resolves
+				// relative file:// paths against the directory containing config.dae.
+				// Preserve relative paths as-is (runtime rebuild stages them from /etc/dae),
+				// and normalize any absolute file:/// path inside baseDir back to relative.
+				if strings.HasPrefix(val, "file:///") {
+					absSub := filepath.Clean(strings.TrimPrefix(val, "file://"))
+					if relSub, rerr := filepath.Rel(baseDir, absSub); rerr == nil && relSub != "." && relSub != ".." && !strings.HasPrefix(relSub, ".."+string(filepath.Separator)) {
+						val = "file://" + filepath.ToSlash(relSub)
+						warnings = append(warnings, fmt.Sprintf("normalized absolute subscription %q path to relative %s", name, val))
+					}
 				}
 				subs = append(subs, configdb.DAESubscription{
 					ID:        int64(len(subs) + 1),

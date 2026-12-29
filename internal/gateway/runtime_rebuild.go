@@ -18,6 +18,10 @@ import (
 	"linux-router-kit/internal/router"
 )
 
+// daePersistBaseDir is the persistent directory under which relative `file://`
+// subscription files (e.g. `file://persist.d/jms_sub.sub`) live. Overridable in tests.
+var daePersistBaseDir = "/etc/dae"
+
 // rebuildOptions controls offline-safe materialization of /run/linux-router-kit/*
 // from router.db before service startup or after a configuration update.
 type rebuildOptions struct {
@@ -126,6 +130,9 @@ func rebuildRuntimeArtifactsWithOptions(ctx context.Context, opts rebuildOptions
 				return err
 			}
 			if daeArt.ConfigText != "" {
+				if err := stageDAERelativeSubscriptionFiles(snap, opts.RuntimeDir); err != nil {
+					return err
+				}
 				if err := writeAtomicWithMode(cfgPath, []byte(daeArt.ConfigText), 0640); err != nil {
 					return err
 				}
@@ -148,6 +155,47 @@ func rebuildRuntimeArtifactsWithOptions(ctx context.Context, opts rebuildOptions
 		}
 		if err := writeAtomicWithMode(filepath.Join(opts.RuntimeDir, "dnsmasq.conf"), []byte(core.DNSMasqConf), 0644); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// stageDAERelativeSubscriptionFiles ensures every enabled relative `file://<rel>`
+// subscription referenced by /run/linux-router-kit/config.dae resolves to the
+// persistent file under daePersistBaseDir (/etc/dae/<rel>). dae rejects absolute
+// file:/// paths at runtime and resolves relative file:// paths against the
+// directory containing config.dae, which lives on tmpfs (/run/linux-router-kit).
+func stageDAERelativeSubscriptionFiles(snap configdb.Snapshot, runtimeDir string) error {
+	for _, s := range snap.DAESubscriptions {
+		if !s.Enabled || !strings.HasPrefix(s.URL, "file://") {
+			continue
+		}
+		if strings.HasPrefix(s.URL, "file:///") {
+			return fmt.Errorf("subscription %q uses absolute file:/// path %q which dae rejects at runtime", s.Name, s.URL)
+		}
+		rel := filepath.Clean(strings.TrimPrefix(s.URL, "file://"))
+		if rel == "." || rel == "" || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("subscription %q has invalid relative file:// path %q", s.Name, s.URL)
+		}
+		src := filepath.Join(daePersistBaseDir, rel)
+		srcInfo, err := os.Stat(src)
+		if err != nil {
+			return fmt.Errorf("relative subscription %q source %s unavailable: %w", s.Name, src, err)
+		}
+		dst := filepath.Join(runtimeDir, rel)
+		if dstInfo, serr := os.Stat(dst); serr == nil && os.SameFile(srcInfo, dstInfo) {
+			continue
+		}
+		if err := mkdirTreeWithMode(runtimeDir, filepath.Dir(dst), 0755); err != nil {
+			return fmt.Errorf("prepare runtime dir for subscription %q: %w", s.Name, err)
+		}
+		if _, lerr := os.Lstat(dst); lerr == nil {
+			if err := os.Remove(dst); err != nil {
+				return fmt.Errorf("replace stale runtime subscription link %s: %w", dst, err)
+			}
+		}
+		if err := os.Symlink(src, dst); err != nil {
+			return fmt.Errorf("link runtime subscription %s -> %s: %w", dst, src, err)
 		}
 	}
 	return nil

@@ -189,8 +189,11 @@ https://rules.example.test/adblock.list, tag=adblock, policy=reject, stage=rejec
 	if dryRep.Applied || !dryRep.DAEValidateOK || dryRep.Subscriptions != 2 || dryRep.Nodes != 1 || dryRep.Groups != 2 || dryRep.Rulesets != 2 || dryRep.ManualRules != 3 || !dryRep.FakeIPEnabled || dryRep.FallbackOutbound != "proxy" {
 		t.Fatalf("unexpected dry-run report: %+v", dryRep)
 	}
-	if !strings.Contains(validatedCfg, "bootstrap_resolver: '127.0.0.1:5355'") || !strings.Contains(validatedCfg, "inet4_range: 198.18.0.0/15") || !strings.Contains(validatedCfg, "android.clients.google.com") || !strings.Contains(validatedCfg, "primary: name(isp_chain)") || !strings.Contains(validatedCfg, "recovery_probe_initial: 15s") || !strings.Contains(validatedCfg, "file://"+filepath.Join(daeDir, "persist.d/jms_sub.sub")) {
+	if !strings.Contains(validatedCfg, "bootstrap_resolver: '127.0.0.1:5355'") || !strings.Contains(validatedCfg, "inet4_range: 198.18.0.0/15") || !strings.Contains(validatedCfg, "android.clients.google.com") || !strings.Contains(validatedCfg, "primary: name(isp_chain)") || !strings.Contains(validatedCfg, "recovery_probe_initial: 15s") || !strings.Contains(validatedCfg, "jms_sub: 'file://persist.d/jms_sub.sub'") {
 		t.Fatalf("generated DAE config missing expected imported fields:\n%s", validatedCfg)
+	}
+	if strings.Contains(validatedCfg, "file:///") {
+		t.Fatalf("import-dae must NEVER emit absolute file:/// subscription URLs:\n%s", validatedCfg)
 	}
 	// Verify DB is still external_dae after dry-run
 	stCheck, _ := configdb.Open(liveDB, configdb.OpenOptions{ReadOnly: true})

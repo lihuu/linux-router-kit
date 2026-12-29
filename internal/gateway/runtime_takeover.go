@@ -195,6 +195,7 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 			}
 			prevDesc := prevMITM.Descriptor
 			if prevDAE, derr := configgen.GenerateDAE(prevSnap, &prevDesc, builtinNode, runtimeDir); derr == nil && prevDAE.ConfigText != "" {
+				_ = stageDAERelativeSubscriptionFiles(prevSnap, runtimeDir)
 				cfgPath := filepath.Join(runtimeDir, "config.dae")
 				_ = writeAtomicWithMode(cfgPath, []byte(prevDAE.ConfigText), 0640)
 				daeSourcesChown(cfgPath)
@@ -248,6 +249,9 @@ func ApplyManagedSnapshot(ctx context.Context, st *configdb.Store, runtimeDir st
 				ArtifactPath:    daeArt.TargetPath,
 			})
 			return nil
+		}
+		if err := stageDAERelativeSubscriptionFiles(snap, runtimeDir); err != nil {
+			return err
 		}
 		if err := writeAtomicWithMode(daeCfgPath, []byte(daeArt.ConfigText), 0640); err != nil {
 			return err

@@ -515,3 +515,94 @@ routing {
 		t.Fatalf("expected RulesProfile derived for read-only simple view: %+v", resp.RulesProfile)
 	}
 }
+
+func TestRebuildRuntimeArtifacts_StagesRelativeFileSubscriptions(t *testing.T) {
+	origChown := daeSourcesChown
+	origHome := sysHomeDNSOK
+	origPersist := daePersistBaseDir
+	t.Cleanup(func() {
+		daeSourcesChown = origChown
+		sysHomeDNSOK = origHome
+		daePersistBaseDir = origPersist
+	})
+	daeSourcesChown = func(string) {}
+	sysHomeDNSOK = func() bool { return false }
+
+	persistDir := t.TempDir()
+	daePersistBaseDir = persistDir
+	if err := os.MkdirAll(filepath.Join(persistDir, "persist.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	srcSub := filepath.Join(persistDir, "persist.d", "jms_sub.sub")
+	if err := os.WriteFile(srcSub, []byte("SYNTHETIC_SUB_PAYLOAD\n"), 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	st, dbPath, _, rev := setupManagedSQLiteFixture(t)
+	ctx := context.Background()
+	if _, _, err := st.UpsertDAESubscription(ctx, rev, "test", configdb.DAESubscription{
+		Name:     "jms_sub",
+		URL:      "file://persist.d/jms_sub.sub",
+		Enabled:  true,
+		Position: 20,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate fresh boot with completely empty /run/linux-router-kit tmpfs directory.
+	emptyRT := filepath.Join(t.TempDir(), "run-lrk")
+	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
+		Component:  "dae",
+		RuntimeDir: emptyRT,
+		DBPath:     dbPath,
+	}); err != nil {
+		t.Fatalf("rebuild from empty tmpfs failed: %v", err)
+	}
+
+	staged := filepath.Join(emptyRT, "persist.d", "jms_sub.sub")
+	b, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatalf("expected staged relative subscription at %s: %v", staged, err)
+	}
+	if string(b) != "SYNTHETIC_SUB_PAYLOAD\n" {
+		t.Fatalf("unexpected staged subscription content: %q", string(b))
+	}
+
+	// Idempotent re-run must also succeed.
+	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
+		Component:  "dae",
+		RuntimeDir: emptyRT,
+		DBPath:     dbPath,
+	}); err != nil {
+		t.Fatalf("second idempotent rebuild failed: %v", err)
+	}
+
+	// Existing directory-level symlink (persist.d -> /etc/dae/persist.d) must also succeed cleanly.
+	symlinkRT := filepath.Join(t.TempDir(), "run-lrk-sym")
+	if err := os.MkdirAll(symlinkRT, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(persistDir, "persist.d"), filepath.Join(symlinkRT, "persist.d")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
+		Component:  "dae",
+		RuntimeDir: symlinkRT,
+		DBPath:     dbPath,
+	}); err != nil {
+		t.Fatalf("rebuild with existing persist.d dir symlink failed: %v", err)
+	}
+
+	// Counterexample: missing source file must return an explicit error instead of letting dae crash silently.
+	if err := os.Remove(srcSub); err != nil {
+		t.Fatal(err)
+	}
+	missingRT := filepath.Join(t.TempDir(), "run-lrk-missing")
+	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
+		Component:  "dae",
+		RuntimeDir: missingRT,
+		DBPath:     dbPath,
+	}); err == nil {
+		t.Fatal("expected error when relative file:// subscription source is missing")
+	}
+}
