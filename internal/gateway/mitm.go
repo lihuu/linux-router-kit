@@ -1269,6 +1269,10 @@ func restartMITMAndSyncIfActive() error {
 }
 
 func handleMITMOp(q request) (any, error) {
+	return handleMITMOpWithSync(q, syncDAEMITM)
+}
+
+func handleMITMOpWithSync(q request, syncDAE func(bool) (daeSyncStatus, error)) (any, error) {
 	p := defaultMITMPaths()
 	bin := resolveMITMExecutable()
 	switch q.MITMAction {
@@ -1313,13 +1317,13 @@ func handleMITMOp(q request) (any, error) {
 		if err := do("systemctl", "restart", mitmService); err != nil {
 			return nil, err
 		}
-		if _, err := syncDAEMITM(true); err != nil {
+		if _, err := syncDAE(true); err != nil {
 			_ = do("systemctl", "disable", "--now", mitmService)
 			return nil, err
 		}
 		return mitmStatusPayload()
 	case "disable":
-		if _, err := syncDAEMITM(false); err != nil {
+		if _, err := syncDAE(false); err != nil {
 			return nil, err
 		}
 		if unitInstalled(mitmService) {
@@ -1338,12 +1342,12 @@ func handleMITMOp(q request) (any, error) {
 		if err := do("systemctl", "restart", mitmService); err != nil {
 			return nil, err
 		}
-		if _, err := syncDAEMITM(true); err != nil {
+		if _, err := syncDAE(true); err != nil {
 			return nil, err
 		}
 		return mitmStatusPayload()
 	case "sync_dae":
-		if _, err := syncDAEMITM(unitInstalled(mitmService) && active(mitmService)); err != nil {
+		if _, err := syncDAE(unitInstalled(mitmService) && active(mitmService)); err != nil {
 			return nil, err
 		}
 		return mitmStatusPayload()
@@ -1377,7 +1381,7 @@ func handleMITMOp(q request) (any, error) {
 		if bin == "" {
 			return nil, errors.New("optional component 'lrk-mitm' is not installed")
 		}
-		if _, err := syncDAEMITM(false); err != nil {
+		if _, err := syncDAE(false); err != nil {
 			return nil, err
 		}
 		if unitInstalled(mitmService) && active(mitmService) {

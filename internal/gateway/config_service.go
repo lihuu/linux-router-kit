@@ -52,16 +52,16 @@ type configDAEMutateReq struct {
 }
 
 type configMITMMutateReq struct {
-	Op               string               `json:"op"` // save_config | upsert_module | delete_module | upsert_script | delete_script
-	BaseRevision     int64                `json:"base_revision"`
-	Config           *configdb.MITMConfig `json:"config,omitempty"`
-	ModuleFilename   string               `json:"module_filename,omitempty"`
-	ModuleContent    string               `json:"module_content,omitempty"`
-	ModuleEnabled    *bool                `json:"module_enabled,omitempty"`
-	ModuleID         int64                `json:"module_id,omitempty"`
-	ScriptFilename   string               `json:"script_filename,omitempty"`
-	ScriptContent    string               `json:"script_content,omitempty"`
-	ScriptIDs        []int64              `json:"script_ids,omitempty"`
+	Op             string               `json:"op"` // save_config | upsert_module | delete_module | upsert_script | delete_script
+	BaseRevision   int64                `json:"base_revision"`
+	Config         *configdb.MITMConfig `json:"config,omitempty"`
+	ModuleFilename string               `json:"module_filename,omitempty"`
+	ModuleContent  string               `json:"module_content,omitempty"`
+	ModuleEnabled  *bool                `json:"module_enabled,omitempty"`
+	ModuleID       int64                `json:"module_id,omitempty"`
+	ScriptFilename string               `json:"script_filename,omitempty"`
+	ScriptContent  string               `json:"script_content,omitempty"`
+	ScriptIDs      []int64              `json:"script_ids,omitempty"`
 }
 
 func openConfigDBReadOnly() (*configdb.Store, error) {
@@ -369,18 +369,28 @@ func handleConfigDAEMutate(q request) (any, error) {
 		return rep, nil
 	}
 
-	applyAfter := func(newRev int64, payload map[string]any) (any, error) {
-		if snap.Meta.ActiveMode != "sqlite_managed" {
-			return payload, nil
-		}
-		reloaded, aerr := validateRebuildAndReloadManagedDAE(ctx, st, snap, newRev)
-		if aerr != nil {
-			return nil, aerr
-		}
-		payload["reloaded"] = reloaded
-		return payload, nil
+	if snap.Meta.ActiveMode != "sqlite_managed" {
+		return mutateDAE(ctx, st, snap, m)
 	}
+	var payload map[string]any
+	err = withDAEGuard(func() error {
+		reloaded, err := applyDAEEdit(ctx, st, snap, runtimeArtifactsDir, false, func(tx *configdb.Store) error {
+			var editErr error
+			payload, editErr = mutateDAE(ctx, tx, snap, m)
+			return editErr
+		})
+		if err == nil {
+			payload["reloaded"] = reloaded
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
 
+func mutateDAE(ctx context.Context, st *configdb.Store, snap configdb.Snapshot, m *configDAEMutateReq) (map[string]any, error) {
 	switch m.Op {
 	case "save_global_dns":
 		nextDAE := snap.DAE
@@ -410,7 +420,7 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{"revision": newRev})
+		return map[string]any{"revision": newRev}, nil
 
 	case "import_rules_text":
 		var parsed []configdb.DAERule
@@ -437,11 +447,11 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{
+		return map[string]any{
 			"revision":       newRev,
 			"imported_count": len(parsed),
 			"skipped":        skipped,
-		})
+		}, nil
 
 	case "upsert_rule":
 		if m.Rule == nil {
@@ -452,7 +462,7 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{"id": id, "revision": newRev})
+		return map[string]any{"id": id, "revision": newRev}, nil
 
 	case "delete_rule":
 		if m.RuleID <= 0 {
@@ -462,7 +472,7 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{"revision": newRev, "deleted_id": m.RuleID})
+		return map[string]any{"revision": newRev, "deleted_id": m.RuleID}, nil
 
 	case "set_fallback":
 		snap.DAE.FallbackOutbound = strings.TrimSpace(m.Fallback)
@@ -470,7 +480,7 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{"revision": newRev, "fallback": snap.DAE.FallbackOutbound})
+		return map[string]any{"revision": newRev, "fallback": snap.DAE.FallbackOutbound}, nil
 
 	case "upsert_source":
 		kind, name, err := validateDAESourceKindAndName(m.SourceKind, m.SourceName)
@@ -515,7 +525,7 @@ func handleConfigDAEMutate(q request) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			return applyAfter(newRev, map[string]any{"id": id, "revision": newRev, "masked_url": configdb.MaskURL(nextURL)})
+			return map[string]any{"id": id, "revision": newRev, "masked_url": configdb.MaskURL(nextURL)}, nil
 		}
 		cur := ""
 		pos := (len(snap.DAENodes) + 1) * 10
@@ -546,7 +556,7 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{"id": id, "revision": newRev, "masked_uri": configdb.MaskURL(nextURI)})
+		return map[string]any{"id": id, "revision": newRev, "masked_uri": configdb.MaskURL(nextURI)}, nil
 
 	case "delete_source":
 		kind, name, err := validateDAESourceKindAndName(m.SourceKind, m.SourceName)
@@ -562,7 +572,7 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{"revision": newRev, "deleted": name})
+		return map[string]any{"revision": newRev, "deleted": name}, nil
 
 	case "upsert_group":
 		if m.Group == nil {
@@ -577,7 +587,7 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{"id": id, "revision": newRev})
+		return map[string]any{"id": id, "revision": newRev}, nil
 
 	case "delete_group":
 		name := strings.TrimSpace(m.GroupName)
@@ -588,7 +598,7 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{"revision": newRev, "deleted": name})
+		return map[string]any{"revision": newRev, "deleted": name}, nil
 
 	case "upsert_ruleset":
 		if m.Ruleset == nil {
@@ -629,7 +639,7 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{"id": id, "revision": newRev, "masked_source_url": configdb.MaskURL(rs.SourceURL)})
+		return map[string]any{"id": id, "revision": newRev, "masked_source_url": configdb.MaskURL(rs.SourceURL)}, nil
 
 	case "delete_ruleset":
 		name := strings.TrimSpace(m.RulesetName)
@@ -640,56 +650,11 @@ func handleConfigDAEMutate(q request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyAfter(newRev, map[string]any{"revision": newRev, "deleted": name})
+		return map[string]any{"revision": newRev, "deleted": name}, nil
 
 	default:
 		return nil, fmt.Errorf("unsupported config_dae_mutate op %q", m.Op)
 	}
-}
-
-func validateRebuildAndReloadManagedDAE(ctx context.Context, st *configdb.Store, prevSnap configdb.Snapshot, newRev int64) (bool, error) {
-	curSnap, err := st.ReadSnapshot(ctx)
-	if err != nil {
-		return false, err
-	}
-	daeArt, gerr := configgen.GenerateDAE(curSnap, nil, "", runtimeArtifactsDir)
-	if gerr != nil {
-		_, _ = st.ApplyFullSnapshot(ctx, newRev, "rollback", "rollback invalid dae config", prevSnap)
-		return false, fmt.Errorf("DAE 配置生成失败（已回滚）: %w", gerr)
-	}
-	if bin := daeSourcesResolveBin(); bin != "" && daeArt.ConfigText != "" {
-		tmpFile, terr := os.CreateTemp("", ".lrk-dae-val-*.dae")
-		if terr != nil {
-			_, _ = st.ApplyFullSnapshot(ctx, newRev, "rollback", "rollback on temp file error", prevSnap)
-			return false, terr
-		}
-		tmpPath := tmpFile.Name()
-		_, werr := tmpFile.Write([]byte(daeArt.ConfigText))
-		_ = tmpFile.Chmod(0640)
-		_ = tmpFile.Close()
-		if werr != nil {
-			_ = os.Remove(tmpPath)
-			_, _ = st.ApplyFullSnapshot(ctx, newRev, "rollback", "rollback on write error", prevSnap)
-			return false, werr
-		}
-		outTxt, verr := daeSourcesValidate(bin, tmpPath)
-		_ = os.Remove(tmpPath)
-		if verr != nil {
-			_, _ = st.ApplyFullSnapshot(ctx, newRev, "rollback", "rollback failed dae validate", prevSnap)
-			return false, fmt.Errorf("DAE 校验失败（已回滚）: %s", strings.TrimSpace(outTxt+" "+verr.Error()))
-		}
-	}
-	if rerr := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{Component: "dae", RuntimeDir: runtimeArtifactsDir, DBPath: configDBPath}); rerr != nil {
-		return false, rerr
-	}
-	cfgPath := resolveManagedDAEConfigPath(runtimeArtifactsDir)
-	if filesExist(cfgPath) && daeSourcesIsActive() {
-		if outTxt, err := daeSourcesReload(); err != nil {
-			return false, fmt.Errorf("DAE 热重载失败: %s", strings.TrimSpace(outTxt+" "+err.Error()))
-		}
-		return true, nil
-	}
-	return false, nil
 }
 
 func handleConfigMITMMutate(q request) (any, error) {

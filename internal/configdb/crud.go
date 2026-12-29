@@ -40,6 +40,33 @@ func (s *Store) SetActiveMode(ctx context.Context, mode string) error {
 	return err
 }
 
+// WithCandidate groups revisioned edits, ruleset staging and ReadSnapshot in
+// one transaction. Only use these operations on the scoped store. Do not retain
+// it or close the shared pool. A failed apply must abort the entire batch.
+func (s *Store) WithCandidate(ctx context.Context, apply func(*Store) error) error {
+	if s.readOnly || s.candidate != nil {
+		return errors.New("configdb: cannot start candidate transaction")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	scoped := *s
+	scoped.candidate = tx
+	if err := apply(&scoped); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) writeTransaction(ctx context.Context) (*sql.Tx, error) {
+	if s.candidate != nil {
+		return s.candidate, nil
+	}
+	return s.db.BeginTx(ctx, nil)
+}
+
 func (s *Store) withWriteTx(ctx context.Context, baseRevision int64, actor, summary string, fn func(tx *sql.Tx) error) (int64, error) {
 	if s.readOnly {
 		return 0, errors.New("configdb: read-only store")
@@ -47,7 +74,7 @@ func (s *Store) withWriteTx(ctx context.Context, baseRevision int64, actor, summ
 	if actor == "" {
 		actor = "system"
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.writeTransaction(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -76,8 +103,10 @@ func (s *Store) withWriteTx(ctx context.Context, baseRevision int64, actor, summ
 		_ = tx.Rollback()
 		return currentRev, err
 	}
-	if err := tx.Commit(); err != nil {
-		return currentRev, err
+	if s.candidate == nil {
+		if err := tx.Commit(); err != nil {
+			return currentRev, err
+		}
 	}
 	return nextRev, nil
 }
@@ -928,7 +957,7 @@ func (s *Store) StageRulesetGeneration(ctx context.Context, rulesetID int64, sou
 	if s.readOnly {
 		return 0, errors.New("configdb: read-only store")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.writeTransaction(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -964,8 +993,10 @@ func (s *Store) StageRulesetGeneration(ctx context.Context, rulesetID int64, sou
 			return 0, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
+	if s.candidate == nil {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
 	}
 	return nextGen, nil
 }
@@ -1442,12 +1473,17 @@ func (s *Store) ApplyFullSnapshot(ctx context.Context, baseRevision int64, actor
 
 // ReadSnapshot loads a cross-table consistent read-only Snapshot in a single transaction.
 func (s *Store) ReadSnapshot(ctx context.Context) (Snapshot, error) {
+	if s.candidate != nil {
+		return s.readSnapshot(ctx, s.candidate)
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return Snapshot{}, err
 	}
 	defer tx.Rollback()
-
+	return s.readSnapshot(ctx, tx)
+}
+func (s *Store) readSnapshot(ctx context.Context, tx *sql.Tx) (Snapshot, error) {
 	snap := Snapshot{
 		SchemaVersion:      CurrentSchemaVersion,
 		DAERulesetEntries:  map[int64][]DAERulesetEntry{},

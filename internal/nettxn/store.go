@@ -230,6 +230,22 @@ func (s Store) withLock(flags int, fn func(*journal) error) error {
 	return fn(&j)
 }
 
+// WithoutPending holds the same lock as Begin until the write completes.
+// Fail fast if a systemd pre-start hook runs under an existing transaction.
+func (s Store) WithoutPending(write func() error) error {
+	return s.locked(func(j *journal) error {
+		if j.Pending != nil {
+			return errors.New("pending network transaction")
+		}
+		if j.Current != nil {
+			if err := s.expect(j.Current); err != nil {
+				return err
+			}
+		}
+		return write()
+	})
+}
+
 // WithLocked runs fn while holding the exclusive store lock and exposes the
 // already-locked journal operations on LockedStore. Callers must not retain the
 // LockedStore after fn returns. This lets composite operations keep the

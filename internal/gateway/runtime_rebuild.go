@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,28 +33,53 @@ func resolveManagedDAEConfigPath(rtDir string) string {
 	return managedDAEConfigPath
 }
 
-func backupExternalDAEOnce(cfgPath string) {
+func backupExternalDAEOnce(cfgPath string) error {
 	raw, err := os.ReadFile(cfgPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
-		return
+		return err
 	}
-	if strings.Contains(string(raw), "Generated from SQLite by linux-router-kit") {
-		return
+	if bytes.HasPrefix(raw, []byte("# Generated from SQLite by linux-router-kit (unidirectional artifact)\n")) {
+		return nil
 	}
-	bakPath := cfgPath + ".pre-sqlite.bak"
-	if _, err := os.Stat(bakPath); err == nil {
-		return
+	bak := cfgPath + ".pre-sqlite.bak"
+	info, err := os.Lstat(bak)
+	if os.IsNotExist(err) {
+		if err := writeAtomicWithMode(bak, raw, 0640); err != nil {
+			return fmt.Errorf("backup original DAE: %w", err)
+		}
+		daeSourcesChown(bak)
+	} else if err != nil {
+		return err
+	} else if !info.Mode().IsRegular() {
+		return fmt.Errorf("not a regular DAE backup: %s", bak)
 	}
-	_ = writeAtomicWithMode(bakPath, raw, 0640)
-	daeSourcesChown(bakPath)
+	saved, err := os.ReadFile(bak)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(raw, saved) {
+		return fmt.Errorf("DAE backup does not match original: %s", bak)
+	}
+	return nil
+}
+
+func withDAEGuard(fn func() error) error {
+	if err := os.MkdirAll(store.State, 0700); err != nil {
+		return err
+	}
+	return store.WithoutPending(fn)
 }
 
 // rebuildOptions controls offline-safe materialization of runtime and persistent
 // service artifacts from router.db.
 type rebuildOptions struct {
-	Component string // "" (all) | "dae" | "mitm" | "dns"
+	Component  string // "" (all) | "dae" | "mitm" | "dns"
 	RuntimeDir string
 	DBPath     string
+	publishDAE func([]byte) error
 }
 
 func rebuildCommand(args []string, out io.Writer) error {
@@ -67,11 +93,27 @@ func rebuildCommand(args []string, out io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
-		Component:  strings.TrimSpace(*component),
-		RuntimeDir: *rtDir,
-		DBPath:     *dbPath,
-	}); err != nil {
+	run := func() error {
+		return rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{
+			Component:  strings.TrimSpace(*component),
+			RuntimeDir: *rtDir,
+			DBPath:     *dbPath,
+		})
+	}
+	// A MITM-only systemd pre-start can run while its parent holds the
+	// component guard. It never writes DAE, and must not relock the parent.
+	if strings.TrimSpace(*component) == "mitm" {
+		pending, err := store.PendingInfo()
+		if err != nil {
+			return err
+		}
+		if pending.Active {
+			return errors.New("pending network transaction")
+		}
+		if err := run(); err != nil {
+			return err
+		}
+	} else if err := withDAEGuard(run); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "ok")
@@ -105,6 +147,10 @@ func rebuildRuntimeArtifactsWithOptions(ctx context.Context, opts rebuildOptions
 	if err != nil {
 		return err
 	}
+	return materializeSnapshot(snap, opts)
+}
+
+func materializeSnapshot(snap configdb.Snapshot, opts rebuildOptions) error {
 	if snap.Meta.ActiveMode != "sqlite_managed" && snap.Meta.ActiveMode != "external_dae" {
 		// Candidate/legacy DB has not taken over yet.
 		return nil
@@ -158,11 +204,19 @@ func rebuildRuntimeArtifactsWithOptions(ctx context.Context, opts rebuildOptions
 				return err
 			}
 			if daeArt.ConfigText != "" {
-				backupExternalDAEOnce(cfgPath)
-				if err := writeAtomicWithMode(cfgPath, []byte(daeArt.ConfigText), 0640); err != nil {
-					return err
+				if opts.publishDAE != nil {
+					if err := opts.publishDAE([]byte(daeArt.ConfigText)); err != nil {
+						return err
+					}
+				} else {
+					if err := backupExternalDAEOnce(cfgPath); err != nil {
+						return err
+					}
+					if err := writeAtomicWithMode(cfgPath, []byte(daeArt.ConfigText), 0640); err != nil {
+						return err
+					}
+					daeSourcesChown(cfgPath)
 				}
-				daeSourcesChown(cfgPath)
 				// Clean up legacy tmpfs DAE artifacts/symlinks when writing to persistent /etc/dae/config.dae.
 				if filepath.Clean(legacyRunCfg) != filepath.Clean(cfgPath) {
 					_ = os.Remove(legacyRunCfg)

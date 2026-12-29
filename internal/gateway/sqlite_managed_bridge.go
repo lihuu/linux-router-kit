@@ -170,6 +170,12 @@ func handleDAESourceOpSQLite(q request) (any, bool, error) {
 	if err != nil {
 		return nil, true, err
 	}
+	apply := func(edit func(*configdb.Store) error) error {
+		return withDAEGuard(func() error {
+			_, err := applyDAEEdit(ctx, st, curSnap, runtimeArtifactsDir, false, edit)
+			return err
+		})
+	}
 	rev := curSnap.Meta.CurrentRevision
 
 	switch op {
@@ -205,13 +211,10 @@ func handleDAESourceOpSQLite(q request) (any, bool, error) {
 			return nil, true, err
 		}
 
-		if _, err := st.ReplaceDAERulesAndFallback(ctx, rev, "web", parsed, true, fb); err != nil {
-			return nil, true, err
-		}
-		if err := rebuildRuntimeArtifacts(ctx); err != nil {
-			return nil, true, err
-		}
-		if err := reloadActiveDAEIfManaged(); err != nil {
+		if err := apply(func(tx *configdb.Store) error {
+			_, err := tx.ReplaceDAERulesAndFallback(ctx, rev, "web", parsed, true, fb)
+			return err
+		}); err != nil {
 			return nil, true, err
 		}
 		resp, _, err := buildDAESourcesResponseFromSQLite(fmt.Sprintf("已通过 SQLite 单向生成更新 %d 条规则（MITM 派生规则保持独立不丢失）", len(parsed)))
@@ -230,13 +233,10 @@ func handleDAESourceOpSQLite(q request) (any, bool, error) {
 		if kind == "node" {
 			pos = (len(curSnap.DAENodes) + 1) * 10
 		}
-		if _, _, err := st.UpsertDAESourceAndBindGroup(ctx, rev, "web", kind, name, rawURL, true, pos, "proxy"); err != nil {
-			return nil, true, err
-		}
-		if err := rebuildRuntimeArtifacts(ctx); err != nil {
-			return nil, true, err
-		}
-		if err := reloadActiveDAEIfManaged(); err != nil {
+		if err := apply(func(tx *configdb.Store) error {
+			_, _, err := tx.UpsertDAESourceAndBindGroup(ctx, rev, "web", kind, name, rawURL, true, pos, "proxy")
+			return err
+		}); err != nil {
 			return nil, true, err
 		}
 		resp, _, err := buildDAESourcesResponseFromSQLite("已写入 SQLite 并单向重建 DAE 运行配置")
@@ -247,18 +247,14 @@ func handleDAESourceOpSQLite(q request) (any, bool, error) {
 		if err != nil {
 			return nil, true, err
 		}
-		if kind == "subscription" {
-			_, err = st.DeleteDAESubscription(ctx, rev, "web", name)
-		} else {
-			_, err = st.DeleteDAENode(ctx, rev, "web", name)
-		}
-		if err != nil {
-			return nil, true, err
-		}
-		if err := rebuildRuntimeArtifacts(ctx); err != nil {
-			return nil, true, err
-		}
-		if err := reloadActiveDAEIfManaged(); err != nil {
+		if err := apply(func(tx *configdb.Store) error {
+			if kind == "subscription" {
+				_, err := tx.DeleteDAESubscription(ctx, rev, "web", name)
+				return err
+			}
+			_, err := tx.DeleteDAENode(ctx, rev, "web", name)
+			return err
+		}); err != nil {
 			return nil, true, err
 		}
 		resp, _, err := buildDAESourcesResponseFromSQLite("已从 SQLite 删除来源并单向重建 DAE 运行配置")
@@ -269,69 +265,65 @@ func handleDAESourceOpSQLite(q request) (any, bool, error) {
 	}
 }
 
-func reloadActiveDAEIfManaged() error {
-	cfgPath := resolveManagedDAEConfigPath(runtimeArtifactsDir)
-	if !filesExist(cfgPath) {
-		return nil
-	}
-	if bin := daeSourcesResolveBin(); bin != "" {
-		if out, err := daeSourcesValidate(bin, cfgPath); err != nil {
-			return fmt.Errorf("DAE 配置校验失败: %s", strings.TrimSpace(out+" "+err.Error()))
-		}
-	}
-	if daeSourcesIsActive() {
-		if out, err := daeSourcesReload(); err != nil {
-			return fmt.Errorf("DAE 热重载失败: %s", strings.TrimSpace(out+" "+err.Error()))
-		}
-	}
-	return nil
+func syncDAEMITMSQLite(enable bool) (daeSyncStatus, bool, error) {
+	return syncDAEMITMSQLiteGuarded(enable, withDAEGuard)
 }
 
-func syncDAEMITMSQLite(enable bool) (daeSyncStatus, bool, error) {
-	mode, _, ok := configDBModeReadOnly()
+func syncDAEMITMSQLiteGuarded(enable bool, guard func(func() error) error) (daeSyncStatus, bool, error) {
+	mode, initial, ok := configDBModeReadOnly()
 	if !ok || (mode != "sqlite_managed" && mode != "external_dae") {
 		return daeSyncStatus{}, false, nil
 	}
-	if mode == "external_dae" {
+	if mode == "external_dae" || initial.DAE.Mode == "external" {
 		return daeSyncStatus{
 			Mode:    "external",
 			Synced:  false,
 			Message: "DAE 处于外部模式，不会向外部配置文件注入 MITM 规则",
 		}, true, nil
 	}
-	if err := rejectIfPendingTxn(); err != nil {
-		return daeSyncStatus{Mode: "sqlite_managed"}, true, err
-	}
+	var status daeSyncStatus
+	err := guard(func() error {
+		var e error
+		status, e = syncDAEMITMSQLiteLocked(enable)
+		return e
+	})
+	return status, true, err
+}
+
+// Component enable/disable already runs under withComponentGuardTxn.
+func syncDAEMITMSQLiteLocked(enable bool) (daeSyncStatus, error) {
 	st, err := openConfigDBReadWrite()
 	if err != nil {
-		return daeSyncStatus{Mode: "sqlite_managed"}, true, err
+		return daeSyncStatus{Mode: "sqlite_managed"}, err
 	}
 	defer st.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	snap, err := st.ReadSnapshot(ctx)
 	if err != nil {
-		return daeSyncStatus{Mode: "sqlite_managed"}, true, err
+		return daeSyncStatus{Mode: "sqlite_managed"}, err
 	}
-	snap.MITM.ServiceEnabled = enable
-	snap.MITM.DAEHTTPSRedirect = enable
-	snap.MITM.DAEDNSIntercept = enable
-	if _, err := st.SaveMITMConfig(ctx, snap.Meta.CurrentRevision, "mitm-sync", snap.MITM); err != nil {
-		return daeSyncStatus{Mode: "sqlite_managed"}, true, err
+	if snap.Meta.ActiveMode != "sqlite_managed" || snap.DAE.Mode == "external" {
+		return daeSyncStatus{}, errors.New("DAE no longer managed")
 	}
-	if err := rebuildRuntimeArtifacts(ctx); err != nil {
-		return daeSyncStatus{Mode: "sqlite_managed"}, true, err
-	}
-	if err := reloadActiveDAEIfManaged(); err != nil {
-		return daeSyncStatus{Mode: "sqlite_managed"}, true, err
+	next := snap.MITM
+	next.ServiceEnabled = enable
+	next.DAEHTTPSRedirect = enable
+	next.DAEDNSIntercept = enable
+	_, err = applyDAEEdit(ctx, st, snap, runtimeArtifactsDir, true, func(tx *configdb.Store) error {
+		_, err := tx.SaveMITMConfig(ctx, snap.Meta.CurrentRevision, "mitm-sync", next)
+		return err
+	})
+	if err != nil {
+		return daeSyncStatus{Mode: "sqlite_managed"}, err
 	}
 	snapAfter, err := st.ReadSnapshot(ctx)
 	if err != nil {
-		return daeSyncStatus{Mode: "sqlite_managed"}, true, err
+		return daeSyncStatus{Mode: "sqlite_managed"}, err
 	}
 	daeArt, err := configgen.GenerateDAE(snapAfter, nil, "", runtimeArtifactsDir)
 	if err != nil {
-		return daeSyncStatus{Mode: "sqlite_managed"}, true, err
+		return daeSyncStatus{Mode: "sqlite_managed"}, err
 	}
 	synced := enable && (daeArt.MITMRoutingCnt > 0 || daeArt.MITMDNSCnt > 0)
 	return daeSyncStatus{
@@ -339,7 +331,7 @@ func syncDAEMITMSQLite(enable bool) (daeSyncStatus, bool, error) {
 		Synced:       synced,
 		AppliedRules: daeArt.MITMRoutingCnt + daeArt.MITMDNSCnt,
 		Message:      fmt.Sprintf("SQLite 单向生成完成（%d 条 MITM 分流 + %d 条 DNS 拦截，无文本注入）", daeArt.MITMRoutingCnt, daeArt.MITMDNSCnt),
-	}, true, nil
+	}, nil
 }
 
 func inspectDAESyncStatusSQLite() (daeSyncStatus, bool) {

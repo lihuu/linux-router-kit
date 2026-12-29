@@ -874,7 +874,8 @@ func GenerateDAE(snap configdb.Snapshot, desc *MITMDescriptor, builtinNodeURI, r
 				directTargets = strings.Join(snap.DAE.ProxyDirect, ",")
 			}
 		}
-		cfg := fmt.Sprintf(`global {
+		cfg := fmt.Sprintf(`# Generated from SQLite by linux-router-kit (unidirectional artifact)
+global {
   lan_interface: %s
   auto_config_kernel_parameter: false
   disable_waiting_network: true

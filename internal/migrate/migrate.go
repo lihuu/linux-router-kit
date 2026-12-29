@@ -85,11 +85,11 @@ type VerifyResult struct {
 
 // ActivateResult summarizes atomic cutover from candidate DB to live router.db.
 type ActivateResult struct {
-	DBPath          string `json:"db_path"`
-	ActiveMode      string `json:"active_mode"`
-	TargetRevision  int64  `json:"target_revision"`
-	Stage           string `json:"stage"`
-	PreviousBackup  string `json:"previous_backup,omitempty"`
+	DBPath         string `json:"db_path"`
+	ActiveMode     string `json:"active_mode"`
+	TargetRevision int64  `json:"target_revision"`
+	Stage          string `json:"stage"`
+	PreviousBackup string `json:"previous_backup,omitempty"`
 }
 
 // RecoverResult summarizes rollback/recovery actions.
@@ -726,6 +726,10 @@ func Recover(ctx context.Context, root string, confirmDiscardNew bool, timers Ti
 			}
 		}
 
+		if len(toRestore) == 0 {
+			_ = st.Close()
+			return fmt.Errorf("cannot recover without a linked, non-empty backup manifest; live database retained")
+		}
 		// Backup verified — now atomically restore legacy files, then deactivate/archive DB.
 		for _, rf := range toRestore {
 			if err := os.MkdirAll(filepath.Dir(rf.dst), 0755); err != nil {

@@ -247,7 +247,7 @@ func enableComponentLocked(canon string, out io.Writer, ls *nettxn.LockedStore, 
 		fmt.Fprintln(out, "dae enabled and started.")
 		return nil
 	case "lrk-mitm":
-		if _, err := handleMITMOp(request{MITMAction: "enable"}); err != nil {
+		if _, err := handleMITMOpWithSync(request{MITMAction: "enable"}, syncDAEMITMUnderGuard); err != nil {
 			return err
 		}
 		if _, _, err := setComponentConsumerLocked(mitmService, "components", true); err != nil {
@@ -307,7 +307,7 @@ func disableComponentLocked(canon string, out io.Writer, ls *nettxn.LockedStore,
 		fmt.Fprintln(out, "dae disabled.")
 		return nil
 	case "lrk-mitm":
-		if _, err := handleMITMOp(request{MITMAction: "disable"}); err != nil {
+		if _, err := handleMITMOpWithSync(request{MITMAction: "disable"}, syncDAEMITMUnderGuard); err != nil {
 			return err
 		}
 		if _, _, err := setComponentConsumerLocked(mitmService, "components", false); err != nil {

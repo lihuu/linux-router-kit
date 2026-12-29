@@ -10,11 +10,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"time"
 
 	"linux-router-kit/internal/configdb"
-	"linux-router-kit/internal/configgen"
 )
 
 type rulesetRefreshItemResult struct {
@@ -90,7 +88,14 @@ func refreshDAERulesets(ctx context.Context, dbPath, rtDir string) (rulesetRefre
 		return rep, nil
 	}
 
-	anyUpdated := false
+	type download struct {
+		index      int
+		id         int64
+		digest     string
+		entries    []configdb.DAERulesetEntry
+		generation int64
+	}
+	var downloads []download
 	var firstErr error
 	for _, rs := range snap.DAERulesets {
 		if !rs.Enabled {
@@ -126,121 +131,50 @@ func refreshDAERulesets(ctx context.Context, dbPath, rtDir string) (rulesetRefre
 		sum := sha256.Sum256([]byte(body))
 		digest := hex.EncodeToString(sum[:])
 
-		// Stage candidate generation.
-		candGen, serr := st.StageRulesetGeneration(ctx, rs.ID, digest, entries, skipped)
-		if serr != nil {
-			item.Status = "preserved_on_error"
-			item.Error = serr.Error()
-			rep.Items = append(rep.Items, item)
-			if firstErr == nil {
-				firstErr = serr
-			}
-			continue
-		}
-
-		// Candidate trial-generation + dae validate BEFORE activating generation!
-		curSnap, rerr := st.ReadSnapshot(ctx)
-		if rerr != nil {
-			item.Status = "preserved_on_error"
-			item.Error = rerr.Error()
-			rep.Items = append(rep.Items, item)
-			if firstErr == nil {
-				firstErr = rerr
-			}
-			continue
-		}
-		trialSnap := curSnap
-		trialEntries := map[int64][]configdb.DAERulesetEntry{}
-		for k, v := range curSnap.DAERulesetEntries {
-			trialEntries[k] = v
-		}
-		trialEntries[rs.ID] = entries
-		trialSnap.DAERulesetEntries = trialEntries
-		for i := range trialSnap.DAERulesets {
-			if trialSnap.DAERulesets[i].ID == rs.ID {
-				trialSnap.DAERulesets[i].ActiveGeneration = candGen
-			}
-		}
-
-		daeArt, gerr := configgen.GenerateDAE(trialSnap, nil, "", rtDir)
-		if gerr != nil {
-			item.Status = "preserved_on_error"
-			item.Error = "candidate generation failed: " + gerr.Error()
-			rep.Items = append(rep.Items, item)
-			if firstErr == nil {
-				firstErr = gerr
-			}
-			continue
-		}
-		if bin := daeSourcesResolveBin(); bin != "" && daeArt.ConfigText != "" {
-			tmpFile, terr := os.CreateTemp("", ".lrk-rs-val-*.dae")
-			if terr != nil {
-				item.Status = "preserved_on_error"
-				item.Error = terr.Error()
-				rep.Items = append(rep.Items, item)
-				if firstErr == nil {
-					firstErr = terr
-				}
-				continue
-			}
-			tmpPath := tmpFile.Name()
-			_, werr := tmpFile.Write([]byte(daeArt.ConfigText))
-			_ = tmpFile.Chmod(0640)
-			_ = tmpFile.Close()
-			if werr != nil {
-				_ = os.Remove(tmpPath)
-				item.Status = "preserved_on_error"
-				item.Error = werr.Error()
-				rep.Items = append(rep.Items, item)
-				if firstErr == nil {
-					firstErr = werr
-				}
-				continue
-			}
-			outTxt, verr := daeSourcesValidate(bin, tmpPath)
-			_ = os.Remove(tmpPath)
-			if verr != nil {
-				item.Status = "preserved_on_error"
-				item.Error = "candidate dae validate failed: " + strings.TrimSpace(outTxt+" "+verr.Error())
-				rep.Items = append(rep.Items, item)
-				if firstErr == nil {
-					firstErr = errors.New(item.Error)
-				}
-				continue
-			}
-		}
-
-		// Re-check current revision right before activating (prevents stale timer overwriting new config!).
-		newRev, aerr := st.ActivateRulesetGeneration(ctx, curSnap.Meta.CurrentRevision, "ruleset-refresh", rs.ID, candGen)
-		if aerr != nil {
-			item.Status = "preserved_on_error"
-			item.Error = aerr.Error()
-			rep.Items = append(rep.Items, item)
-			if firstErr == nil {
-				firstErr = aerr
-			}
-			continue
-		}
-		rep.Revision = newRev
-		item.Status = "updated"
-		item.ActiveGeneration = candGen
 		item.EntryCount = len(entries)
 		item.SkippedCount = skipped
+		downloads = append(downloads, download{index: len(rep.Items), id: rs.ID, digest: digest, entries: entries})
 		rep.Items = append(rep.Items, item)
-		anyUpdated = true
+	}
+	if len(downloads) == 0 {
+		return rep, firstErr
 	}
 
-	if anyUpdated {
-		if err := rebuildRuntimeArtifactsWithOptions(ctx, rebuildOptions{Component: "dae", RuntimeDir: rtDir, DBPath: dbPath}); err != nil {
-			return rep, err
-		}
-		cfgPath := resolveManagedDAEConfigPath(rtDir)
-		if filesExist(cfgPath) && daeSourcesIsActive() {
-			if outTxt, err := daeSourcesReload(); err != nil {
-				return rep, fmt.Errorf("DAE reload after ruleset refresh failed: %s", strings.TrimSpace(outTxt+" "+err.Error()))
+	// No lock during network I/O. Publish one validated snapshot and a single
+	// reload under the same guard as Begin, using the pre-download revision.
+	rev := snap.Meta.CurrentRevision
+	err = withDAEGuard(func() error {
+		reloaded, err := applyDAEEdit(ctx, st, snap, rtDir, false, func(tx *configdb.Store) error {
+			for i := range downloads {
+				d := &downloads[i]
+				gen, e := tx.StageRulesetGeneration(ctx, d.id, d.digest, d.entries, rep.Items[d.index].SkippedCount)
+				if e != nil {
+					return e
+				}
+				next, e := tx.ActivateRulesetGeneration(ctx, rev, "ruleset-refresh", d.id, gen)
+				if e != nil {
+					return e
+				}
+				rev = next
+				d.generation = gen
 			}
-			rep.Reloaded = true
+			return nil
+		})
+		if err == nil {
+			rep.Reloaded = reloaded
+			rep.Revision = rev
 		}
+		return err
+	})
+	for _, d := range downloads {
+		item := &rep.Items[d.index]
+		if err != nil {
+			item.Status = "preserved_on_error"
+			item.Error = err.Error()
+			continue
+		}
+		item.Status = "updated"
+		item.ActiveGeneration = d.generation
 	}
-	return rep, firstErr
+	return rep, errors.Join(firstErr, err)
 }
