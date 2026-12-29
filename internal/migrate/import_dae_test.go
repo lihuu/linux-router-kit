@@ -83,6 +83,7 @@ dns {
 	if err := os.WriteFile(filepath.Join(daeDir, "nodes.d/sub.dae"), []byte(`
 subscription {
     main_sub: 'https://sub.example.test/api?token=SYNTHETIC_SUB_SECRET'
+    jms_sub: 'file://persist.d/jms_sub.sub'
 }
 node {
     isp_chain: 'socks5://127.0.0.1:10808'
@@ -98,8 +99,11 @@ group {
         policy: min_moving_avg
     }
     proxy_isp {
-        filter: name(isp_chain)
-        policy: fixed(0)
+        primary: name(isp_chain)
+        fallback: name(isp_chain)
+        policy: failover
+        recovery_probe_initial: 15s
+        check_interval: 30s
     }
 }
 `), 0640); err != nil {
@@ -182,10 +186,10 @@ https://rules.example.test/adblock.list, tag=adblock, policy=reject, stage=rejec
 	if err != nil {
 		t.Fatalf("dry-run failed: %v", err)
 	}
-	if dryRep.Applied || !dryRep.DAEValidateOK || dryRep.Subscriptions != 1 || dryRep.Nodes != 1 || dryRep.Groups != 2 || dryRep.Rulesets != 2 || dryRep.ManualRules != 3 || !dryRep.FakeIPEnabled || dryRep.FallbackOutbound != "proxy" {
+	if dryRep.Applied || !dryRep.DAEValidateOK || dryRep.Subscriptions != 2 || dryRep.Nodes != 1 || dryRep.Groups != 2 || dryRep.Rulesets != 2 || dryRep.ManualRules != 3 || !dryRep.FakeIPEnabled || dryRep.FallbackOutbound != "proxy" {
 		t.Fatalf("unexpected dry-run report: %+v", dryRep)
 	}
-	if !strings.Contains(validatedCfg, "bootstrap_resolver: '127.0.0.1:5355'") || !strings.Contains(validatedCfg, "inet4_range: 198.18.0.0/15") || !strings.Contains(validatedCfg, "android.clients.google.com") {
+	if !strings.Contains(validatedCfg, "bootstrap_resolver: '127.0.0.1:5355'") || !strings.Contains(validatedCfg, "inet4_range: 198.18.0.0/15") || !strings.Contains(validatedCfg, "android.clients.google.com") || !strings.Contains(validatedCfg, "primary: name(isp_chain)") || !strings.Contains(validatedCfg, "recovery_probe_initial: 15s") || !strings.Contains(validatedCfg, "file://"+filepath.Join(daeDir, "persist.d/jms_sub.sub")) {
 		t.Fatalf("generated DAE config missing expected imported fields:\n%s", validatedCfg)
 	}
 	// Verify DB is still external_dae after dry-run

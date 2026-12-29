@@ -382,4 +382,11 @@ ALTER TABLE dns_config ADD COLUMN fixed_domain_ttl_json TEXT NOT NULL DEFAULT '{
 ALTER TABLE dae_rulesets ADD COLUMN proto TEXT NOT NULL DEFAULT '' CHECK (proto IN ('', 'tcp', 'udp'));
 `,
 	},
+	{
+		version:     3,
+		description: "add dae_groups.extra_options_json for failover/primary/fallback/recovery group directives",
+		sql: `
+ALTER TABLE dae_groups ADD COLUMN extra_options_json TEXT NOT NULL DEFAULT '[]';
+`,
+	},
 }

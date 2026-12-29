@@ -983,14 +983,23 @@ func (probe *serviceProbe) daeTimers() []daeTimerStatus {
 		units = append(units, s.timer, s.service)
 	}
 	probe.load(units...)
+	managedSQLite := configDBActiveManaged()
 	out := make([]daeTimerStatus, 0, len(specs))
 	for _, s := range specs {
 		tm := probe.unit(s.timer)
 		sm := probe.unit(s.service)
+		scriptReady := filesExist(s.deps...)
+		if managedSQLite && s.timer == "linux-router-kit-dae-rules.timer" {
+			scriptReady = true
+		}
+		// Skip unconfigured legacy timers (e.g. fresh installs without custom shell scripts).
+		if !scriptReady && tm["ActiveState"] != "active" && tm["UnitFileState"] != "enabled" {
+			continue
+		}
 		out = append(out, daeTimerStatus{
 			Name:         s.timer,
 			Service:      s.service,
-			ScriptReady:  filesExist(s.deps...),
+			ScriptReady:  scriptReady,
 			Enabled:      tm["UnitFileState"],
 			Active:       tm["ActiveState"],
 			NextTrigger:  tm["NextElapseUSecRealtime"],

@@ -438,10 +438,13 @@ func upsertDAEGroupTx(ctx context.Context, tx *sql.Tx, g DAEGroup) (int64, error
 	if g.ExtraFilters == nil {
 		g.ExtraFilters = []string{}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO dae_groups(name, policy, extra_filters_json, position)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(name) DO UPDATE SET policy=excluded.policy, extra_filters_json=excluded.extra_filters_json, position=excluded.position`,
-		g.Name, g.Policy, mustJSON(g.ExtraFilters), g.Position); err != nil {
+	if g.ExtraOptions == nil {
+		g.ExtraOptions = []string{}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO dae_groups(name, policy, extra_filters_json, extra_options_json, position)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET policy=excluded.policy, extra_filters_json=excluded.extra_filters_json, extra_options_json=excluded.extra_options_json, position=excluded.position`,
+		g.Name, g.Policy, mustJSON(g.ExtraFilters), mustJSON(g.ExtraOptions), g.Position); err != nil {
 		return 0, err
 	}
 	var id int64
@@ -1770,15 +1773,28 @@ func (s *Store) ReadSnapshot(ctx context.Context) (Snapshot, error) {
 
 	// Groups & members
 	groupIdx := map[int64]int{}
-	if rows, err := tx.QueryContext(ctx, `SELECT id, name, policy, extra_filters_json, position FROM dae_groups ORDER BY position, id`); err == nil {
+	grpQuery := `SELECT id, name, policy, extra_filters_json, position FROM dae_groups ORDER BY position, id`
+	if s.schemaVersion >= 3 {
+		grpQuery = `SELECT id, name, policy, extra_filters_json, extra_options_json, position FROM dae_groups ORDER BY position, id`
+	}
+	if rows, err := tx.QueryContext(ctx, grpQuery); err == nil {
 		for rows.Next() {
 			var g DAEGroup
-			var efJSON string
-			if err := rows.Scan(&g.ID, &g.Name, &g.Policy, &efJSON, &g.Position); err != nil {
+			var efJSON, eoJSON string
+			var scanErr error
+			if s.schemaVersion >= 3 {
+				scanErr = rows.Scan(&g.ID, &g.Name, &g.Policy, &efJSON, &eoJSON, &g.Position)
+			} else {
+				scanErr = rows.Scan(&g.ID, &g.Name, &g.Policy, &efJSON, &g.Position)
+			}
+			if scanErr != nil {
 				rows.Close()
-				return Snapshot{}, err
+				return Snapshot{}, scanErr
 			}
 			g.ExtraFilters, _ = parseJSONStringSlice(efJSON)
+			if eoJSON != "" {
+				g.ExtraOptions, _ = parseJSONStringSlice(eoJSON)
+			}
 			g.Members = []DAEGroupMember{}
 			groupIdx[g.ID] = len(snap.DAEGroups)
 			snap.DAEGroups = append(snap.DAEGroups, g)

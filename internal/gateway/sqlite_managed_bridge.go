@@ -437,12 +437,14 @@ func populateExternalDAEReadOnlyView(resp *daeSourcesResponse, cfgPath string) {
 	const perFilePreviewLimit = 8 << 10
 	const largeFileMaxLines = 25
 	var bodyParts []string
+	var manualParts []string
 	totalLen := 0
 	for _, f := range files {
 		body := extractDAERoutingBody(f.text)
 		if strings.TrimSpace(body) == "" {
 			continue
 		}
+		isGeneratedRulesetFile := strings.Contains(body, "BEGIN generated filter_remote rules")
 		var section string
 		if len(body) > perFilePreviewLimit {
 			lines := strings.Split(body, "\n")
@@ -465,6 +467,9 @@ func populateExternalDAEReadOnlyView(resp *daeSourcesResponse, cfgPath string) {
 		} else {
 			section = fmt.Sprintf("# === %s ===\n%s", f.label, body)
 		}
+		if !isGeneratedRulesetFile {
+			manualParts = append(manualParts, body)
+		}
 		if totalLen+len(section)+2 > maxDAERoutingBodyBytes {
 			bodyParts = append(bodyParts, fmt.Sprintf("# === %s（已达展示上限，略）===", f.label))
 			break
@@ -474,7 +479,11 @@ func populateExternalDAEReadOnlyView(resp *daeSourcesResponse, cfgPath string) {
 	}
 	if len(bodyParts) > 0 {
 		resp.RoutingBody = strings.Join(bodyParts, "\n\n")
-		resp.RulesProfile = deriveDAERulesProfileFromRoutingBody(resp.RoutingBody)
+		if len(manualParts) > 0 {
+			resp.RulesProfile = deriveDAERulesProfileFromRoutingBody(strings.Join(manualParts, "\n"))
+		} else {
+			resp.RulesProfile = deriveDAERulesProfileFromRoutingBody(resp.RoutingBody)
+		}
 	}
 }
 

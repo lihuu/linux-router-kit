@@ -144,6 +144,14 @@ func ImportExternalDAE(ctx context.Context, opts ImportDAEOptions, hooks Validat
 					continue
 				}
 				seenSub[name] = true
+				// Resolve relative file:// subscription cache paths (e.g. file://persist.d/jms_sub.sub)
+				// against baseDir so generated /run/linux-router-kit/config.dae still finds them.
+				if strings.HasPrefix(val, "file://") && !strings.HasPrefix(val, "file:///") {
+					relSub := strings.TrimPrefix(val, "file://")
+					absSub := filepath.Join(baseDir, filepath.Clean(relSub))
+					val = "file://" + absSub
+					warnings = append(warnings, fmt.Sprintf("resolved relative subscription %q path to %s", name, val))
+				}
 				subs = append(subs, configdb.DAESubscription{
 					ID:        int64(len(subs) + 1),
 					Name:      name,
@@ -734,6 +742,8 @@ func parseGroupBody(body string, g *configdb.DAEGroup, subIDByName, nodeIDByName
 				}
 			}
 			g.ExtraFilters = append(g.ExtraFilters, v)
+		default:
+			g.ExtraOptions = append(g.ExtraOptions, k+": "+v)
 		}
 	}
 }

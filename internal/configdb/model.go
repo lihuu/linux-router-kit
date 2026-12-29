@@ -9,7 +9,7 @@ import (
 
 const (
 	DefaultDBPath        = "/var/lib/linux-router-kit/router.db"
-	CurrentSchemaVersion = 2
+	CurrentSchemaVersion = 3
 )
 
 var (
@@ -160,6 +160,7 @@ type DAEGroup struct {
 	Name         string           `json:"name"`
 	Policy       string           `json:"policy"`
 	ExtraFilters []string         `json:"extra_filters"`
+	ExtraOptions []string         `json:"extra_options,omitempty"`
 	Position     int              `json:"position"`
 	Members      []DAEGroupMember `json:"members"`
 }

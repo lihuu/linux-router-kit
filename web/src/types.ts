@@ -736,6 +736,7 @@ export interface StructuredDAEGroup {
   name: string;
   policy: string;
   extra_filters: string[];
+  extra_options?: string[];
   position: number;
   members: StructuredDAEGroupMember[];
 }

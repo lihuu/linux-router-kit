@@ -58,6 +58,8 @@ export function DaeManagedWorkspace({
   const [srcName, setSrcName] = useState("");
   const [srcURL, setSrcURL] = useState("");
   const [srcBindGroup, setSrcBindGroup] = useState("proxy");
+  const [nodeSearch, setNodeSearch] = useState("");
+  const [showAllNodes, setShowAllNodes] = useState(false);
 
   // Tab 3: Group editor
   const [grpName, setGrpName] = useState("");
@@ -65,6 +67,7 @@ export function DaeManagedWorkspace({
   const [grpSubIDs, setGrpSubIDs] = useState<number[]>([]);
   const [grpNodeIDs, setGrpNodeIDs] = useState<number[]>([]);
   const [grpExtraFilters, setGrpExtraFilters] = useState("");
+  const [grpExtraOptions, setGrpExtraOptions] = useState("");
   const [grpPosition, setGrpPosition] = useState(10);
 
   // Tab 4: Ruleset editor
@@ -267,6 +270,10 @@ export function DaeManagedWorkspace({
             .split("\n")
             .map((s) => s.trim())
             .filter(Boolean),
+          extra_options: grpExtraOptions
+            .split("\n")
+            .map((s) => s.trim())
+            .filter(Boolean),
         },
       },
       `已保存出口组 ${grpName.trim()}`,
@@ -275,6 +282,7 @@ export function DaeManagedWorkspace({
     setGrpSubIDs([]);
     setGrpNodeIDs([]);
     setGrpExtraFilters("");
+    setGrpExtraOptions("");
   };
 
   const handleSaveRuleset = async () => {
@@ -756,9 +764,9 @@ export function DaeManagedWorkspace({
             </div>
           )}
 
-          {/* TAB 2: Subscriptions & Nodes */}
+          {/* TAB 2: Subscriptions & Nodes (separated clearly) */}
           {tab === "sources" && (
-            <div className="d-flex flex-column gap-3">
+            <div className="d-flex flex-column gap-4">
               <div className="row g-2 align-items-end">
                 <div className="col-md-2">
                   <label className="form-label small">类型</label>
@@ -817,147 +825,212 @@ export function DaeManagedWorkspace({
                 </div>
               </div>
 
-              <div className="table-responsive">
-                <table className="table table-sm table-vcenter">
-                  <thead>
-                    <tr>
-                      <th style={{ width: 90 }}>类型</th>
-                      <th style={{ width: 160 }}>名称</th>
-                      <th>地址（已脱敏）</th>
-                      <th style={{ width: 80 }}>状态</th>
-                      <th style={{ width: 150 }}>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {subs.map((s) => (
-                      <tr key={`sub-${s.id}`}>
-                        <td>
-                          <span className="badge bg-blue-lt">订阅</span>
-                        </td>
-                        <td className="font-mono-num small fw-medium">{s.name}</td>
-                        <td className="font-mono-num small text-secondary text-break">
-                          {s.masked_url || "(已配置)"}
-                        </td>
-                        <td>
-                          <span
-                            className={`badge ${s.enabled ? "bg-green-lt" : "bg-secondary-lt"}`}
-                          >
-                            {s.enabled ? "启用" : "停用"}
-                          </span>
-                        </td>
-                        <td>
-                          <div className="btn-list flex-nowrap">
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-outline-secondary"
-                              disabled={busy !== ""}
-                              onClick={() =>
-                                mutate(
-                                  "toggle_sub",
-                                  {
-                                    op: "upsert_source",
-                                    source_kind: "subscription",
-                                    source_name: s.name,
-                                    source_url_patch: { mode: "unchanged" },
-                                    source_enabled: !s.enabled,
-                                  },
-                                  `已${s.enabled ? "停用" : "启用"}订阅 ${s.name}`,
-                                )
-                              }
-                            >
-                              {s.enabled ? "停用" : "启用"}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-outline-danger"
-                              disabled={busy !== ""}
-                              onClick={() =>
-                                mutate(
-                                  "del_sub",
-                                  {
-                                    op: "delete_source",
-                                    source_kind: "subscription",
-                                    source_name: s.name,
-                                  },
-                                  `已删除订阅 ${s.name}`,
-                                )
-                              }
-                            >
-                              删除
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                    {nodes.map((n) => (
-                      <tr key={`node-${n.id}`}>
-                        <td>
-                          <span className="badge bg-teal-lt">节点</span>
-                        </td>
-                        <td className="font-mono-num small fw-medium">{n.name}</td>
-                        <td className="font-mono-num small text-secondary text-break">
-                          {n.masked_uri || "(已配置)"}
-                        </td>
-                        <td>
-                          <span
-                            className={`badge ${n.enabled ? "bg-green-lt" : "bg-secondary-lt"}`}
-                          >
-                            {n.enabled ? "启用" : "停用"}
-                          </span>
-                        </td>
-                        <td>
-                          <div className="btn-list flex-nowrap">
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-outline-secondary"
-                              disabled={busy !== ""}
-                              onClick={() =>
-                                mutate(
-                                  "toggle_node",
-                                  {
-                                    op: "upsert_source",
-                                    source_kind: "node",
-                                    source_name: n.name,
-                                    source_url_patch: { mode: "unchanged" },
-                                    source_enabled: !n.enabled,
-                                  },
-                                  `已${n.enabled ? "停用" : "启用"}节点 ${n.name}`,
-                                )
-                              }
-                            >
-                              {n.enabled ? "停用" : "启用"}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-outline-danger"
-                              disabled={busy !== ""}
-                              onClick={() =>
-                                mutate(
-                                  "del_node",
-                                  {
-                                    op: "delete_source",
-                                    source_kind: "node",
-                                    source_name: n.name,
-                                  },
-                                  `已删除节点 ${n.name}`,
-                                )
-                              }
-                            >
-                              删除
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                    {subs.length === 0 && nodes.length === 0 && (
+              {/* Section 2A: Subscriptions */}
+              <div>
+                <div className="fw-semibold small mb-2">
+                  机场订阅（{subs.length} 个）
+                </div>
+                <div className="table-responsive">
+                  <table className="table table-sm table-vcenter">
+                    <thead>
                       <tr>
-                        <td colSpan={5} className="text-secondary text-center small">
-                          暂无订阅或节点，请在上方添加
-                        </td>
+                        <th style={{ width: 180 }}>订阅名称</th>
+                        <th>订阅地址（已脱敏）</th>
+                        <th style={{ width: 80 }}>状态</th>
+                        <th style={{ width: 150 }}>操作</th>
                       </tr>
-                    )}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {subs.map((s) => (
+                        <tr key={`sub-${s.id}`}>
+                          <td className="font-mono-num small fw-medium">{s.name}</td>
+                          <td className="font-mono-num small text-secondary text-break">
+                            {s.masked_url || "(已配置)"}
+                          </td>
+                          <td>
+                            <span
+                              className={`badge ${s.enabled ? "bg-green-lt" : "bg-secondary-lt"}`}
+                            >
+                              {s.enabled ? "启用" : "停用"}
+                            </span>
+                          </td>
+                          <td>
+                            <div className="btn-list flex-nowrap">
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-outline-secondary"
+                                disabled={busy !== ""}
+                                onClick={() =>
+                                  mutate(
+                                    "toggle_sub",
+                                    {
+                                      op: "upsert_source",
+                                      source_kind: "subscription",
+                                      source_name: s.name,
+                                      source_url_patch: { mode: "unchanged" },
+                                      source_enabled: !s.enabled,
+                                    },
+                                    `已${s.enabled ? "停用" : "启用"}订阅 ${s.name}`,
+                                  )
+                                }
+                              >
+                                {s.enabled ? "停用" : "启用"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-outline-danger"
+                                disabled={busy !== ""}
+                                onClick={() =>
+                                  mutate(
+                                    "del_sub",
+                                    {
+                                      op: "delete_source",
+                                      source_kind: "subscription",
+                                      source_name: s.name,
+                                    },
+                                    `已删除订阅 ${s.name}`,
+                                  )
+                                }
+                              >
+                                删除
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                      {subs.length === 0 && (
+                        <tr>
+                          <td colSpan={4} className="text-secondary text-center small">
+                            暂未添加订阅链接
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Section 2B: Manual/Static Nodes (searchable & collapsible when large) */}
+              <div className="border-top pt-3">
+                <div className="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+                  <div className="fw-semibold small">
+                    手工单节点（{nodes.length} 个）
+                  </div>
+                  {nodes.length > 8 && (
+                    <div className="d-flex align-items-center gap-2">
+                      <input
+                        className="form-control form-control-sm"
+                        style={{ width: 200 }}
+                        placeholder="按节点名筛选…"
+                        value={nodeSearch}
+                        onChange={(e) => setNodeSearch(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline-secondary"
+                        onClick={() => setShowAllNodes(!showAllNodes)}
+                      >
+                        {showAllNodes ? "收起列表" : `展开全部 (${nodes.length})`}
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {(() => {
+                  const filteredNodes = nodeSearch.trim()
+                    ? nodes.filter((n) =>
+                        n.name.toLowerCase().includes(nodeSearch.trim().toLowerCase()),
+                      )
+                    : nodes;
+                  const visibleNodes =
+                    showAllNodes || nodeSearch.trim() ? filteredNodes : filteredNodes.slice(0, 8);
+                  return (
+                    <>
+                      <div className="table-responsive" style={{ maxHeight: 320 }}>
+                        <table className="table table-sm table-vcenter">
+                          <thead>
+                            <tr>
+                              <th style={{ width: 220 }}>节点名称</th>
+                              <th>节点地址（已脱敏）</th>
+                              <th style={{ width: 80 }}>状态</th>
+                              <th style={{ width: 150 }}>操作</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {visibleNodes.map((n) => (
+                              <tr key={`node-${n.id}`}>
+                                <td className="font-mono-num small fw-medium">{n.name}</td>
+                                <td className="font-mono-num small text-secondary text-break">
+                                  {n.masked_uri || "(已配置)"}
+                                </td>
+                                <td>
+                                  <span
+                                    className={`badge ${n.enabled ? "bg-green-lt" : "bg-secondary-lt"}`}
+                                  >
+                                    {n.enabled ? "启用" : "停用"}
+                                  </span>
+                                </td>
+                                <td>
+                                  <div className="btn-list flex-nowrap">
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-outline-secondary"
+                                      disabled={busy !== ""}
+                                      onClick={() =>
+                                        mutate(
+                                          "toggle_node",
+                                          {
+                                            op: "upsert_source",
+                                            source_kind: "node",
+                                            source_name: n.name,
+                                            source_url_patch: { mode: "unchanged" },
+                                            source_enabled: !n.enabled,
+                                          },
+                                          `已${n.enabled ? "停用" : "启用"}节点 ${n.name}`,
+                                        )
+                                      }
+                                    >
+                                      {n.enabled ? "停用" : "启用"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-outline-danger"
+                                      disabled={busy !== ""}
+                                      onClick={() =>
+                                        mutate(
+                                          "del_node",
+                                          {
+                                            op: "delete_source",
+                                            source_kind: "node",
+                                            source_name: n.name,
+                                          },
+                                          `已删除节点 ${n.name}`,
+                                        )
+                                      }
+                                    >
+                                      删除
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                            {visibleNodes.length === 0 && (
+                              <tr>
+                                <td colSpan={4} className="text-secondary text-center small">
+                                  暂无匹配的单节点
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                      {!showAllNodes && !nodeSearch.trim() && filteredNodes.length > 8 && (
+                        <div className="text-secondary small mt-1">
+                          仅显示前 8 个节点，其余 {filteredNodes.length - 8} 个已折叠（可搜索或点右上角展开）。
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -988,6 +1061,7 @@ export function DaeManagedWorkspace({
                                 : `name(${nodes.find((n) => n.id === m.node_id)?.name || m.node_id})`,
                             ),
                             ...(g.extra_filters || []),
+                            ...(g.extra_options || []),
                           ].join(" ; ") || "(全部可用节点)"}
                         </td>
                         <td>
@@ -1010,6 +1084,7 @@ export function DaeManagedWorkspace({
                                     .map((m) => m.node_id as number),
                                 );
                                 setGrpExtraFilters((g.extra_filters || []).join("\n"));
+                                setGrpExtraOptions((g.extra_options || []).join("\n"));
                               }}
                             >
                               编辑
@@ -1056,14 +1131,24 @@ export function DaeManagedWorkspace({
                       onChange={(e) => setGrpPolicy(e.target.value)}
                     />
                   </div>
-                  <div className="col-md-6">
+                  <div className="col-md-3">
                     <label className="form-label small">额外过滤条件（每行一条 filter）</label>
                     <textarea
                       className="form-control form-control-sm font-mono-num"
                       rows={2}
-                      placeholder="如 name(keyword: 'US') 或 subtag(main) && !name(keyword: '到期')"
+                      placeholder="如 name(keyword: 'US')"
                       value={grpExtraFilters}
                       onChange={(e) => setGrpExtraFilters(e.target.value)}
+                    />
+                  </div>
+                  <div className="col-md-3">
+                    <label className="form-label small">组扩展项（primary / fallback / failover 参数）</label>
+                    <textarea
+                      className="form-control form-control-sm font-mono-num"
+                      rows={2}
+                      placeholder="如 primary: name(a, b)"
+                      value={grpExtraOptions}
+                      onChange={(e) => setGrpExtraOptions(e.target.value)}
                     />
                   </div>
                 </div>

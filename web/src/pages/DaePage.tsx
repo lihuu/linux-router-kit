@@ -1496,31 +1496,25 @@ export function DaePage({
         </>
       )}
 
-      {/* Timers Table */}
-      <div className="col-xl-7">
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title m-0">自动任务定时器</h3>
-          </div>
-          <div className="table-responsive">
-            <table className="table table-vcenter card-table">
-              <thead>
-                <tr>
-                  <th>任务</th>
-                  <th>脚本</th>
-                  <th>上次结果</th>
-                  <th>下次触发</th>
-                </tr>
-              </thead>
-              <tbody>
-                {!daeStatus?.timers?.length ? (
+      {/* Timers Table (only shown when active/configured timers exist) */}
+      {(daeStatus?.timers?.length ?? 0) > 0 && (
+        <div className="col-xl-7">
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title m-0">自动任务定时器</h3>
+            </div>
+            <div className="table-responsive">
+              <table className="table table-vcenter card-table">
+                <thead>
                   <tr>
-                    <td colSpan={4} className="text-secondary">
-                      暂无定时器信息
-                    </td>
+                    <th>任务</th>
+                    <th>状态</th>
+                    <th>上次结果</th>
+                    <th>下次触发</th>
                   </tr>
-                ) : (
-                  daeStatus.timers.map((t) => (
+                </thead>
+                <tbody>
+                  {daeStatus!.timers!.map((t) => (
                     <tr key={t.name}>
                       <td>
                         <div className="font-mono-num small fw-medium">
@@ -1551,16 +1545,16 @@ export function DaePage({
                       </td>
                       <td className="small text-secondary">{t.next_trigger || "—"}</td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       {/* 7-Day Traffic with ECharts Stacked Bar + breakdown table */}
-      <div className="col-xl-5">
+      <div className={(daeStatus?.timers?.length ?? 0) > 0 ? "col-xl-5" : "col-12"}>
         <div className="card">
           <div className="card-header">
             <h3 className="card-title m-0">近 7 天代理流量</h3>

@@ -1098,6 +1098,16 @@ routing {
 		for _, ef := range g.ExtraFilters {
 			fmt.Fprintf(&b, "    filter: %s\n", ef)
 		}
+		for _, eo := range g.ExtraOptions {
+			line := strings.TrimSpace(eo)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if strings.HasPrefix(line, "primary:") || strings.HasPrefix(line, "fallback:") {
+				hasPositiveMember = true
+			}
+			fmt.Fprintf(&b, "    %s\n", line)
+		}
 		if needMITMNode && !hasPositiveMember {
 			fmt.Fprintf(&b, "    filter: !name(%s)\n", MITMNodeName)
 		}
