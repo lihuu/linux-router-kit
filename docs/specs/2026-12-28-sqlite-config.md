@@ -254,3 +254,9 @@ P1 将基准纳入 Go benchmark，补充乱序、部分禁用、多规则集、�
       - `[8c]` 远端规则集刷新与 systemd timer 联动：刷新前 `ai-test.other.test` 直连；`router-kit rulesets refresh` 拉取有效列表后激活 `gen 1`、通过真实 `dae v2.1.3 validate` 并热重载 `dae`，随后实包立即切走 `mock_proxy`；空响应与 HTTP `500` 均失败并保留 `gen 1` 不重载；`systemctl start linux-router-kit-dae-rules.service` 正常退出 `0` 并升级至 `gen 2`。
       - 退出还原：`lrk-router-2604` 已确认还原至快照 `lrk-ready-2g-20261225`（`Running / Operating normally`），未触碰生产路由器 `li-router-ts`。
   - **剩余仅限实机/公网环境项**：真实运营商 PPPoE 拨号离线与 DHCPv6-PD 分配失败（VM 无真实 ISP 线路）、以及面向公网受信任 CA 站点的 HTTPS 响应体改写转发（`lrk-mitm` / `hudsucker` 使用 `webpki-roots` 校验上游证书，对自签名测试源站按安全预期 fail-closed 返回 `502 UnknownIssuer`）。
+  - **生产实机上线与架构收口（2026-12-29，`li-router-ts`，`0.6.0 → 0.8.0`，最终提交 `597c613`）**：
+    - 生产路由器 `li-router-ts`（Ubuntu 26.04.1，`lihuu/dae`）已完成全量 SQLite 化上线，提供一键回滚脚本 `/home/lihu/rollback-router-kit.sh` 与 SHA-256 校验的 `0.5.0` 全量备份（`/var/backups/linux-router-kit/pre-0.6.0-20261228/`）。
+    - Web 管理控制台支持 LAN HTTP `:80` 直接访问（保留 HTTPS `:443`/`:8443`），去除内部存储术语卡片，并落地 5 标签页表驱动 DAE 管理工作台（订阅/节点/出口组/规则集/自定义规则/DNS/全局设置）。
+    - **关键架构修正（`0.8.0`）**：将 SQLite 托管模式下的 DAE 配置直接持久化生成至原始路径 `/etc/dae/config.dae`（首次覆盖前自动备份 `/etc/dae/config.dae.pre-sqlite.bak`，外部模式绝不写入或删除），彻底取消 `/run/linux-router-kit/config.dae` 临时产物与 `persist.d` 软链；精简 `linux-router-kit-dae.service`（仅缺失时 `rebuild`，补齐 `After=xray/node-dns/home-dns`）；为 `linux-router-kit-dae-rules.service` 补齐本地 Xray 代理支持并实测 18 秒跑通 11 个远程规则集刷新。
+    - 实机验证：`dae` 加载 `/etc/dae/config.dae`（1.29s 启动，8 个引用出站健康），局域网实机 `macmini (192.168.2.3)` 验证 FakeIP DNS、直连（百度 `200`）、代理（GitHub `200`）与 Web 控制台（`http://192.168.2.1/` `200`）全部正常。
+    - **后续可选改进（不阻塞本次收尾）**：`init_wizard.go` 自动 SQLite 初始化路径补充失败提示并在全新 VM 实跑验证；如未来 `c55s3` 中继变动，可将 `li-router-ts` 旧脚本 `sync_isp_jms_chain.py` 接入 SQLite 节点更新。
